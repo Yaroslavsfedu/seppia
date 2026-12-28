@@ -271,7 +271,7 @@
 - [x] src/kernels/gdn/gdn_device.cuh
 - [x] src/kernels/gdn/gdn.h
 - [x] src/kernels/gdn/norm_gated.cu
-- [ ] src/kernels/gdn/prefill.cu
+- [x] src/kernels/gdn/prefill.cu
 - [ ] src/kernels/gdn/recurrent.cu
 - [ ] src/kernels/gdn/slots_commit.cu
 - [ ] src/kernels/gdn/slots.cu
