@@ -272,7 +272,7 @@
 - [x] src/kernels/gdn/gdn.h
 - [x] src/kernels/gdn/norm_gated.cu
 - [x] src/kernels/gdn/prefill.cu
-- [ ] src/kernels/gdn/recurrent.cu
+- [x] src/kernels/gdn/recurrent.cu
 - [ ] src/kernels/gdn/slots_commit.cu
 - [ ] src/kernels/gdn/slots.cu
 - [ ] src/kernels/gdn/tree_plan.h
