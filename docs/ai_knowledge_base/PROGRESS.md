@@ -150,47 +150,47 @@
 - [ ] src/image/image.h
 - [ ] src/image/resize.cpp
 - [ ] src/image/stb_image_impl.cpp
-- [ ] src/kernels/attn/attn.h
-- [ ] src/kernels/attn/common.cuh
-- [ ] src/kernels/attn/decode_lb.cu
-- [ ] src/kernels/attn/decode_m1.cu
-- [ ] src/kernels/attn/decode_paged.cu
-- [ ] src/kernels/attn/decode_seal.cu
-- [ ] src/kernels/attn/decode_seal.cuh
-- [ ] src/kernels/attn/decode_seal_low.cu
-- [ ] src/kernels/attn/decode_tc.cu
-- [ ] src/kernels/attn/dispatch.cpp
-- [ ] src/kernels/attn/gqa_common.cuh
-- [ ] src/kernels/attn/gqa_decode.cu
-- [ ] src/kernels/attn/gqa_decode_device.cuh
-- [ ] src/kernels/attn/gqa_decode_paged.cu
-- [ ] src/kernels/attn/gqa_decode_tc.cu
-- [ ] src/kernels/attn/gqa_pack.cu
-- [ ] src/kernels/attn/gqa_pack_paged.cu
-- [ ] src/kernels/attn/gqa_prefill.cu
-- [ ] src/kernels/attn/gqa_prefill_device.cuh
-- [ ] src/kernels/attn/gqa_prefill_seal.cu
-- [ ] src/kernels/attn/gqa_prefill_sparse_120a.cu
-- [ ] src/kernels/attn/gqa_prefill_sparse.cu
-- [ ] src/kernels/attn/gqa_prefill_sparse_fp8tc.cuh
-- [ ] src/kernels/attn/gqa_prefill_sparse_i8tc.cuh
-- [ ] src/kernels/attn/gqa_qsa.h
-- [ ] src/kernels/attn/kv_codec_bits.cuh
-- [ ] src/kernels/attn/kv_codec.cuh
-- [ ] src/kernels/attn/kv_resident.cu
-- [ ] src/kernels/attn/kv_resident.h
-- [ ] src/kernels/attn/mla_common.cuh
-- [ ] src/kernels/attn/mla_decode.cu
-- [ ] src/kernels/attn/mla.h
-- [ ] src/kernels/attn/mla_pack.cu
-- [ ] src/kernels/attn/mla_prefill.cu
-- [ ] src/kernels/attn/pack_paged.cu
-- [ ] src/kernels/attn/prefill.cu
-- [ ] src/kernels/attn/prefill_lb.cu
-- [ ] src/kernels/attn/prefill_seal.cu
-- [ ] src/kernels/attn/qsa_append.cu
-- [ ] src/kernels/attn/qsa_prefill_u16.cuh
-- [ ] src/kernels/attn/qsa_radix.cuh
+- [x] src/kernels/attn/attn.h
+- [x] src/kernels/attn/common.cuh
+- [x] src/kernels/attn/decode_lb.cu
+- [x] src/kernels/attn/decode_m1.cu
+- [x] src/kernels/attn/decode_paged.cu
+- [x] src/kernels/attn/decode_seal.cu
+- [x] src/kernels/attn/decode_seal.cuh
+- [x] src/kernels/attn/decode_seal_low.cu
+- [x] src/kernels/attn/decode_tc.cu
+- [x] src/kernels/attn/dispatch.cpp
+- [x] src/kernels/attn/gqa_common.cuh
+- [x] src/kernels/attn/gqa_decode.cu
+- [x] src/kernels/attn/gqa_decode_device.cuh
+- [x] src/kernels/attn/gqa_decode_paged.cu
+- [x] src/kernels/attn/gqa_decode_tc.cu
+- [x] src/kernels/attn/gqa_pack.cu
+- [x] src/kernels/attn/gqa_pack_paged.cu
+- [x] src/kernels/attn/gqa_prefill.cu
+- [x] src/kernels/attn/gqa_prefill_device.cuh
+- [x] src/kernels/attn/gqa_prefill_seal.cu
+- [x] src/kernels/attn/gqa_prefill_sparse_120a.cu
+- [x] src/kernels/attn/gqa_prefill_sparse.cu
+- [x] src/kernels/attn/gqa_prefill_sparse_fp8tc.cuh
+- [x] src/kernels/attn/gqa_prefill_sparse_i8tc.cuh
+- [x] src/kernels/attn/gqa_qsa.h
+- [x] src/kernels/attn/kv_codec_bits.cuh
+- [x] src/kernels/attn/kv_codec.cuh
+- [x] src/kernels/attn/kv_resident.cu
+- [x] src/kernels/attn/kv_resident.h
+- [x] src/kernels/attn/mla_common.cuh
+- [x] src/kernels/attn/mla_decode.cu
+- [x] src/kernels/attn/mla.h
+- [x] src/kernels/attn/mla_pack.cu
+- [x] src/kernels/attn/mla_prefill.cu
+- [x] src/kernels/attn/pack_paged.cu
+- [x] src/kernels/attn/prefill.cu
+- [x] src/kernels/attn/prefill_lb.cu
+- [x] src/kernels/attn/prefill_seal.cu
+- [x] src/kernels/attn/qsa_append.cu
+- [x] src/kernels/attn/qsa_prefill_u16.cuh
+- [x] src/kernels/attn/qsa_radix.cuh
 - [ ] src/kernels/attn/qsa_score.cu
 - [ ] src/kernels/attn/qsa_select_120a.cu
 - [ ] src/kernels/attn/qsa_select.cu
