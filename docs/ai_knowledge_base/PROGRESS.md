@@ -191,13 +191,13 @@
 - [x] src/kernels/attn/qsa_append.cu
 - [x] src/kernels/attn/qsa_prefill_u16.cuh
 - [x] src/kernels/attn/qsa_radix.cuh
-- [ ] src/kernels/attn/qsa_score.cu
-- [ ] src/kernels/attn/qsa_select_120a.cu
-- [ ] src/kernels/attn/qsa_select.cu
-- [ ] src/kernels/attn/seal_codec.cuh
-- [ ] src/kernels/attn/seal_pack.cu
-- [ ] src/kernels/attn/sparse_indexer.cu
-- [ ] src/kernels/attn/sparse_indexer.h
+- [x] src/kernels/attn/qsa_score.cu
+- [x] src/kernels/attn/qsa_select_120a.cu
+- [x] src/kernels/attn/qsa_select.cu
+- [x] src/kernels/attn/seal_codec.cuh
+- [x] src/kernels/attn/seal_pack.cu
+- [x] src/kernels/attn/sparse_indexer.cu
+- [x] src/kernels/attn/sparse_indexer.h
 - [x] src/kernels/blas/blas.cpp
 - [x] src/kernels/blas/blas.h
 - [x] src/kernels/common/arch.cuh
@@ -223,8 +223,8 @@
 - [x] src/kernels/common/sync.cuh
 - [x] src/kernels/common/topk.cuh
 - [x] src/kernels/common/tree_spec.h
-- [ ] src/kernels/control/control.h
-- [ ] src/kernels/control/ops.cu
+- [x] src/kernels/control/control.h
+- [x] src/kernels/control/ops.cu
 - [x] src/kernels/dense/block_gemm_120a.cu
 - [x] src/kernels/dense/dense.h
 - [x] src/kernels/dense/dequant.cu
@@ -267,10 +267,10 @@
 - [x] src/kernels/dense/w8a8_gemm.cu
 - [x] src/kernels/dense/weight_tile.cuh
 - [x] src/kernels/dense/weight_tile_dp4a.cuh
-- [ ] src/kernels/gdn/conv1d.cu
-- [ ] src/kernels/gdn/gdn_device.cuh
-- [ ] src/kernels/gdn/gdn.h
-- [ ] src/kernels/gdn/norm_gated.cu
+- [x] src/kernels/gdn/conv1d.cu
+- [x] src/kernels/gdn/gdn_device.cuh
+- [x] src/kernels/gdn/gdn.h
+- [x] src/kernels/gdn/norm_gated.cu
 - [ ] src/kernels/gdn/prefill.cu
 - [ ] src/kernels/gdn/recurrent.cu
 - [ ] src/kernels/gdn/slots_commit.cu
