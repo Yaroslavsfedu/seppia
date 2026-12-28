@@ -1,0 +1,739 @@
+# PROGRESS — пофайловый справочник seppia (deep_01…deep_07)
+> Отметка `[x]` = файл полностью разобран в соответствующем томе. Всего файлов: 736.
+
+- [x] include/seppia/admission.h
+- [x] include/seppia/draft.h
+- [x] include/seppia/edit.h
+- [x] include/seppia/edit_visit.h
+- [x] include/seppia/engine.h
+- [x] include/seppia/gpu_facts.h
+- [x] include/seppia/gpu.h
+- [x] include/seppia/kv.h
+- [x] include/seppia/memory_cost.h
+- [x] include/seppia/memory_plan.h
+- [x] include/seppia/model_config.h
+- [x] include/seppia/tier.h
+- [x] include/seppia/types.h
+- [x] include/seppia/vram.h
+- [x] include/seppia/weights.h
+- [x] include/seppia/weights_policy.h
+- [ ] src/cli/args.cpp
+- [ ] src/cli/args.h
+- [ ] src/cli/banner.cpp
+- [ ] src/cli/banner.h
+- [ ] src/cli/bench.cpp
+- [ ] src/cli/bench_suite.cpp
+- [ ] src/cli/bench_suite.h
+- [ ] src/cli/commands.h
+- [ ] src/cli/doctor_core.cpp
+- [ ] src/cli/doctor.cpp
+- [ ] src/cli/doctor.h
+- [ ] src/cli/history.cpp
+- [ ] src/cli/history.h
+- [ ] src/cli/hud.cpp
+- [ ] src/cli/hud.h
+- [ ] src/cli/main.cpp
+- [ ] src/cli/models_preset.cpp
+- [ ] src/cli/models_preset.h
+- [ ] src/cli/opencode.cpp
+- [ ] src/cli/opencode.h
+- [ ] src/cli/plan_core.cpp
+- [ ] src/cli/plan_core.h
+- [ ] src/cli/plan.cpp
+- [ ] src/cli/plan_format.cpp
+- [ ] src/cli/plan_format.h
+- [ ] src/cli/ppl.cpp
+- [ ] src/cli/ppl_eval.cpp
+- [ ] src/cli/ppl_eval.h
+- [ ] src/cli/sampling_defaults.cpp
+- [ ] src/cli/sampling_defaults.h
+- [ ] src/cli/serve_args.cpp
+- [ ] src/cli/serve.cpp
+- [ ] src/cli/sfumato_ui.cpp
+- [ ] src/cli/sfumato_ui.h
+- [ ] src/cli/suffix_build.cpp
+- [ ] src/cli/validate_core.cpp
+- [ ] src/cli/validate_core.h
+- [ ] src/cli/validate.cpp
+- [ ] src/cli/warm.cpp
+- [ ] src/cli/warm.h
+- [ ] src/cli/warmup.cpp
+- [x] src/core/bump.h
+- [x] src/core/checked.h
+- [x] src/core/check.h
+- [x] src/core/convert.h
+- [x] src/core/dma_wave.cpp
+- [x] src/core/dma_wave.h
+- [x] src/core/fault.cpp
+- [x] src/core/fault.h
+- [x] src/core/json.h
+- [x] src/core/layout.cpp
+- [x] src/core/layout.h
+- [x] src/core/load_plan.cpp
+- [x] src/core/load_plan.h
+- [x] src/core/log.cpp
+- [x] src/core/log.h
+- [x] src/core/math.h
+- [x] src/core/os/cpu.cpp
+- [x] src/core/os/direct_io.cpp
+- [x] src/core/os/direct_io_internal.h
+- [x] src/core/os/fs.cpp
+- [x] src/core/os.h
+- [x] src/core/os/iommu.cpp
+- [x] src/core/os/mapped.cpp
+- [x] src/core/os/mem.cpp
+- [x] src/core/os/net.cpp
+- [x] src/core/os/proc.cpp
+- [x] src/core/os/term.cpp
+- [x] src/core/os/tls.cpp
+- [x] src/core/parse.cpp
+- [x] src/core/parse.h
+- [x] src/core/perf.cpp
+- [x] src/core/perf.h
+- [x] src/core/string_map.h
+- [x] src/core/url.cpp
+- [x] src/core/url.h
+- [x] src/cuda/arena.h
+- [x] src/cuda/buffer.cpp
+- [x] src/cuda/buffer.h
+- [x] src/cuda/check.h
+- [x] src/cuda/device.cpp
+- [x] src/cuda/device.h
+- [x] src/cuda/device_probe.cu
+- [x] src/cuda/dma.cpp
+- [x] src/cuda/dma.h
+- [x] src/cuda/doorbell.h
+- [x] src/cuda/error.h
+- [x] src/cuda/graph.cpp
+- [x] src/cuda/graph.h
+- [x] src/cuda/heap.cpp
+- [x] src/cuda/heap.h
+- [x] src/cuda/l2_window.h
+- [x] src/cuda/nvml.cpp
+- [x] src/cuda/nvml.h
+- [x] src/cuda/pinned_ring.h
+- [x] src/cuda/probe.cpp
+- [x] src/cuda/probe.h
+- [x] src/cuda/stream.h
+- [x] src/cuda/uploader.cpp
+- [x] src/cuda/uploader.h
+- [x] src/cuda/vmm.cpp
+- [x] src/cuda/vmm.h
+- [ ] src/engine/grammar_async.cpp
+- [ ] src/engine/grammar_async.h
+- [ ] src/engine/kv_hash.cpp
+- [ ] src/engine/kv_pool.cpp
+- [ ] src/engine/kv_pool.h
+- [ ] src/engine/kv_pool_tier.cpp
+- [ ] src/engine/kv_pool_vmm.cpp
+- [ ] src/engine/kv_state.cpp
+- [ ] src/engine/kv_state.h
+- [ ] src/engine/live.cpp
+- [ ] src/engine/live.h
+- [ ] src/engine/loop.cpp
+- [ ] src/engine/loop_decode.cpp
+- [ ] src/engine/loop.h
+- [ ] src/engine/loop_tier.cpp
+- [ ] src/engine/memory_map.cpp
+- [ ] src/engine/memory_map.h
+- [ ] src/engine/options.cpp
+- [ ] src/engine/options.h
+- [ ] src/engine/plan.cpp
+- [ ] src/engine/plan.h
+- [ ] src/engine/scheduler.cpp
+- [ ] src/engine/scheduler.h
+- [ ] src/engine/sources.cpp
+- [ ] src/engine/sources.h
+- [ ] src/engine/validate.cpp
+- [ ] src/engine/validate.h
+- [ ] src/image/image.cpp
+- [ ] src/image/image.h
+- [ ] src/image/resize.cpp
+- [ ] src/image/stb_image_impl.cpp
+- [ ] src/kernels/attn/attn.h
+- [ ] src/kernels/attn/common.cuh
+- [ ] src/kernels/attn/decode_lb.cu
+- [ ] src/kernels/attn/decode_m1.cu
+- [ ] src/kernels/attn/decode_paged.cu
+- [ ] src/kernels/attn/decode_seal.cu
+- [ ] src/kernels/attn/decode_seal.cuh
+- [ ] src/kernels/attn/decode_seal_low.cu
+- [ ] src/kernels/attn/decode_tc.cu
+- [ ] src/kernels/attn/dispatch.cpp
+- [ ] src/kernels/attn/gqa_common.cuh
+- [ ] src/kernels/attn/gqa_decode.cu
+- [ ] src/kernels/attn/gqa_decode_device.cuh
+- [ ] src/kernels/attn/gqa_decode_paged.cu
+- [ ] src/kernels/attn/gqa_decode_tc.cu
+- [ ] src/kernels/attn/gqa_pack.cu
+- [ ] src/kernels/attn/gqa_pack_paged.cu
+- [ ] src/kernels/attn/gqa_prefill.cu
+- [ ] src/kernels/attn/gqa_prefill_device.cuh
+- [ ] src/kernels/attn/gqa_prefill_seal.cu
+- [ ] src/kernels/attn/gqa_prefill_sparse_120a.cu
+- [ ] src/kernels/attn/gqa_prefill_sparse.cu
+- [ ] src/kernels/attn/gqa_prefill_sparse_fp8tc.cuh
+- [ ] src/kernels/attn/gqa_prefill_sparse_i8tc.cuh
+- [ ] src/kernels/attn/gqa_qsa.h
+- [ ] src/kernels/attn/kv_codec_bits.cuh
+- [ ] src/kernels/attn/kv_codec.cuh
+- [ ] src/kernels/attn/kv_resident.cu
+- [ ] src/kernels/attn/kv_resident.h
+- [ ] src/kernels/attn/mla_common.cuh
+- [ ] src/kernels/attn/mla_decode.cu
+- [ ] src/kernels/attn/mla.h
+- [ ] src/kernels/attn/mla_pack.cu
+- [ ] src/kernels/attn/mla_prefill.cu
+- [ ] src/kernels/attn/pack_paged.cu
+- [ ] src/kernels/attn/prefill.cu
+- [ ] src/kernels/attn/prefill_lb.cu
+- [ ] src/kernels/attn/prefill_seal.cu
+- [ ] src/kernels/attn/qsa_append.cu
+- [ ] src/kernels/attn/qsa_prefill_u16.cuh
+- [ ] src/kernels/attn/qsa_radix.cuh
+- [ ] src/kernels/attn/qsa_score.cu
+- [ ] src/kernels/attn/qsa_select_120a.cu
+- [ ] src/kernels/attn/qsa_select.cu
+- [ ] src/kernels/attn/seal_codec.cuh
+- [ ] src/kernels/attn/seal_pack.cu
+- [ ] src/kernels/attn/sparse_indexer.cu
+- [ ] src/kernels/attn/sparse_indexer.h
+- [x] src/kernels/blas/blas.cpp
+- [x] src/kernels/blas/blas.h
+- [x] src/kernels/common/arch.cuh
+- [x] src/kernels/common/atomic.cuh
+- [x] src/kernels/common/attr_cache.h
+- [x] src/kernels/common/convert.cuh
+- [x] src/kernels/common/dispatch.cuh
+- [x] src/kernels/common/exl3_device.cuh
+- [x] src/kernels/common/fp8x.cuh
+- [x] src/kernels/common/iq_grids.cuh
+- [x] src/kernels/common/l2.cuh
+- [x] src/kernels/common/mma.cuh
+- [x] src/kernels/common/numerics.cuh
+- [x] src/kernels/common/nvfp4_quant_120a.cu
+- [x] src/kernels/common/nvfp4_quant.cuh
+- [x] src/kernels/common/pdl.cuh
+- [x] src/kernels/common/q8_emit.cuh
+- [x] src/kernels/common/q8_quant.cuh
+- [x] src/kernels/common/quant_blocks.cuh
+- [x] src/kernels/common/quant_decode.cuh
+- [x] src/kernels/common/quant_dispatch.cuh
+- [x] src/kernels/common/slot_input.h
+- [x] src/kernels/common/sync.cuh
+- [x] src/kernels/common/topk.cuh
+- [x] src/kernels/common/tree_spec.h
+- [ ] src/kernels/control/control.h
+- [ ] src/kernels/control/ops.cu
+- [x] src/kernels/dense/block_gemm_120a.cu
+- [x] src/kernels/dense/dense.h
+- [x] src/kernels/dense/dequant.cu
+- [x] src/kernels/dense/embed.cu
+- [x] src/kernels/dense/exl3_dense.cu
+- [x] src/kernels/dense/fp8_a16.cu
+- [x] src/kernels/dense/fp8_a16.cuh
+- [x] src/kernels/dense/fp8_common.cuh
+- [x] src/kernels/dense/gate_common.cuh
+- [x] src/kernels/dense/gates.cu
+- [x] src/kernels/dense/gemv_common.cuh
+- [x] src/kernels/dense/gemv.cu
+- [x] src/kernels/dense/gemv_dp4a.cu
+- [x] src/kernels/dense/gemv_gated_mix.cu
+- [x] src/kernels/dense/gemv_native.cu
+- [x] src/kernels/dense/gemv_q8_quant.cu
+- [x] src/kernels/dense/gemv_silu.cu
+- [x] src/kernels/dense/gemv_swiglu.cu
+- [x] src/kernels/dense/gemv_topk.cu
+- [x] src/kernels/dense/grouped_proj.cu
+- [x] src/kernels/dense/grouped_proj.h
+- [x] src/kernels/dense/mix.cu
+- [x] src/kernels/dense/mix_device.cuh
+- [x] src/kernels/dense/mix_fused_l2.cu
+- [x] src/kernels/dense/mx_decode.cu
+- [x] src/kernels/dense/nvfp4_quant_120a.cu
+- [x] src/kernels/dense/q8_tc_gemm.cu
+- [x] src/kernels/dense/reduce.cuh
+- [x] src/kernels/dense/router.cu
+- [x] src/kernels/dense/rows.cu
+- [x] src/kernels/dense/s8tc.cu
+- [x] src/kernels/dense/s8tc_device.cuh
+- [x] src/kernels/dense/s8tc_fused.cu
+- [x] src/kernels/dense/s8tc_repack.cu
+- [x] src/kernels/dense/s8tc_tiled.cu
+- [x] src/kernels/dense/s8tc_tiles.cuh
+- [x] src/kernels/dense/s8tc_topk_stage1.cu
+- [x] src/kernels/dense/s8tc_topk_wide.cu
+- [x] src/kernels/dense/small_gemm.cu
+- [x] src/kernels/dense/w8a8_gemm.cu
+- [x] src/kernels/dense/weight_tile.cuh
+- [x] src/kernels/dense/weight_tile_dp4a.cuh
+- [ ] src/kernels/gdn/conv1d.cu
+- [ ] src/kernels/gdn/gdn_device.cuh
+- [ ] src/kernels/gdn/gdn.h
+- [ ] src/kernels/gdn/norm_gated.cu
+- [ ] src/kernels/gdn/prefill.cu
+- [ ] src/kernels/gdn/recurrent.cu
+- [ ] src/kernels/gdn/slots_commit.cu
+- [ ] src/kernels/gdn/slots.cu
+- [ ] src/kernels/gdn/tree_plan.h
+- [ ] src/kernels/head/bitmask.cu
+- [ ] src/kernels/head/head_device.cuh
+- [ ] src/kernels/head/head.h
+- [ ] src/kernels/head/penalties.cu
+- [ ] src/kernels/head/pruned_unembed.cu
+- [ ] src/kernels/head/pruned_unembed.h
+- [ ] src/kernels/head/radix.cu
+- [ ] src/kernels/head/select.cu
+- [ ] src/kernels/head/slots.cu
+- [ ] src/kernels/head/topk_lm_head.cu
+- [ ] src/kernels/head/topk_lm_head.h
+- [x] src/kernels/moe/cache.cu
+- [x] src/kernels/moe/cache.h
+- [x] src/kernels/moe/common.cuh
+- [x] src/kernels/moe/decode_formats.cuh
+- [x] src/kernels/moe/down_120a.cu
+- [x] src/kernels/moe/down.cu
+- [x] src/kernels/moe/down_fast_mma.cuh
+- [x] src/kernels/moe/down_fast_stream.cuh
+- [x] src/kernels/moe/down_kquant.cu
+- [x] src/kernels/moe/exl3_decode.cu
+- [x] src/kernels/moe/exl3_prefill.cu
+- [x] src/kernels/moe/iq_dp4a.cu
+- [x] src/kernels/moe/kquant_down_codec.cuh
+- [x] src/kernels/moe/lora.cu
+- [x] src/kernels/moe/moe.h
+- [x] src/kernels/moe/mxfp4_decode.cu
+- [x] src/kernels/moe/nvfp4_bf16tc_120a.cu
+- [x] src/kernels/moe/nvfp4_bf16tc.cu
+- [x] src/kernels/moe/nvfp4_bf16tc.cuh
+- [x] src/kernels/moe/nvfp4_decode.h
+- [x] src/kernels/moe/repack.cu
+- [x] src/kernels/moe/route.cu
+- [x] src/kernels/moe/s8tc_device.cuh
+- [x] src/kernels/moe/s8tc_down.cu
+- [x] src/kernels/moe/s8tc_up.cu
+- [x] src/kernels/moe/spill_ring.cu
+- [x] src/kernels/moe/spill_ring.h
+- [x] src/kernels/moe/up_120a.cu
+- [x] src/kernels/moe/up.cu
+- [x] src/kernels/moe/up_fast.cuh
+- [x] src/kernels/moe/up_kquant.cu
+- [x] src/kernels/moe/wgemm_120a.cu
+- [x] src/kernels/moe/wgemm_common.cuh
+- [x] src/kernels/moe/wgemm.cu
+- [x] src/kernels/moe/wgemm_fp8.cu
+- [x] src/kernels/moe/wgemm_int8.cu
+- [x] src/kernels/moe/wgemm_mx_common.cuh
+- [x] src/kernels/moe/wgemm_mxfp4_120a.cu
+- [x] src/kernels/moe/wgemm_mxfp8_120a.cu
+- [x] src/kernels/moe/wgemm_q8.cu
+- [x] src/kernels/moe/wgemm_q8_formats.cuh
+- [ ] src/kernels/norm/mhc.cu
+- [ ] src/kernels/norm/mhc.h
+- [ ] src/kernels/norm/norm.cu
+- [ ] src/kernels/norm/norm.h
+- [ ] src/kernels/rope/rope.cu
+- [ ] src/kernels/rope/rope.h
+- [x] src/lora/fold.cu
+- [x] src/lora/fold_layout.h
+- [x] src/lora/keys.cpp
+- [x] src/lora/lora.h
+- [x] src/lora/stack.cpp
+- [x] src/lora/stack_parse.cpp
+- [x] src/lora/stack_types.h
+- [x] src/mem/admission.cpp
+- [x] src/mem/admission.h
+- [x] src/mem/layout.h
+- [x] src/mem/plan.cpp
+- [x] src/mem/plan.h
+- [x] src/mem/pool.h
+- [x] src/mem/profile.cpp
+- [x] src/mem/profile.h
+- [x] src/mem/solver.cpp
+- [x] src/mem/solver.h
+- [x] src/mem/vmm_layout.h
+- [ ] src/models/common/adapter_stage.h
+- [ ] src/models/common/batch.h
+- [ ] src/models/common/dflash2/config.cpp
+- [ ] src/models/common/dflash2_config.h
+- [ ] src/models/common/dflash2/forward.cpp
+- [ ] src/models/common/dflash2/graph.cpp
+- [ ] src/models/common/dflash2.h
+- [ ] src/models/common/dflash2/internal.h
+- [ ] src/models/common/dflash2/kernels/attn.cu
+- [ ] src/models/common/dflash2/kernels/device.cuh
+- [ ] src/models/common/dflash2/kernels/gemv.cu
+- [ ] src/models/common/dflash2/kernels.h
+- [ ] src/models/common/dflash2/kernels/q4_topk.cu
+- [ ] src/models/common/dflash2/kernels/select_common.cuh
+- [ ] src/models/common/dflash2/kernels/select_tree.cu
+- [ ] src/models/common/dflash2/kernels/select_walk.cu
+- [ ] src/models/common/dflash2/load.cpp
+- [ ] src/models/common/dflash2/slots.cpp
+- [ ] src/models/common/elastic.cpp
+- [ ] src/models/common/elastic.h
+- [ ] src/models/common/elastic_plan.cpp
+- [ ] src/models/common/elastic_plan.h
+- [ ] src/models/common/expert_tier.cpp
+- [ ] src/models/common/expert_tier.h
+- [ ] src/models/common/expert_tier_host.h
+- [ ] src/models/common/expert_tier_plan.cpp
+- [ ] src/models/common/expert_tier_plan.h
+- [ ] src/models/common/footprint.cpp
+- [ ] src/models/common/footprint.h
+- [ ] src/models/common/graph.h
+- [ ] src/models/common/graph_host.h
+- [ ] src/models/common/head_policy.h
+- [ ] src/models/common/hybrid.h
+- [ ] src/models/common/hybrid/kernels/device.cuh
+- [ ] src/models/common/hybrid/kernels/ops.cu
+- [ ] src/models/common/kv_lifecycle.cpp
+- [ ] src/models/common/kv_lifecycle.h
+- [ ] src/models/common/kv_mirror.cpp
+- [ ] src/models/common/kv_mirror.h
+- [ ] src/models/common/kv_resident.cpp
+- [ ] src/models/common/kv_resident.h
+- [ ] src/models/common/loader.cpp
+- [ ] src/models/common/loader.h
+- [ ] src/models/common/logprob_capture.cpp
+- [ ] src/models/common/logprob_capture.h
+- [ ] src/models/common/logprob_math.cpp
+- [ ] src/models/common/logprob_math.h
+- [ ] src/models/common/model.h
+- [ ] src/models/common/moe_lora.h
+- [ ] src/models/common/probe.h
+- [ ] src/models/common/pruned_head.h
+- [ ] src/models/common/reclaim.cpp
+- [ ] src/models/common/reclaim.h
+- [ ] src/models/common/registry.cpp
+- [ ] src/models/common/registry.h
+- [ ] src/models/common/sampler.cpp
+- [ ] src/models/common/sampler.h
+- [ ] src/models/common/spec/auto_budget.cpp
+- [ ] src/models/common/spec/auto_budget.h
+- [ ] src/models/common/spec/draft_io.h
+- [ ] src/models/common/spec/make.cpp
+- [ ] src/models/common/spec/mtp.cpp
+- [ ] src/models/common/spec/mtp.h
+- [ ] src/models/common/spec/mtp_ops.h
+- [ ] src/models/common/spec/mtp_pool.cpp
+- [ ] src/models/common/spec/mtp_pool.h
+- [ ] src/models/common/spec/pending_commits.cpp
+- [ ] src/models/common/spec/pending_commits.h
+- [ ] src/models/common/spec/pending_commits_host.cpp
+- [ ] src/models/common/spec/policy.cpp
+- [ ] src/models/common/spec/policy.h
+- [ ] src/models/common/spec/round.h
+- [ ] src/models/common/spec/suffix.cpp
+- [ ] src/models/common/spec/suffix_drafter.cpp
+- [ ] src/models/common/spec/suffix_drafter.h
+- [ ] src/models/common/spec/suffix.h
+- [ ] src/models/common/spec/suffix_hybrid.h
+- [ ] src/models/common/spec/verify.cpp
+- [ ] src/models/common/spec/verify_cuda.cpp
+- [ ] src/models/common/spec/verify.h
+- [ ] src/models/common/spec/window.h
+- [ ] src/models/common/spill/avx2.cpp
+- [ ] src/models/common/spill/avx2_vnni.cpp
+- [ ] src/models/common/spill/avx512.cpp
+- [ ] src/models/common/spill/forward.cpp
+- [ ] src/models/common/spill/host.cpp
+- [ ] src/models/common/spill/host.h
+- [ ] src/models/common/spill_moe.h
+- [ ] src/models/common/spill/quant_avx2.cpp
+- [ ] src/models/common/spill/quant_avx2_int.h
+- [ ] src/models/common/spill/quant_avx512.cpp
+- [ ] src/models/common/spill/quant.h
+- [ ] src/models/common/spill/quant_scalar.cpp
+- [ ] src/models/common/step_graph.cpp
+- [ ] src/models/common/step_graph.h
+- [ ] src/models/common/vision.h
+- [ ] src/models/common/vision/host.cpp
+- [ ] src/models/common/vision/kernels/device.cuh
+- [ ] src/models/common/vision/kernels.h
+- [ ] src/models/common/vision/kernels/vit_merger.cu
+- [ ] src/models/common/vision/layout.h
+- [ ] src/models/common/vision/probe.cpp
+- [ ] src/models/common/vision/probe.h
+- [ ] src/models/common/vision/vit_merger.cpp
+- [ ] src/models/common/vision/vit_merger.h
+- [ ] src/models/common/vision/vit_merger_layout.h
+- [ ] src/models/deepseek/arch.h
+- [ ] src/models/deepseek/deepseek.cpp
+- [ ] src/models/deepseek/deepseek.h
+- [ ] src/models/deepseek/dspark/forward.cpp
+- [ ] src/models/deepseek/dspark.h
+- [ ] src/models/deepseek/dspark/load.cpp
+- [ ] src/models/deepseek/engram.cpp
+- [ ] src/models/deepseek/engram.h
+- [ ] src/models/deepseek/engram_host.cpp
+- [ ] src/models/deepseek/engram_host.h
+- [ ] src/models/deepseek/expert_layout.h
+- [ ] src/models/deepseek/forward.cpp
+- [ ] src/models/deepseek/forward.h
+- [ ] src/models/deepseek/kernels/dspark.cu
+- [ ] src/models/deepseek/kernels/engram.cu
+- [ ] src/models/deepseek/kernels/vision.cu
+- [ ] src/models/deepseek/load.cpp
+- [ ] src/models/deepseek/load.h
+- [ ] src/models/deepseek/names.cpp
+- [ ] src/models/deepseek/names.h
+- [ ] src/models/deepseek/probe.cpp
+- [ ] src/models/deepseek/probe.h
+- [ ] src/models/deepseek/prompt.cpp
+- [ ] src/models/deepseek/prompt.h
+- [ ] src/models/deepseek/state.cpp
+- [ ] src/models/deepseek/state.h
+- [ ] src/models/deepseek/vision.cpp
+- [ ] src/models/deepseek/vision.h
+- [ ] src/models/deepseek/vision_layout.h
+- [ ] src/models/inkling2/arch.h
+- [ ] src/models/inkling2/batch.cpp
+- [ ] src/models/inkling2/dspark/forward.cpp
+- [ ] src/models/inkling2/dspark.h
+- [ ] src/models/inkling2/dspark/load.cpp
+- [ ] src/models/inkling2/forward.cpp
+- [ ] src/models/inkling2/inkling2.cpp
+- [ ] src/models/inkling2/inkling2.h
+- [ ] src/models/inkling2/internal.h
+- [ ] src/models/inkling2/kernels/draft/attention.cu
+- [ ] src/models/inkling2/kernels/draft/block.cu
+- [ ] src/models/inkling2/kernels/draft/device.cuh
+- [ ] src/models/inkling2/kernels/draft/draft.h
+- [ ] src/models/inkling2/kernels/draft/fold.cu
+- [ ] src/models/inkling2/kernels/draft/markov.cu
+- [ ] src/models/inkling2/kernels/draft/ops_dyn.cuh
+- [ ] src/models/inkling2/kernels/draft/rng.cuh
+- [ ] src/models/inkling2/kernels.h
+- [ ] src/models/inkling2/kernels/ops.cuh
+- [ ] src/models/inkling2/kernels/vision/vision.cu
+- [ ] src/models/inkling2/kernels/vision/vision.h
+- [ ] src/models/inkling2/load.cpp
+- [ ] src/models/inkling2/load_host.cpp
+- [ ] src/models/inkling2/load_host.h
+- [ ] src/models/inkling2/names.cpp
+- [ ] src/models/inkling2/names.h
+- [ ] src/models/inkling2/probe.cpp
+- [ ] src/models/inkling2/probe.h
+- [ ] src/models/inkling2/prompt.cpp
+- [ ] src/models/inkling2/prompt.h
+- [ ] src/models/inkling2/spec.cpp
+- [ ] src/models/inkling2/state.cpp
+- [ ] src/models/inkling2/vision.cpp
+- [ ] src/models/inkling2/vision.h
+- [ ] src/models/inkling2/vision_layout.h
+- [ ] src/models/muse_glimmer/arch.h
+- [ ] src/models/muse_glimmer/batch.cpp
+- [ ] src/models/muse_glimmer/forward.cpp
+- [ ] src/models/muse_glimmer/internal.h
+- [ ] src/models/muse_glimmer/kernels.h
+- [ ] src/models/muse_glimmer/kernels/ops.cu
+- [ ] src/models/muse_glimmer/load.cpp
+- [ ] src/models/muse_glimmer/muse_glimmer.cpp
+- [ ] src/models/muse_glimmer/muse_glimmer.h
+- [ ] src/models/muse_glimmer/names.cpp
+- [ ] src/models/muse_glimmer/names.h
+- [ ] src/models/muse_glimmer/probe.cpp
+- [ ] src/models/muse_glimmer/probe.h
+- [ ] src/models/muse_glimmer/prompt.cpp
+- [ ] src/models/muse_glimmer/prompt.h
+- [ ] src/models/muse_glimmer/state.cpp
+- [ ] src/models/muse_glimmer/vision.cpp
+- [ ] src/models/muse_glimmer/vision.h
+- [ ] src/models/muse_glimmer/vision_layout.cpp
+- [ ] src/models/muse_glimmer/vision_layout.h
+- [ ] src/models/nemochonk/arch.h
+- [ ] src/models/nemochonk/batch.cpp
+- [ ] src/models/nemochonk/decode.cpp
+- [ ] src/models/nemochonk/internal.h
+- [ ] src/models/nemochonk/kernels/gdp.cu
+- [ ] src/models/nemochonk/kernels/gdp_wy.cu
+- [ ] src/models/nemochonk/kernels.h
+- [ ] src/models/nemochonk/kernels/vision.cu
+- [ ] src/models/nemochonk/kernels/wide_residual.cu
+- [ ] src/models/nemochonk/load.cpp
+- [ ] src/models/nemochonk/load.h
+- [ ] src/models/nemochonk/load_host.cpp
+- [ ] src/models/nemochonk/load_host.h
+- [ ] src/models/nemochonk/mtp/forward.cpp
+- [ ] src/models/nemochonk/mtp.h
+- [ ] src/models/nemochonk/mtp/load.cpp
+- [ ] src/models/nemochonk/names.cpp
+- [ ] src/models/nemochonk/names.h
+- [ ] src/models/nemochonk/nemochonk.cpp
+- [ ] src/models/nemochonk/nemochonk.h
+- [ ] src/models/nemochonk/prefill.cpp
+- [ ] src/models/nemochonk/probe.cpp
+- [ ] src/models/nemochonk/probe.h
+- [ ] src/models/nemochonk/prompt.cpp
+- [ ] src/models/nemochonk/prompt.h
+- [ ] src/models/nemochonk/spec.cpp
+- [ ] src/models/nemochonk/state.cpp
+- [ ] src/models/nemochonk/state.h
+- [ ] src/models/nemochonk/vision.cpp
+- [ ] src/models/nemochonk/vision.h
+- [ ] src/models/nemochonk/vision_layout.h
+- [ ] src/models/qwen35/adapters.cpp
+- [ ] src/models/qwen35/adapters.h
+- [ ] src/models/qwen35/arch.h
+- [ ] src/models/qwen35/batch.cpp
+- [ ] src/models/qwen35/forward.cpp
+- [ ] src/models/qwen35/internal.h
+- [ ] src/models/qwen35/load.cpp
+- [ ] src/models/qwen35/mtp/forward.cpp
+- [ ] src/models/qwen35/mtp.h
+- [ ] src/models/qwen35/mtp/load.cpp
+- [ ] src/models/qwen35/probe.cpp
+- [ ] src/models/qwen35/probe.h
+- [ ] src/models/qwen35/prompt.cpp
+- [ ] src/models/qwen35/prompt.h
+- [ ] src/models/qwen35/qwen35.cpp
+- [ ] src/models/qwen35/qwen35.h
+- [ ] src/models/qwen35/state.cpp
+- [ ] src/models/qwen4/adapters.cpp
+- [ ] src/models/qwen4/adapters.h
+- [ ] src/models/qwen4/arch.h
+- [ ] src/models/qwen4/batch.cpp
+- [ ] src/models/qwen4/forward.cpp
+- [ ] src/models/qwen4/internal.h
+- [ ] src/models/qwen4/kernels.h
+- [ ] src/models/qwen4/kernels/hc_cluster.cu
+- [ ] src/models/qwen4/kernels/ops.cu
+- [ ] src/models/qwen4/kernels/ple_dequant.cuh
+- [ ] src/models/qwen4/kernels/ple_tree.h
+- [ ] src/models/qwen4/kernels/slots.cu
+- [ ] src/models/qwen4/load.cpp
+- [ ] src/models/qwen4/mtp/forward.cpp
+- [ ] src/models/qwen4/mtp.h
+- [ ] src/models/qwen4/mtp/load.cpp
+- [ ] src/models/qwen4/ple.cpp
+- [ ] src/models/qwen4/ple.h
+- [ ] src/models/qwen4/probe.cpp
+- [ ] src/models/qwen4/probe.h
+- [ ] src/models/qwen4/prompt.cpp
+- [ ] src/models/qwen4/prompt.h
+- [ ] src/models/qwen4/qwen4.cpp
+- [ ] src/models/qwen4/qwen4.h
+- [ ] src/models/qwen4/spec.cpp
+- [ ] src/models/qwen4/state.cpp
+- [ ] src/nn/attn.cpp
+- [ ] src/nn/attn.h
+- [ ] src/nn/ctx.h
+- [ ] src/nn/dispatch.cpp
+- [ ] src/nn/dispatch.h
+- [ ] src/nn/embedding.cpp
+- [ ] src/nn/embedding.h
+- [ ] src/nn/head.cpp
+- [ ] src/nn/head.h
+- [ ] src/nn/internal.h
+- [ ] src/nn/linear.cpp
+- [ ] src/nn/linear.h
+- [ ] src/nn/mla.cpp
+- [ ] src/nn/mla.h
+- [ ] src/nn/mlp.cpp
+- [ ] src/nn/mlp.h
+- [ ] src/nn/moe.cpp
+- [ ] src/nn/moe.h
+- [ ] src/nn/norm.cpp
+- [ ] src/nn/norm.h
+- [ ] src/nn/tensor.h
+- [ ] src/serve/admin.cpp
+- [ ] src/serve/admin.h
+- [ ] src/serve/anthropic.cpp
+- [ ] src/serve/auth.h
+- [ ] src/serve/chat.cpp
+- [ ] src/serve/chat.h
+- [ ] src/serve/completions.cpp
+- [ ] src/serve/history.cpp
+- [ ] src/serve/history.h
+- [ ] src/serve/http.cpp
+- [ ] src/serve/http.h
+- [ ] src/serve/i18n.cpp
+- [ ] src/serve/i18n.h
+- [ ] src/serve/media.cpp
+- [ ] src/serve/media.h
+- [ ] src/serve/metrics.cpp
+- [ ] src/serve/metrics.h
+- [ ] src/serve/openai.cpp
+- [ ] src/serve/openai.h
+- [ ] src/serve/openapi.cpp
+- [ ] src/serve/pipeline.cpp
+- [ ] src/serve/pipeline.h
+- [ ] src/serve/protocol.cpp
+- [ ] src/serve/protocol.h
+- [ ] src/serve/reactor.cpp
+- [ ] src/serve/reactor.h
+- [ ] src/serve/responses.cpp
+- [ ] src/serve/router.cpp
+- [ ] src/serve/router.h
+- [ ] src/serve/routes.h
+- [ ] src/serve/telemetry.cpp
+- [ ] src/serve/telemetry.h
+- [ ] src/serve/trace.cpp
+- [ ] src/serve/trace.h
+- [ ] src/text/channels.cpp
+- [ ] src/text/channels.h
+- [ ] src/text/chat.cpp
+- [ ] src/text/chat.h
+- [ ] src/text/chat_internal.h
+- [ ] src/text/chat_stream.cpp
+- [ ] src/text/chat_tool.cpp
+- [ ] src/text/chat_tool.h
+- [ ] src/text/grammar.cpp
+- [ ] src/text/grammar.h
+- [ ] src/text/jinja.cpp
+- [ ] src/text/jinja.h
+- [ ] src/text/limits.h
+- [ ] src/text/pretokenize.cpp
+- [ ] src/text/pretokenize.h
+- [ ] src/text/pyjson.cpp
+- [ ] src/text/pyjson.h
+- [ ] src/text/tokenizer.cpp
+- [ ] src/text/tokenizer.h
+- [ ] src/text/tool_args.cpp
+- [ ] src/text/tool_args.h
+- [ ] src/text/unicode.cpp
+- [ ] src/text/unicode.h
+- [x] src/tier/budget.h
+- [x] src/tier/chunked_slab.cpp
+- [x] src/tier/chunked_slab.h
+- [x] src/tier/disk.cpp
+- [x] src/tier/disk.h
+- [x] src/tier/host_ram.cpp
+- [x] src/tier/internal.h
+- [x] src/tier/make.cpp
+- [x] src/tier/prefix.h
+- [x] src/tier/slab.cpp
+- [x] src/tier/slab.h
+- [x] src/tier/state.h
+- [x] src/weights/edit.cpp
+- [x] src/weights/edit.h
+- [x] src/weights/edit_upload.cpp
+- [x] src/weights/exl3.cpp
+- [x] src/weights/exl3.h
+- [x] src/weights/exl3_upload.cpp
+- [x] src/weights/exl3_upload.h
+- [x] src/weights/host_table.cpp
+- [x] src/weights/host_table.h
+- [x] src/weights/host_table_uva.cpp
+- [x] src/weights/host_table_uva.h
+- [x] src/weights/io/checkpoint.cpp
+- [x] src/weights/io/checkpoint.h
+- [x] src/weights/io/gguf.cpp
+- [x] src/weights/io/gguf.h
+- [x] src/weights/io/pack_v3.cpp
+- [x] src/weights/io/pack_v3.h
+- [x] src/weights/io/safetensors.cpp
+- [x] src/weights/io/safetensors.h
+- [x] src/weights/iq_grids.h
+- [x] src/weights/layout.h
+- [x] src/weights/nvfp4_reorder.cpp
+- [x] src/weights/nvfp4_reorder.h
+- [x] src/weights/policy.cpp
+- [x] src/weights/qcache.cpp
+- [x] src/weights/qcache.h
+- [x] src/weights/quant_blocks.h
+- [x] src/weights/repack.h
+- [x] src/weights/repack_moe.cpp
+- [x] src/weights/repack_mxfp4.cpp
+- [x] src/weights/tile_layout.h
