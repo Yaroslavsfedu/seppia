@@ -654,8 +654,8 @@
 - [x] src/serve/media.h
 - [x] src/serve/metrics.cpp
 - [x] src/serve/metrics.h
-- [ ] src/serve/openai.cpp
-- [ ] src/serve/openai.h
+- [x] src/serve/openai.cpp
+- [x] src/serve/openai.h
 - [ ] src/serve/openapi.cpp
 - [ ] src/serve/pipeline.cpp
 - [ ] src/serve/pipeline.h

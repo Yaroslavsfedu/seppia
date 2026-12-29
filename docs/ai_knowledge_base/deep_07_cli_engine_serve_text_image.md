@@ -3507,3 +3507,139 @@ Prometheus-экспорт метрик + гистограммы латентно
   - format_gpu_section(out, devices). format_perf_notes(out, snaps).
   - format_histogram: seppia_ttft_seconds (ttft_), seppia_tpot_seconds (tpot_), seppia_itl_seconds (itl_), seppia_request_queue_time_seconds (queue_wait_), seppia_e2e_request_latency_seconds (e2e_).
   - return out.
+
+## src/serve/openai.h (156 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от engine/scheduler.h, image/image.h, seppia/engine.h, text/{chat,grammar,tokenizer}.h, nlohmann/json.
+
+### Типы и структуры
+- using Json = nlohmann::ordered_json.
+- **BadRequest : runtime_error** — ctor(message, param = nullopt, status = 400); поля param (optional<string>), status (int).
+- **RequestCancelled : runtime_error** — конструкторы наследуются.
+- **Bound** — {double value; const char* text}.
+- **ImageOptions** — {enabled = true; allow_remote_urls = true; limits: image::Limits{}; max_images = 16; max_total_tokens = 32768; fetch_total_timeout_ms = 15000}.
+- **CacheBreakpointPlan** — {array<int, 4> message_indices{−1,−1,−1,−1}; count = 0; has_tools_breakpoint = false}.
+- **ChatRequest** — {prompt_ids; prefill_ids; images: vector<PromptImage>; checkpoint_splits: array<int,4>{0,0,0,0}; checkpoint_split_count = 0; has_explicit_cache_control = false; max_new_tokens = 0; sampling{}; stop: vector<string>; tools: Json; tool_choice: text::ToolChoice{}; parallel_tool_calls = true; enable_thinking = true; thinking_budget_tokens: optional<int>; response_format: text::ResponseFormat{}; stream = false; include_usage = false; want_logprobs = false; logprobs_top_k = 0; is_legacy_completions = false; echo_prefix; suffix; cache_prompt = true}.
+- **ParseOptions** — {structured_outputs = true; check_room = true; cache_plan: const CacheBreakpointPlan* = null; default_effort: string_view{}; cancel{}; image_cache: ImageCache* = null; tenant_ns = 0; cache_prompt_allowed = true}.
+
+### Функции (объявления)
+- void validate_chat_body_cheap(body, structured_outputs); void validate_completions_body_cheap(body); void validate_service_tier(value); void validate_prompt_cache_key(value).
+- const Json* find_non_null(body, key); optional<bool> parse_bool_field(body, key); optional<int64> parse_int_field(body, key, lo = nullopt, hi = nullopt); optional<double> parse_float_field(body, key, lo, hi); vector<pair<int32, float>> parse_logit_bias(body, vocab_size); void parse_sampling_fields(body, defaults, vocab_size, out); vector<string> parse_stop_field(body); void parse_stream_options(body, stream, include_usage).
+- ChatRequest parse_request(body, fmt, max_model_len, defaults = {}, image_options = {}, options = {}); ChatRequest parse_completions_request(body, fmt, max_model_len, defaults = {}, supports_prompt_logprobs = false).
+- Json error_body(status, message, param = nullopt); Json delta_json(delta); Json timings_json(stats); Json chunk_json(id, created, model_id, delta, finish_reason, include_usage, logprobs = null, tok = null); Json usage_chunk_json(id, created, model_id, prompt_tokens, completion_tokens, cached_tokens = 0, reasoning_tokens = 0); Json completion_json(id, created, model_id, result, prompt_tokens, completion_tokens, cached_tokens = 0, logprobs = null, tok = null); Json legacy_completion_json(...); Json legacy_chunk_json(...); Json legacy_usage_chunk_json(...).
+- string dump(const Json& value).
+
+## src/serve/openai.cpp (1283 строки)
+
+Парсинг OpenAI chat/completions-запросов + форматирование ответов. Неймспейс seppia::serve. Зависит от core/{log,parse}.h, serve/{media,protocol}.h, seppia/{draft,edit,kv}.h, text/{pyjson,unicode}.h.
+
+### Анонимный неймспейс (часть 1)
+- **range_message(key, lo, hi)** — "'<key>' must be in [<lo.text|None>, <hi.text|None>]".
+- **saturate_i64(v)** — ≥ 2^63 → INT64_MAX; ≤ −2^63 → INT64_MIN; иначе int64(v).
+- **clamp_int(v)** — clamp<int64>(v, INT_MIN, INT_MAX) → int.
+- **ImagePart** — {where: string; uri: const string*; base64: const string*}.
+- **is_image_part(part)** — object && type ∈ {image_url, input_image, image}.
+- **trim_excess_images(messages, max_images, total) → Json** — keep = max_images; dropped = total − keep. По messages: content array → image parts: seen < keep → kept; иначе last_dropped_msg = i, found_dropped = true; ++seen. Не-image → kept всегда. note = "[Note: the user attached <total> images, but only up to <keep> are supported; the first <keep> images were provided and <dropped> extra were omitted.]". found_dropped → trimmed[last_dropped_msg].content.push_back({type: text, text: note}). log::warn "serve: request attached ...". return trimmed.
+- **collect_images(messages) → vector<ImagePart>** — !array → пусто. По messages (object, content array): image parts. role не user/tool → BadRequest "image content parts are only supported in user and tool messages (got role '<r>')". where = "messages[i].content[j]". uri: part["image_url"].object ? string_at(*url, "url") : string_at(part, "image_url"); затем string_at(part, "image"); string_at(part, "url"); source.object: type == "base64" → base64 = string_at(*source, "data"); type == "url" → uri = string_at(*source, "url"). !uri && !base64 → BadRequest "<where>: an image part needs a data: URI or https:// URL (image_url.url)". push.
+- **ExpandedImageSpan** — {start_pos = 0; token_count = 0}.
+- **decode_uncached_image(img) → CachedImage** — width/height/token_count = img.tokens()/pixel_hash = img.hash; rgb = make_shared(move(img.rgb)). (digest не заполняется.)
+- k_max_request_image_rgb_bytes = 512 MiB.
+- **expand_images(parts, options, placeholder_id, image_start_id, image_end_id, cancel, image_cache, tenant_ns, ids, images, spans_out)** — placeholders = count(ids, placeholder_id); != parts.size() → BadRequest "message text must not contain the image placeholder token in a request with images". fetch_deadline = now + max(1, fetch_total_timeout_ms) ms. По part: cancel.is_requested() → RequestCancelled "request cancelled during image expansion".
+  - part.uri: "data:" (icase) → image_cache ? decode_data_uri(uri, limits, tenant) : decode_uncached_image(decode_data_uri(uri, limits)). "https://" → zdr → BadRequest "remote image URLs are disabled in ZDR mode"; !allow_remote_urls → BadRequest "remote image URLs are disabled on this server"; fetch_remote_image_bytes → cancel → RequestCancelled "request cancelled during image URL fetch"; fail → BadRequest "<where>: <fetch_error>". decode_bytes/decode. Иначе → BadRequest "<where>: image URL must be a data: URI or https:// URL".
+  - part.base64 → decode_base64 (через кеш или инлайн: decode_base64 → decode).
+  - catch image::Error → BadRequest "<where>: <what>".
+  - total_image_tokens += token_count. img_rgb_bytes = rgb ? size : 0. img_rgb_bytes > 512 MiB || total > 512 MiB − img → BadRequest "decoded images in request exceed maximum memory limit of 512 MiB". total_image_tokens > max_total_tokens → BadRequest "the images of the request take <n> tokens; at most <max> are accepted".
+  - expanded: extra_wrap = ((start ≥ 0) + (end ≥ 0))·decoded.size(). reserve(ids.size() + total_image_tokens + extra_wrap). spans_out.clear/reserve. next = 0. По id: != placeholder → push. Иначе img = decoded[next++]; wrap_start = expanded.size(); start ≥ 0 → push(start); entry{token_pos = expanded.size(), height_px, width_px}; по k < token_count: push(image::token_id(img.pixel_hash, k)); end ≥ 0 → push(end); spans_out.push({wrap_start, expanded.size() − wrap_start}); entry.rgb = move(img.rgb); entry.cached_digest = img.digest; images.push(move(entry)). ids = move(expanded).
+- **expand_prefix_images(unexpanded_prefix, placeholder_id, full_expanded_ids, spans, expanded_out) → bool** — spans пусты || placeholder < 0 → assign(prefix); true. img_count = 0; total_len = prefix.size(). По id == placeholder: img_count ≥ spans.size() → false; span = spans[img_count++]; start < 0 || count < 0 || start + count > full.size() → false; total_len += count − 1. reserve(total_len). image_index = 0. По id: != placeholder → push. Иначе span = spans[image_index++]; insert full[start..start+count). true.
+- **usage_json(prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens)** — clamped_cached = clamp(cached, 0, max(0, prompt)); clamped_reasoning = clamp(reasoning, 0, max(0, completion)). {prompt_tokens, completion_tokens, total_tokens = сумма, prompt_tokens_details: {cached_tokens}, completion_tokens_details: {reasoning_tokens}}.
+- **parse_response_format(body, structured_outputs) → text::ResponseFormat** — rf = find_non_null("response_format"); нет → out{}. !is_object → BadRequest "response_format must be an object". kind = string_at(*rf, "type"); нет → "response_format.type must be a string". "text" → out. Не json_object/json_schema → "unsupported response_format.type: <k>". !structured_outputs → "response_format structured outputs are disabled (--structured-outputs off)". json_object → out.kind = json_object. json_schema → js = rf["json_schema"]; нет/не object → BadRequest. name (find_non_null): не строка/пуст → BadRequest "json_schema.name must be a non-empty string". schema: нет/не object → BadRequest "json_schema.schema must be an object". strict (find_non_null): !boolean → BadRequest; is_strict = bool. out.kind = json_schema; out.schema_json = schema->dump(); out.is_strict.
+- **reject_unsupported_fields(body)** — "model" задан: !string → BadRequest. "prompt_cache_key" → validate_prompt_cache_key. "service_tier" → validate_service_tier. "audio"/"prediction"/"web_search_options" заданы → BadRequest "'<k>' is not supported". "modalities" задан: !array → BadRequest; по entry: не строка или != "text" → BadRequest "only 'text' output modality is supported". "functions"/"function_call" заданы → BadRequest "deprecated '<k>' is not supported; use 'tools' and 'tool_choice'". "store" задан: !boolean → BadRequest; true → BadRequest "'store=true' is not supported on this stateless server".
+- **parse_tool_choice(body, tools_ptr, structured_outputs) → text::ToolChoice** — tc = find_non_null("tool_choice"); нет → choice{}. is_string: "auto" → auto_mode; "none" → none; "required" → required; иначе BadRequest "unsupported 'tool_choice': <s>". !is_object → BadRequest "'tool_choice' must be a string or an object".
+  - available: tools_ptr array → по t (object): fn = t["function"] (object → &*fn, иначе &t); name = string_at(*obj, "name"); не пуст → available.push.
+  - tc object: type == "allowed_tools" → mode = string_at("mode"); нет или не auto/required → BadRequest "'tool_choice.mode' must be 'auto' or 'required'". tools = tc["tools"]; нет/не array → BadRequest "'tool_choice.tools' must be an array". По entry: !object → BadRequest; type != "function" → BadRequest "must have type 'function'"; name = fn["name"] или entry["name"]; нет/пуст → BadRequest "requires a function name"; не в available → BadRequest "allowed tool '<name>' is not in 'tools'"; дубликат → skip. subset пуст: mode == required → BadRequest "allowed_tools with mode='required' requires at least one tool"; иначе choice.kind = none; return. Иначе choice.kind = allowed_tools; require_tool = (mode == required); allowed_names = subset.
+    - Иначе (object, не allowed_tools): fn = tc["function"]; name = fn["name"]; type != "function" || name нет/пуст → BadRequest "'tool_choice' object must be {\"type\": \"function\", \"function\": {\"name\": \"...\"}}". choice.kind = named; function_name = name.
+  - !tools_ptr || !array || пуст → BadRequest "'tool_choice' requires a non-empty 'tools' list". available пуст → BadRequest "'tool_choice' requires at least one valid function in 'tools'". named && function_name не в available → BadRequest "tool_choice function '<name>' is not in 'tools'". !structured_outputs → BadRequest "constrained 'tool_choice' requires structured outputs (--structured-outputs on)".
+
+### Публичные парсеры/валидаторы
+- **validate_service_tier(value)** — !string → BadRequest "'service_tier' must be a string". Не ∈ {auto, default, flex, scale, priority} → BadRequest "unsupported 'service_tier': <sv>".
+- **validate_prompt_cache_key(value)** — !string → BadRequest. size > 256 → BadRequest "must be at most 256 characters".
+- **find_non_null(body, key)** — find; end || is_null → null; иначе &*it.
+- **parse_bool_field(body, key)** — нет → nullopt. !boolean → BadRequest "'<key>' must be a boolean". Иначе bool.
+- **parse_int_field(body, key, lo, hi)** — нет → nullopt. is_boolean || !is_number || (float && trunc != value) → BadRequest "'<key>' must be an integer". unsigned → min(uint64, INT64_MAX); integer → get<int64>; float → saturate_i64. (lo && value < lo) || (hi && value > hi) → BadRequest range_message. Иначе value.
+- **parse_float_field(body, key, lo, hi)** — нет → nullopt. boolean/!number → BadRequest "'<key>' must be a number". !isfinite || вне [lo, hi] → BadRequest range_message. Иначе value.
+- **parse_logit_bias(body, vocab_size)** — lb = find_non_null("logit_bias"); нет → пусто. !object → BadRequest "'logit_bias' must be an object mapping token IDs to biases". size > k_max_logit_bias → BadRequest "exceeds maximum of <N> entries". По парам (key, val): key пуст || key[0] не цифра || (size > 1 && key[0] == '0') → BadRequest "invalid token id". from_chars; invalid_argument || ptr != last → BadRequest. ec != {} || token < 0 || ≥ vocab → BadRequest "out of range [0, vocab)". val boolean/!number → BadRequest "bias value ... must be a number". !isfinite || < −100 || > 100 → BadRequest "values must be in [-100.0, 100.0]". push (int32(token), float(bias)).
+- **parse_sampling_fields(body, defaults, vocab_size, out)** — temperature = parse_float_field("temperature", [0, 2]).value_or(defaults.temperature). top_p = parse_float_field("top_p", [0, 1]).value_or(defaults.top_p); ≤ 0 → BadRequest "'top_p' must be in (0, 1]". top_k = parse_int_field("top_k", lo = −1): задан && > 0 → clamp_int; задан && ≤ 0 → nullopt; не задан → defaults.top_k. min_p = [0, 1]. presence_penalty/frequency_penalty = [−2, 2]. repeat_penalty = parse_float_field("repeat_penalty", [0, ∞)); repetition_penalty = аналог; ≤ 0 → BadRequest "must be > 0"; оба заданы && |diff| > 1e−6 → BadRequest "must match when both are set". out.repeat_penalty = rp ?? rep_p ?? defaults.repeat_penalty. repeat_last_n = parse_int_field("repeat_last_n", lo = −1) → clamp_int; иначе defaults. out.logit_bias = parse_logit_bias(body, vocab_size). seed = parse_int_field("seed") → uint64.
+- **parse_stop_field(body)** — "stop": строка → [string]; массив всех строк → все; иначе BadRequest "'stop' must be a string or a list of strings".
+- **parse_stream_options(body, stream, include_usage)** — "stream": !boolean → BadRequest; stream = bool. "stream_options": !object → BadRequest; !stream → BadRequest "'stream_options' may only be set when 'stream' is true"; "include_usage": !boolean → BadRequest; include_usage = bool.
+
+### Анонимный неймспейс (часть 2)
+- **validate_common_sampling_cheap(body, full_penalties)** — n != 1 → BadRequest "only n=1 is supported". best_of != 1 → аналогично. max_tokens (lo = 1). temperature [0, 2]. top_p [0, 1]; ≤ 0 → BadRequest. full_penalties: max_completion_tokens (1), top_k (−1), min_p [0, 1], presence_penalty [−2, 2], frequency_penalty [−2, 2], repeat_penalty ≥ 0 (> 0 иначе BadRequest), repetition_penalty аналогично. parse_stop_field. parse_stream_options.
+
+### void validate_chat_body_cheap(body, structured_outputs)
+- reject_unsupported_fields(body). messages: нет/!array/пуст → BadRequest "'messages' must be a non-empty list". tools: задан && !array → BadRequest "'tools' must be a list". tc = parse_tool_choice(body, tools_ptr, structured_outputs). rf = parse_response_format(body, structured_outputs). tc.is_constrained() && rf.is_constrained() → BadRequest "'tool_choice' cannot be combined with constrained 'response_format'". validate_common_sampling_cheap(body, true).
+
+### void validate_completions_body_cheap(body)
+- prompt: нет → BadRequest "'prompt' is required". !string && !array → BadRequest "'prompt' must be a string or an array". validate_common_sampling_cheap(body, false).
+
+### ChatRequest parse_request(body, fmt, max_model_len, defaults, image_options, options)
+- reject_unsupported_fields(body). n != 1 → BadRequest. best_of != 1 → BadRequest.
+- kwargs = {}; "chat_template_kwargs" задан && text::py::truthy → !object → BadRequest "'chat_template_kwargs' must be an object"; kwargs = *it.
+- effort = kwargs.contains("reasoning_effort") ? kwargs["reasoning_effort"] : Json(); kwargs.erase("reasoning_effort"). find_non_null(body, "reasoning_effort") → effort = *re.
+- et = find_non_null(kwargs, "enable_thinking") ?? find_non_null(body, "enable_thinking"). enable_thinking = true; et задан: !boolean → BadRequest; иначе bool.
+- effort.is_null() && !options.default_effort.empty() → def = trim(default_effort); disables = iequals(def, "none"/"off"); !def.empty() && (et == null || (enable_thinking && !disables)) → effort = string(def).
+- !et && effort.is_string() → lowered = lower(trim); "none"/"off" → enable_thinking = false. kwargs.erase("enable_thinking").
+- messages = body.find("messages"). tools_ptr = find_non_null("tools"); задан && !array → BadRequest "'tools' must be a list".
+- tool_choice = parse_tool_choice(body, tools_ptr, options.structured_outputs). response_format = parse_response_format(body, options.structured_outputs). Оба constrained → BadRequest "'tool_choice' cannot be combined with constrained 'response_format'".
+- chat_opts: reasoning_effort = move(effort); enable_thinking; template_kwargs = move(kwargs); force_tool_call = tool_choice.forces_tool_call(); constrain_json = response_format.is_constrained(); json_schema → response_json_schema = schema_json.
+- msg_ref = messages == end ? k_absent : *messages; tools_ref аналогично.
+- image_parts = collect_images(msg_ref). !empty && !image_options.enabled → BadRequest "this server does not take images (vision is disabled)". !empty && max_images ≤ 0 → BadRequest "the request has <n> images; at most 0 are accepted".
+- max_images > 0 && image_parts.size() > max_images → trimmed_messages = trim_excess_images(msg_ref, max_images, size); image_parts.resize(max_images); render_messages = &trimmed_messages. Иначе render_messages = &msg_ref.
+- cache_prompt_requested = options.cache_prompt_allowed && !log::is_zdr() && parse_bool_field("cache_prompt").value_or(true). chat_opts.tenant_ns = options.tenant_ns; chat_opts.cache_prompt = cache_prompt_requested.
+- rendered = fmt.render(*render_messages, tools_ref, chat_opts). request.cache_prompt = cache_prompt_requested. image_spans. placeholder_id = fmt.image_placeholder_id().
+- !image_parts.empty() → expand_images(image_parts, image_options, placeholder_id, fmt.image_start_id(), fmt.image_end_id(), options.cancel, request.cache_prompt ? options.image_cache : null, options.tenant_ns, rendered.ids, request.images, image_spans).
+- room = max_model_len − rendered.ids.size(). options.check_room && room ≤ 0 → BadRequest "prompt has <n> tokens, which exceeds the model's maximum context length of <m> tokens (context_length_exceeded)".
+- max_tokens = parse_int_field("max_completion_tokens", lo = 1) ?? parse_int_field("max_tokens", lo = 1).
+- parse_sampling_fields(body, defaults, vocab_size, request.sampling).
+- "parallel_tool_calls": задан → !boolean → BadRequest; request.parallel_tool_calls = bool.
+- "thinking_budget_tokens" (lo = 1) → request.thinking_budget_tokens = clamp_int.
+- request.stop = parse_stop_field(body). parse_stream_options(body, request.stream, request.include_usage).
+- request.tool_choice = tool_choice. !parallel_tool_calls && kind == auto_mode && !response_format.is_constrained() && options.structured_outputs && tools_ref.is_array() && !empty → tool_choice.enforce_single_call = true.
+- request.enable_thinking; request.response_format; request.max_new_tokens = min(max_tokens.value_or(room), room). tools_ref.is_array() → request.tools = tools_ref.
+- request.cache_prompt → checkpoint splits:
+  - last_user_index = последний индекс message с role == "user".
+  - try_render_split(slice, prev_split, max_split_exclusive) → bool: prefix_rendered = fmt.render(slice, tools_ref, chat_opts) (catch ChatError → false). unexpanded_split = ids.size() − gen_prompt_tokens. gen_prompt_tokens > 0 && placeholder ≥ 0 && найден placeholder в [max(0, unexpanded_split), end) → unexpanded_split = ids.size(). ≤ 0 → false. unexpanded_span = ids[0..unexpanded_split). !expand_prefix_images(span, placeholder, rendered.ids, image_spans, expanded_prefix) → false. split_pos = expanded_prefix.size(); ≤ prev_split || ≥ max_split_exclusive || > rendered.ids.size() → false. equal(expanded_prefix, rendered.ids.begin()) → checkpoint_splits[count++] = split_pos; prev_split = split_pos; true. Иначе false.
+  - append_prefix_split(message_index, prev_split, max_split_exclusive): count ≥ 4 || !array || index < 0 || ≥ size → return. slice = messages[0..index]. try_render_split → return. index < last_user_index → strip из assistant-сообщений ключи "reasoning_content"/"reasoning"/"thinking"; stripped → try_render_split ещё раз.
+  - has_plan_bp = options.cache_plan && (count > 0 || has_tools_breakpoint). has_plan_bp && array → request.has_explicit_cache_control = true; prev_split = 0; max_split_exclusive = rendered.ids.size() + 1.
+    - has_tools_breakpoint && tools array && !empty && count < 4 → probe = [{"role": "user", "content": "\x01__seppia_tool_bp__\x02"}]; probe_rendered = fmt.render(probe, ...); lcp = общий префикс probe_rendered.ids и rendered.ids; split_pos = lcp; > prev_split && < max_split_exclusive → checkpoint_splits[count++] = split_pos; prev_split = split_pos. (catch ChatError → ignore.)
+    - По i < min(count, 4): append_prefix_split(cache_plan->message_indices[i], prev_split, max_split_exclusive).
+  - count == 0 → tail_tokens = rendered.trailing_turn_tokens > gen_prompt_tokens ? trailing + 1 : gen_prompt_tokens. end_split = (tail > 0 && tail < ids.size()) ? ids.size() − tail : 0. prev_split = 0. array && size ≥ 2 → prior_bound = end_split > 0 ? end_split : ids.size(); append_prefix_split(size − 2, prev_split, prior_bound). end_split > prev_split && count < 4 → checkpoint_splits[count++] = end_split.
+- "logprobs": задан → !boolean → BadRequest; want_logprobs = bool. top_logprobs = parse_int_field("top_logprobs", [0, 20]); задан && !want_logprobs → BadRequest "'top_logprobs' may only be set when 'logprobs' is true". want_logprobs → logprobs_top_k = top_logprobs ?? 0; sampling.logprobs = true; sampling.logprobs_top_k = logprobs_top_k.
+- request.prompt_ids = move(rendered.ids); request.prefill_ids = move(rendered.prefill_ids). return request.
+
+### Json error_body(status, message, param)
+- kind: 400 → invalid_request_error; 401 → authentication_error; 404 → not_found_error; 405 → invalid_request_error; 413 → invalid_request_error; 429 → rate_limit_error; 503 → server_busy; иначе server_error.
+- return {error: {message, type: kind, param: has_value ? *param : Json(), code: status}}.
+
+### Json delta_json(text::Delta d)
+- !reasoning_content.empty() → {reasoning_content}. !content.empty() → {content}. tc = *d.tool_call: tc.id.has_value() → {tool_calls: [{index, id, type: function, function: {name: name ?? Json(), arguments}}]}. Иначе {tool_calls: [{index, function: {arguments}}]}.
+
+### Json timings_json(GenerateStats stats)
+- cache_n = clamp(reused, 0, max(0, prompt)). prompt_n = max(0, prompt − cache_n). predicted_n = max(0, generated). prefill_s = isfinite && > 0 ? оно : 0. decode_s аналогично. prompt_ms = prefill_s·1000; predicted_ms = decode_s·1000. prompt_per_second = prefill_s > 0 ? prompt_n/prefill_s : 0. prompt_per_token_ms = prompt_n > 0 ? prompt_ms/prompt_n : 0. predicted_denom = predicted_n > 1 ? predicted_n − 1 : predicted_n. predicted_per_second = decode_s > 0 ? predicted_denom/decode_s : 0. predicted_per_token_ms = denom > 0 ? predicted_ms/denom : 0.
+- out = {cache_n, prompt_n, prompt_ms, prompt_per_token_ms, prompt_per_second, predicted_n, predicted_ms, predicted_per_token_ms, predicted_per_second}. spec_rounds > 0 → out["spec_rounds"] = spec_rounds; out["draft_n_accepted"] = max(0, spec_accepted_tokens).
+
+### Анонимный неймспейс (часть 3)
+- **token_entry(token_id, logprob, tok)** — entry = {token: "", logprob: isfinite ? logprob : −9999.0f, bytes: []}. tok → raw = token_bytes_view(token_id); entry["token"] = utf8_lossy(raw); по байтам: bytes.push(int(unsigned char(c))).
+- **logprobs_json(rows, tok)** — rows null → Json(). content = array. По row: entry = token_entry(row.token_id, row.logprob, tok); tops = по alt: token_entry(alt.token_id, alt.logprob, tok); entry["top_logprobs"] = tops; content.push(entry). return {content}.
+
+### Json chunk_json(id, created, model_id, delta, finish_reason, include_usage, logprobs, tok)
+- {id, object: "chat.completion.chunk", created, model, system_fingerprint: null, choices: [{index: 0, delta, logprobs: logprobs_json(...), finish_reason: has_value ? *finish_reason : Json()}]}. include_usage → c["usage"] = null.
+
+### Json usage_chunk_json(id, created, model_id, prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens)
+- {id, object: "chat.completion.chunk", created, model, system_fingerprint: null, choices: [], usage: usage_json(...)}.
+
+### Json completion_json(id, created, model_id, result: text::Completion, prompt_tokens, completion_tokens, cached_tokens, logprobs, tok)
+- message = {role: "assistant", content: (!content.empty() || tool_calls.empty()) ? Json(content) : Json(), refusal: null}. !reasoning_content.empty() → message["reasoning_content"]. !tool_calls.empty() → calls = по tc: {id, type: function, function: {name, arguments: arguments.empty() ? "{}" : arguments}}; message["tool_calls"] = calls.
+- return {id, object: "chat.completion", created, model, system_fingerprint: null, choices: [{index: 0, message, logprobs: logprobs_json(...), finish_reason: result.finish_reason ?? Json()}], usage: usage_json(prompt, completion, cached, result.reasoning_tokens)}.
+
+### string dump(const Json& value)
+- value.dump(-1, ' ', false, error_handler_t::replace).
