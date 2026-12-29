@@ -3325,3 +3325,89 @@ launch_bounds(256). (src_taps uint2*, dst_taps uint2*, commit_dev, row_vec). ste
 - spill_experts && spill_moe == null → perf::note("moe_cache", "nemochonk: MoE experts spilling through GPU LRU cache").
 - return w.
 
+## src/models/nemochonk/load.h (27 строк)
+
+Публичный загрузчик Nemochonk. `seppia::models::nemochonk`. Зависит от weights/io/checkpoint.h, models/nemochonk/internal.h.
+
+- **tensor_numel(ti) → size_t** (inline noexcept) — shape пуст → 0; иначе произведение всех d.
+- **load_weights(cfg, model, stream) → unique_ptr<Weights>** — см. load.cpp.
+- **can_stack_same_storage(a, b) → bool** (noexcept) — см. load.cpp.
+- **build_stacked_proj_group(heap, items, mxfp8_linear_scales, stream) → StackedProjGroup** — см. load.cpp.
+
+## src/models/nemochonk/load_host.h (177 строк)
+
+CPU-хелперы загрузки Nemochonk. `seppia::models::nemochonk`. Зависит от weights/io/checkpoint.h, core/{math,os}.h, seppia/vram.h, lora/lora.h, weights/layout.h, seppia/weights.h, models/nemochonk/arch.h, mem/layout.h.
+
+### Константы и структуры
+- **open_adapters(arch, files) → lora::Stack** — объявление (реализация в load_host.cpp).
+- **k_moe_miss_weights** — array<float, 28>: {1.412 ×3, 1.353, 1.324, 1.265, 1.059 ×6, 0.941 ×8, 0.824 ×4, 0.735 ×4}. Веса приоритета VRAM-слотов MoE-экспертов по слоям.
+- **k_mtp_moe_slot_weight = 6.0f**.
+- **MoeSpillSlotPlan** — {bool is_spilled = false; int floor_slots = 0; int mtp_vram_slots = −1; vector<int> layer_vram_slots; vector<int> layer_fetch_scratch_slots}.
+- **MtpBodyPack** — {weights::QuantFormat format; weights::DensePlanes planes}.
+- mtp_native_planes(src, raw_bytes) → DensePlanes; mtp_body_pack(src, facts) → optional<MtpBodyPack>.
+- **MtpMxfp4Layout** — {size_t expert_file_bytes = 0; array<size_t, 2> packed_planes}.
+- **class MtpSource** — (target bundle, drafter_path optional). embedded() = !sidecar_; bundle() = sidecar_ ? *sidecar_ : target_; tierable_mxfp4(trunk_blocks) → MtpMxfp4Layout; tierable_mxfp4_bytes(trunk_blocks) = expert_file_bytes. Приватно: target_; optional<Bundle> sidecar_.
+- same_checkpoint_path(a, b) → bool (noexcept).
+- **RepackedMxfp4Header** (alignas 4096, sizeof == 4096 static_assert) — {char magic[8] = {'S','P','M','X','F','P','4','\0'}; uint32 version = 2; num_layers = 0; experts = 0; w2_layout = mxfp4_col_g32; uint64 fingerprint = 0; blocks_hash = 0; w1_stride_bytes = 0; w2_stride_bytes = 0; w2_plane_offset_bytes = 0; layer_stride_bytes = 0; total_file_bytes = 0; uint8 pad[4096 − 80]}.
+- resolve_spilled_mxfp4_w2_layout(is_gguf, is_file_mmap, w13_format, w2_format, hidden, inter, noted_gguf_mmap_fallback) → ExpertLayout (noexcept).
+- repacked_mxfp4_cache_filename(fingerprint) → string.
+- validate_repacked_mxfp4_header(mf, want) → bool (noexcept).
+- repacked_mxfp4_cache_dirs(model_path, qcache_dir) → vector<path>.
+- find_repacked_mxfp4_cache(model_path, qcache_dir, want) → optional<MappedFile> (noexcept).
+- choose_repack_cache_dir(model_path, qcache_dir, total_file_bytes) → path.
+- resolve_moe_spill_slots(plan, schedule, num_experts, top_k) → MoeSpillSlotPlan.
+- reorder_updates_bf16(src, dst, n_heads, num_updates, head_dim, cols); reorder_updates_f32 аналогично.
+- concat_gdp_conv1d_f32(q_conv, k_conv, v_conv, dst, n_heads, qk_dim, v_dim, num_updates, conv_k).
+- wide_read_from_logit(logits, out, n); wide_write_from_logit(logits, out, n); wide_mix_from_retention_logit(logits, out, n, max_forget); wide_mix_from_gguf_matrix(mat3x3, out_diag3).
+- gdp_neg_exp_a_log(a_log, out, n).
+- quantize_bf16_mxfp8(w_bf16, qscale_f32_or_null, dst_fp8, dst_e8m0, rows, cols).
+- pack_bf16_to_q8_0_host(w_bf16, dst_qs, dst_ds, rows, cols).
+- pack_f32_to_q6_k_host(src, dst_blocks, rows, cols); pack_bf16_to_q6_k_host(w_bf16, dst_blocks, rows, cols); pack_q8_0_to_q6_k_host(src_q8_0, dst_blocks, rows, cols).
+- dequant_f8_e4m3_to_bf16(w_fp8, qscale_f32, dst_bf16, rows, cols).
+- **PrefillArenaDemand** — {need_scratch_bytes/cur_scratch_bytes; need_io_bytes/cur_io_bytes; need_taps_bytes/cur_taps_bytes (все size_t = 0)}.
+- **prefill_arena_reclaim_bytes(d, alloc_gran_bytes = 2 MiB) → size_t** (constexpr noexcept) — aligned_delta(need, cur) = need ≤ cur ? 0 : (gran > 1 ? align_up(delta, gran) : delta). sat_add(sat_add(delta_scratch, delta_io), delta_taps).
+- swizzle_mxfp8_scales_host(linear_e8m0, swizzled_e8m0, rows, cols).
+
+## src/models/nemochonk/load_host.cpp (827 строк)
+
+CPU-реализация хост-хелперов загрузки Nemochonk: квантование Q6_K/Q8_0/MXFP8, reorder, wide-residual логиты, MoE spill-план, MTP-источники. `seppia::models::nemochonk`. Зависит от load_host.h, core/{checked,convert,math,perf}.h, models/nemochonk/{arch,names}.h, weights/tile_layout.h.
+
+### Анонимный неймспейс
+- **reorder_updates_impl<T>(src, dst, n_heads, num_updates, head_dim, cols)** — любые ≤ 0 / null → invalid_argument. row_elems = head_dim·cols. По h, u: src_off = (h·num_updates + u)·row_elems; dst_off = (u·n_heads + h)·row_elems; memcpy dst[dst_off] ← src[src_off]. (Транспонировка [heads, updates] → [updates, heads].)
+- **validate_qat_scale_e8m0(s) → uint8** — bits = bit_cast<uint32>(s); exp = bits >> 23. (bits & 0x807FFFFF) != 0 || exp < 1 || exp > 254 → invalid_argument "QAT qscale_weight must be a positive normal power of two". return (uint8)exp.
+- Константы: k_q6_k_block_elems = 256; k_q6_k_block_bytes = 210; k_q8_0_blocks_per_q6_k = 8; k_q8_0_block_bytes = 34; k_f16_max = 65504.0f.
+- **quantize_q6_k_block(x[256], dst[210])** — по 16 подблоков ib: max_abs/max_val; !isfinite → invalid_argument. max_abs < 1e-30 → sub_scale = 0. Иначе s = −max_val/32; inv_s = 1/s; l = clamp(lrint(x·inv_s), −32, 31); sum_lx = Σ x·l; sum_l2 = Σ l²; sum_l2 > 0 → s = sum_lx/sum_l2 (least squares). max_abs_scale = max |s|. Всё < 1e-30 → memset 0. d_f16 = f32_to_f16(min(max_abs_scale/127, 65504)); d = f16_to_f32; !finite || d == 0 → memset 0. dst[208..210] = d_f16. sc[16] (dst+192) = clamp(lrint(sub_scale·(1/d)), −127, 127). По ib: dl = d·ls; inv_dl = dl != 0 ? 1/dl : 0; q = clamp(lrint(x·inv_dl) + 32, 0, 63) (inv_dl == 0 → 32); quants[ib·16 + k] = q. Упаковка в 2 половины: по half < 2: lh = quants + half·128; ql = dst + half·64; qh = dst + 128 + half·32. По l < 32: q1 = lh[l]; q2 = lh[l + 32]; q3 = lh[l + 64]; q4 = lh[l + 96]. ql[l] = (q1 & 0x0F) | ((q3 & 0x0F) << 4); ql[l + 32] = (q2 & 0x0F) | ((q4 & 0x0F) << 4); qh[l] = ((q1 >> 4) & 3) | (((q2 >> 4) & 3) << 2) | (((q3 >> 4) & 3) << 4) | (((q4 >> 4) & 3) << 6). (llama Q6_K: 2 бита верхних в отдельных полухах.)
+- **is_dir_writable(dir)** — probe = unique_temp_path(dir/".seppia_write_probe"); open_temp_file_exclusive; null → false; fclose; remove; true. catch → false.
+- **has_disk_space_bytes(dir, need)** — create_directories; space(dir).available < need → false; is_dir_writable.
+- **build_lora_alias_table(arch) → AliasTable** — expected_arch = "nemochonk". add(from, to): tok_embeddings→token_embd; mm_embeddings.tok_embeddings→token_embd; token_embd→token_embd; output→output. По блокам b: leaf-ы {attn_q, attn_k, attn_v, attn_gate, ssm_alpha, ssm_beta, attn_output, indexer.attn_q_b, indexer.attn_k, indexer.proj, ffn_up, ffn_down, ffn_latent_down, ffn_latent_up, ffn_up_shexp, ffn_down_shexp, ffn_up_exps, ffn_down_exps} → pfx + leaf → pfx + leaf (identity). По sublayer: layers.<sub>.attention.wq/wk/wv/wo/wo_gate/w_decay/w_beta → blk.<b>.attn_q/attn_k/attn_v/attn_output/attn_gate/ssm_alpha/ssm_beta; indexer.wq_b/wk/weights_proj → indexer.*; ffn.ffn.w1/w2 и feed_forward.w1/w2 → ffn_up/ffn_down; gate → ffn_gate_inp; routed_expert_down_proj/up_proj → ffn_latent_down/up; shared_experts.w1/w2 → ffn_up_shexp/ffn_down_shexp.
+- **build_lora_linear_table(arch) → vector<lora::Linear>** — d = hidden; h = gdn_k_heads; qk = gdn_head_dim; vd = gdp_v_head_dim; r = num_householder; qh = q_heads; hd = head_dim; ih = indexer_q_heads; id = indexer_head_dim. По блокам: gdp → attn_q {h·qk, d}, attn_k {r·h·qk, d}, attn_v {r·h·vd, d}, attn_gate {h·vd, d}, ssm_alpha {h, d}, ssm_beta {r·h, d}, attn_output {d, h·vd}. Иначе → attn_q {qh·hd, d}, attn_k {hd, d}, attn_v {hd, d}, attn_output {d, qh·hd}, indexer.attn_q_b {ih·id, d}, indexer.attn_k {id, d}, indexer.proj {ih, d}. dense → ffn_up {dense_inter, d}, ffn_down {d, dense_inter}. moe → ffn_latent_down {moe_latent, d}, ffn_latent_up {d, moe_latent}, ffn_up_shexp {moe_inter, d}, ffn_down_shexp {d, moe_inter}; experts > 0 → ffn_up_exps {moe_inter, moe_latent, ..., experts}, ffn_down_exps {moe_latent, moe_inter, ..., experts}.
+
+### Публичные функции
+- **open_adapters(arch, files) → lora::Stack** — aliases = build_lora_alias_table; stack = lora::open(files, build_lora_linear_table, &aliases). По matched_targets: "ffn_up_exps" || ".experts.up_proj" → invalid_argument "routed-expert up LoRA is not supported for non-gated experts".
+- **repacked_mxfp4_cache_filename(fingerprint)** — "moe_mxfp4_" + hex_u64(fingerprint) + ".bin".
+- **validate_repacked_mxfp4_header(mf, want)** — mf.size() != want.total_file_bytes || data == null || size < sizeof(want) → false. memcpy got; memcmp magic + все поля (version/num_layers/experts/w2_layout/fingerprint/blocks_hash/strides/offsets/total) → bool.
+- **resolve_spilled_mxfp4_w2_layout(is_gguf, is_file_mmap, w13_format, w2_format, hidden, inter, noted)** — не mxfp4/mxfp4 || hidden ≤ 0 || inter ≤ 0 || hidden % 128 || inter % 32 → row_major. is_gguf && is_file_mmap → !noted → note("spill_gguf_mmap_row_major_w2", "GGUF read-only file-mmap keeps row_major w2"); row_major. Иначе mxfp4_col_g32.
+- **repacked_mxfp4_cache_dirs(model_path, qcache_dir)** — qcache_dir непуст → dirs; model_dir = is_directory(model_path) ? model_path : parent_path; пуст → "."; != qcache_dir → push.
+- **find_repacked_mxfp4_cache(model_path, qcache_dir, want)** — try: filename; по dirs: candidate; is_regular_file → MappedFile(candidate) → validate → return. catch → {}. nullopt.
+- **choose_repack_cache_dir(model_path, qcache_dir, total_file_bytes)** — headroom = 2 GiB; need = total + headroom (saturating). По dirs: has_disk_space → return. qcache_dir пуст → temp_directory_path; has_disk_space → return. Иначе runtime_error "insufficient disk space for repacked MXFP4 mmap cache (need N GiB free; set --qcache-dir ...)".
+- **reorder_updates_bf16 / reorder_updates_f32** — обёртки над reorder_updates_impl.
+- **concat_gdp_conv1d_f32(q_conv, k_conv, v_conv, dst, n_heads, qk_dim, v_dim, num_updates, conv_k)** — null/≤0 → invalid_argument. q_elems = n_heads·qk_dim·conv_k; k_elems = num_updates·n_heads·qk_dim·conv_k. memcpy(dst, q_conv, q_elems); reorder_updates_f32(k_conv, dst + q_elems, n_heads, num_updates, qk_dim, conv_k); reorder_updates_f32(v_conv, dst + q_elems + k_elems, n_heads, num_updates, v_dim, conv_k).
+- **wide_read_from_logit(logits, out, n)** — null/n ≤ 0 → invalid_argument. !isfinite → runtime_error "non-finite wide residual read_logit". out[i] = sigmoid(logits[i]) = 1/(1 + exp(−x)).
+- **wide_write_from_logit** — то же; out[i] = 2·sigmoid(logits[i]).
+- **wide_mix_from_retention_logit(logits, out, n, max_forget)** — CHECK finite max_forget ∈ [0, 1]. sig_neg = 1/(1 + exp(x)); out[i] = 1 − max_forget·sig_neg.
+- **wide_mix_from_gguf_matrix(mat3x3, out_diag3)** — CHECK не-null. По i, j: !finite → runtime_error; i != j && |v| > 1e-7 → runtime_error "non-diagonal GGUF hc_*_mix matrix is unsupported". out = {mat[0], mat[4], mat[8]}.
+- **gdp_neg_exp_a_log(a_log, out, n)** — !finite → runtime_error "non-finite GDP A_log weight". val = −exp(a_log[i]); !finite → runtime_error "overflow in GDP -exp(A_log)". out[i] = val.
+- **quantize_bf16_mxfp8(w_bf16, qscale_f32_or_null, dst_fp8, dst_e8m0, rows, cols)** — CHECK не-null/rows/cols > 0/cols % 32 == 0. n_groups = cols/32; total_groups = rows·n_groups. По группе g: vals[32] = bf16_to_f32; !finite → invalid_argument; amax. qscale != null → s = qscale[g]; dst_e8m0[g] = validate_qat_scale_e8m0(s); inv_s = 1/s. Иначе amax < 1e-30 → dst_e8m0 = 0x7F; memset 0; continue. Иначе mant, exp = frexp(amax/448); e = mant > 0.5 ? exp : exp − 1; e = clamp(e, −126, 126); dst_e8m0[g] = e + 127; inv_s = ldexp(1, −e). По k: clamped = clamp(vals·inv_s, −448, 448); dst[k] = f32_to_fp8_e4m3(clamped).
+- **pack_bf16_to_q8_0_host(w_bf16, dst_qs, dst_ds, rows, cols)** — CHECK cols % 32 == 0. По группе: vals/amax (!finite → invalid_argument); d = amax ≥ 1e-30 ? amax/127 : 0; inv_d = d > 0 ? 1/d : 0; dst_ds[g] = f32_to_f16(d); q = clamp(lrint(vals·inv_d), −127, 127).
+- **pack_f32_to_q6_k_host(src, dst_blocks, rows, cols)** — CHECK cols % 256 == 0. По блоку b: quantize_q6_k_block(src + b·256, out + b·210).
+- **pack_bf16_to_q6_k_host(w_bf16, dst_blocks, rows, cols)** — то же; vals[k] = bf16_to_f32(in[k]) затем quantize_q6_k_block.
+- **pack_q8_0_to_q6_k_host(src_q8_0, dst_blocks, rows, cols)** — CHECK cols % 256 == 0. q8_0_per_q6_k = 8·34 = 272 байт. По блоку b: по sub < 8: d_bits = memcpy(q8); d = f16_to_f32; qs = int8(q8 + 2); vals[sub·32 + k] = d·qs[k]. quantize_q6_k_block(vals, out + b·210).
+- **dequant_f8_e4m3_to_bf16(w_fp8, qscale_f32, dst_bf16, rows, cols)** — CHECK cols % 32 == 0. По группе: s finite check; dst[k] = f32_to_bf16(fp8_e4m3_to_f32(src[k])·s).
+- **swizzle_mxfp8_scales_host(linear_e8m0, swizzled_e8m0, rows, cols)** — CHECK cols % 32 == 0. n_blks = cols >> 5; k_sf_tiles = (n_blks + 3) >> 2; rows_pad = align_up(rows, 128); n_blks_pad = k_sf_tiles·4; out_bytes = rows_pad·n_blks_pad; memset 0x7F. По r < rows, kb < n_blks: r_tile = r >> 7; r_in = r & 127; sub_r = r_in & 31; grp4 = r_in >> 5; k_tile = kb >> 2; k_in = kb & 3; dst_idx = (r_tile·k_sf_tiles + k_tile)·512 + sub_r·16 + grp4·4 + k_in; swizzled[dst_idx] = src_row[kb]. (Tile 128×4 e8m0-SCALE, как в mxfp8 GEMM.)
+- **resolve_moe_spill_slots(plan, schedule, num_experts, top_k) → MoeSpillSlotPlan** — schedule.num_moe < 0 || num_experts < 0 || (num_moe && num_experts ≤ 0) → invalid_argument. layer_vram_slots = num_experts; fetch_scratch = 0. plan.expert_layers пуст → return. floor = hybrid ? max(1, top_k) : 1. По layer: slots/fetch; peer_vram_slots || slots < 0 || slots > num_experts || fetch < 0 || (fetch > 0 && fetch ≥ num_experts − slots) || (slots == 0 && fetch == 0) || (fetch && hybrid) → invalid_argument "unsupported expert placement". layer == num_blocks → MTP: mtp_vram_slots ≥ 0 || fetch → invalid_argument; mtp_vram_slots = slots; continue. layer вне [0, num_blocks) → invalid_argument. block.ffn != moe || index ≥ count || assigned → invalid_argument. assigned = true; layer_vram_slots[index] = slots; fetch[index] = fetch. slots < num_experts → is_spilled = true; floor = min(floor, fetch ? 0 : slots). !assigned contains false → invalid_argument "missing expert block". is_spilled → floor_slots = floor.
+- **mtp_native_planes(src, raw_bytes) → DensePlanes** — bf16 → {matrix_elements·2}; q8_0 → split_q8_planes; иначе {raw_bytes}.
+- **mtp_body_pack(src, facts) → optional<MtpBodyPack>** — rows < 256 || cols < 256 || rows % 16 || cols % 128 || !row_major || row_map → nullopt. format ∉ {bf16, mxfp8, fp8, q8_0} → nullopt. facts.has_block_scaled_mma → {nvfp4, nvfp4_planes}. facts.cc_major ≥ 8 → bytes = s8tc_matrix_bytes(q4_0); bytes != 0 → {q4_0, {bytes}}. Иначе nullopt.
+- **MtpSource::MtpSource(target, drafter_path)** — drafter_path && !empty → sidecar_.emplace(*drafter_path).
+- **same_checkpoint_path(a, b)** — оба пуст → true; один пуст → false. filesystem::equivalent → true. weakly_canonical обоих; ec → lexically_normal сравнение; ca == cb.
+- **MtpSource::tierable_mxfp4(trunk_blocks) → MtpMxfp4Layout** — aligned = align_up(bytes, 256). gguf: prefix = "blk.<trunk_blocks>."; up/down = ffn_up_exps/ffn_down_exps.weight; отсутствуют/not mxfp4/bytes == 0 → {}. Иначе {aligned(up) + aligned(down), {up->bytes, down->bytes}}. safetensors: по tensor'ам: имя содержит "mtp_layers." && ".experts." && не ".qscale_act"; ".trellis" → {}; has_scales |= ".weight_scale"; bytes += aligned. has_scales → {bytes, {}}; иначе {}.
+

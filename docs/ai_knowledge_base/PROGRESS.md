@@ -552,9 +552,9 @@
 - [x] src/models/nemochonk/kernels/vision.cu
 - [x] src/models/nemochonk/kernels/wide_residual.cu
 - [x] src/models/nemochonk/load.cpp
-- [ ] src/models/nemochonk/load.h
-- [ ] src/models/nemochonk/load_host.cpp
-- [ ] src/models/nemochonk/load_host.h
+- [x] src/models/nemochonk/load.h
+- [x] src/models/nemochonk/load_host.cpp
+- [x] src/models/nemochonk/load_host.h
 - [ ] src/models/nemochonk/mtp/forward.cpp
 - [ ] src/models/nemochonk/mtp.h
 - [ ] src/models/nemochonk/mtp/load.cpp
