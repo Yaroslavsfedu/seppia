@@ -17,7 +17,7 @@
 - [x] include/seppia/vram.h
 - [x] include/seppia/weights.h
 - [x] include/seppia/weights_policy.h
-- [ ] src/cli/args.cpp
+- [x] src/cli/args.cpp
 - [ ] src/cli/args.h
 - [ ] src/cli/banner.cpp
 - [ ] src/cli/banner.h

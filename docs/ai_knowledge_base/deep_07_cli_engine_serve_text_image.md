@@ -1,0 +1,113 @@
+# deep_07 — cli / engine / serve / text / image
+
+Пофайловая документация прикладных слоёв: src/cli (41 файл), src/engine (27), src/image (4), src/serve (34), src/text (23). Порядок = строгий алфавитный порядок PROGRESS.md внутри директорий.
+
+## src/cli/args.cpp (1355 строк)
+
+Разбор аргументов CLI seppia: общий ArgParser, конструкторы флагов всех подкоманд (serve/bench/ppl/validate/warmup/suffix-build/doctor/plan), валидация и сборка engine::Options. Неймспейс seppia::cli. Зависит от cli/args.h, core/os.h, core/parse.h, engine/options.h, weights/qcache.h, text/grammar.h.
+
+### Анонимный неймспейс — хелперы
+- **find_named<Args>(args, name)** — find_if по a.name == name; не найден → nullptr.
+- **upper_metavar(name)** — срез "--", ascii_upper, '-' → '_'.
+- **enum_choices<Enum, N>(table)** — имена из array<pair<sv, Enum>>.
+- **join_names<Enum, N>(table)** — имена через ','.
+- **format_help_row(left, help)** — "  " + left; size ≤ 22 → resize(24, ' '), иначе перенос строки + 24 пробела; + help + '\n'.
+- **edit_distance(a, b)** — левинштейн с одной строкой (row), diag-оптимизация.
+- **is_option_token(token)** — size ≥ 2 && token[0] == '-' && !isdigit(token[1]) && token[1] != '.'.
+- k_drafter_quant_names = {int4, int8, bf16} (QuantFormat).
+- **one_of(value, names)** — ascii_lower(value) ∈ names.
+- **is_tri_toggle_token(value)** — ∈ {auto, on, off, 1, 0, true, false}.
+- **parse_tri_toggle(key, value) → optional<bool>** — auto → nullopt; on/1/true → true; off/0/false → false; иначе fail "expected auto, on, off, 1, 0, true, or false".
+- **require_unit_suffix(key, spec, allow_off, allow_auto = false)** — пусто → fail "empty size"; allow_auto && "auto" → ok; allow_off && is_off_token → ok; последний символ не alpha → fail "explicit unit suffix required (e.g. 512M, 4G, 16GiB)".
+- **check_nonneg(v, msg)** — !(v ≥ 0 && isfinite) → invalid_argument(msg).
+
+### ArgParser —ctor и регистрация
+- **ArgParser(prog, description)** — сохраняет prog_/description_.
+- **positional(metavar, help, out, required)** — Positional{metavar, help, out, required, given = false}.
+- **section(heading)** — {args_.size(), heading}.
+- **add_option(name, metavar, help, target, choices, required)** — !holds_alternative<bool*> && metavar.empty() → upper_metavar(name); Option в args_.
+- **flag(name, help, out)** — bool*-opt без metavar. **advanced_flag** — flag + advanced = true.
+- **option(...)** — перегрузки: string*/vector<string>*/int*/double* → add_option.
+- **toggle(name, metavar, help, out, bare, accepts, positional_accepts)** — add_option + bare/accepts/positional_accepts.
+- **alias(alias, name, value)** — Alias{alias, name, value}. **exclusive(names)** — ExclusiveGroup. **positional_exclusive(names)**.
+- **lookup(name)** — прямой поиск по args_; не найден → alias → каноническое имя. **find(name)** (const/non-const) — find_named. **find_alias(name)**.
+- **resolve_option(token) → ResolvedOption** — lookup_exact(token): find → {arg, nullopt, false}; alias → {find(canonical), alias.value, true}. Не найден && token starts_with "--" && содержит '_' → нормализация '_' → '-' и повтор.
+- **suggest(token) → string** — best_dist = max(2, token.size()/3) + 1. Префиксное совпадение (token.size() > 2) → сразу имя. Иначе edit_distance по видимым опциям, видимым алиасам (starts_with "--"), builtins {--help, --help-all}.
+- **store(arg, value)** — std::visit по variant target: bool* → true; string* → choices непусты && value ∉ choices → ArgError "invalid choice ... (choose from 'a', 'b')"; иначе *ptr = value. vector<string>* → push_back. int*/double* → parse::number<T>(name, value, value); invalid_argument → ArgError "invalid int/float value".
+- **check_groups(arg)** — по exclusive-группам, содержащим arg.name: другой член группы given → ArgError "not allowed with argument <other>".
+- **parse_or_throw(argc, argv)** — unrecognized; next_pos = 0; only_positionals = false. По i ∈ [1, argc):
+  - !only_positionals: "-h"/"--help" → throw HelpRequested{}; "--help-all" → HelpRequested{all = true}; "--" → only_positionals = true.
+  - only_positionals || !is_option_token → positional: next_pos < size → *out = token, given = true; иначе unrecognized.
+  - "--name=value": inline_value = substr(eq + 1); token.resize(eq). resolve_option; !arg → unrecognized.
+  - forced (алиас с значением): inline_value → ArgError "ignored explicit argument"; иначе store(forced).
+  - is_flag(arg): inline_value → ArgError "ignored explicit argument"; *bool = true.
+  - inline_value → store(inline_value).
+  - is_toggle && !aliased → take_next: i + 1 < argc && (accepts(argv[i+1]) → true; positional_accepts(argv[i+1]) → need_pos = (!has_positional_exclusive && next_pos < size) ? size − next_pos : 0; take_next = need_pos == 0 || count_remaining_positionals(i + 2) ≥ need_pos). take_next → store(argv[++i]); иначе store(*bare). count_remaining_positionals(start): по j: "--" → tail_pos; tail_pos || !is_option_token → ++rem; иначе resolve: !arg || forced || inline || is_flag → continue; toggle && !aliased → j + 1 < argc && accepts(argv[j+1]) → ++j; иначе !is_option_token(argv[j+1]) → ++j.
+  - Иначе (обычная опция): missing_val = i + 1 ≥ argc || is_option_token(argv[i+1]) → ArgError "expected one argument"; store(argv[++i]).
+  - check_groups(*arg); arg->given = true.
+  - finish(unrecognized).
+- **finish(unrecognized)** — required positional !given → ArgError "missing required positional argument: <metavar>". required options !given → "the following arguments are required: ...". unrecognized.empty() → return. Иначе список + hint: первый option-токен → suggest(name до '=') → " (did you mean X?)". ArgError "unrecognized arguments: ...".
+- **parse(argc, argv)** — try parse_or_throw; HelpRequested → cout << help(all) + exit(0); ArgError → cerr << usage() << prog_ << ": error: " + what + exit(2).
+- **given(name)** — lookup && given. **has_option(name)** — find != null. **canonical_name(name)** — alias без value → canonical; иначе имя. **is_flag_option(name)**. **is_repeatable_option(name)** — value_kind == string_list. **conflicts_with(name)** — другие члены exclusive-групп.
+- **usage()** — "usage: " + prog_ + positional ("metavar" | "[metavar]") + " [options]" (если options непусты) + '\n'.
+- **help(all)** — usage + description; "positional arguments:" (format_help_row); "options:" + "-h, --help"/"--help-all". По args_: advanced && !all → hidden++. секции (sections_ по индексу args_). left = алиасы без value (не "--") + ", " + (flag ? name : toggle ? name + " [metavar]" : name + " " + metavar) + value-алиасы. help_text + "(mutually exclusive with ...)" из conflicts_with (скрытые advanced-конфликты пропускаются если !all). hidden > 0 → "N advanced options hidden; run '<prog> --help-all' to list them."
+
+### Свободные хелперы парсинга
+- **default_kv_disk_dir()** — делегат seppia::default_kv_disk_dir().
+- **parse_concurrency_list(spec) → vector<int>** — split ','; пусто → invalid_argument "--concurrency contains empty entry"; number<int> в [1, 256] иначе "entries must be in 1..256"; пустой список → "list is empty".
+- **validate_effort_value(key, value)** — trim; пусто → ok; "off" → ok; ∈ text::k_effort_levels → ok; иначе fail "expected none, off, minimal, low, medium, high, xhigh, or max".
+- **check_range(v, lo, hi, msg)** — !isfinite || вне [lo, hi] → invalid_argument(msg).
+
+### add_engine_flags(ap, EngineFlags& f)
+- positional MODEL "model checkpoint directory (Safetensors) or .gguf file" → f.model (не обязателен).
+- секция "engine options": --quant "COMP=FMT[,...]" (repeatable; dense={auto,native,bf16,fp8,mxfp8,int8,int4}, exl3-dense={...}, drafter={int4,int8,bf16}, kv={...}, vision={auto,bf16,fp8,mxfp8,nvfp4,int8,int4}); --ctx "N|auto"; --drafter "{auto,...draft kinds}" (choices = auto + draft::k_kind_names); --spec (flag, shorthand --drafter dspark); exclusive {--drafter, --spec}; --drafter-path PATH; --suffix-corpus PATH; --vision toggle "auto|on|off|resident|dynamic|PATH" (bare "on"; accepts: one_of(auto,on,off,resident,dynamic,1,0,true,false); positional_accepts: не пусто, не '-', .gguf или существующий путь); alias --no-vision → --vision=off; --vision-path PATH; alias --mmproj; --embed-host toggle auto|on|off (bare on; is_tri_toggle_token); alias --no-embed-host; --kv-grow toggle on|off (bare on); alias --no-kv-grow; --kv-resident "auto|off|N"; --kv-host-budget "SIZE|auto|off"; --vram-budget "SIZE|auto"; --gpu-plan (flag); --kv-disk "off|auto|DIR"; alias --kv-disk-dir; --kv-disk-budget SIZE; advanced --kv-pool-tokens "N|off"; advanced --kv-pool-floor-tokens N; --device N (default 0).
+- секция "advanced engine options" (все advanced_option/advanced_toggle/advanced_flag): --profile {gpu::k_preset_names}; --prefill-chunk N; --moe-host-budget SIZE|auto|off; --moe-host-mb (legacy); exclusive {--moe-host-budget, --moe-host-mb}; --spill-mode {k_spill_mode_names}; --lm-head-q6 (alias --no-lm-head-q6); --vram-reserve SIZE|off; --vram-reserve-mib (exclusive с --vram-reserve); --peer-gpus LIST; --plan-reclaim CARD:SIZE; --plan-reclaim-mib (exclusive); --min-confidence F (alias --drafter-min-confidence); --draft-tokens N [1,16] (alias --drafter-tokens); --draft-shortlist PATH (alias --drafter-shortlist); --draft-experts N (alias --drafter-experts); --draft-profile PATH (alias --drafter-profile); --prompt-skip toggle (default on; alias --no-prompt-skip); --ple-path PATH (alias --ple); --ple-io {k_ple_io_names}; --ple-cache auto|off|SIZE; --lora PATH[:SCALE] (repeatable); --extra-weights PATH (repeatable); --verify-pack (flag); --layer-policy SPEC; --quant-override-dir DIR; --ablate PATH; --steer PATH; --steer-scale F; --control-vector PATH[:SCALE][,...] (alias --control-vector-scaled); --control-vector-layer-range START:END; --min-park-tokens N; --max-batch auto|N; --checkpoint-slots auto|N; --cache-isolation {global,tenant,off}; --itl-target-ms N; --kv-idle-reclaim-ms MS; --multi-slot-spec toggle (alias --no-multi-slot-spec); --qcache-dir DIR; --qcache toggle (alias --no-qcache); --cuda-graphs toggle (alias --no-cuda-graphs); --strict-fastpath toggle (alias --no-strict-fastpath).
+
+### build_engine_options(ap, EngineFlags& f, bool default_kv_disk) → Options
+- opt = options_from_env(). f.model не пуст → opt.model_path.
+- ap.given("--profile") → opt.preset = parse::named(k_preset_names).
+- --quant: по каждому raw → split ','; часть "COMP=FMT": comp = lower(trim), '_' → '-'; fmt = lower(trim). dense: "native" → overrides.dense.reset() + dense_repack = native; "auto" → reset + auto_pick; иначе parse_dense → fail "unknown dense format"; dense_repack = (fp8 ? fp8 : native). exl3-dense → overrides.exl3_dense = named(k_exl3_dense_names). drafter/draft → overrides.draft = named(k_drafter_quant_names). kv → kv::parse или named(k_format_names). vision → gpu::parse_vision или fail. Иначе comp → fail "unknown component".
+- --ctx → overrides.ctx = parse_ctx_limit(f.ctx). --prefill-chunk → overrides.prefill_chunk_tokens.
+- --drafter: "auto" → overrides.drafter.reset(); иначе named(k_kind_names). Иначе f.spec → overrides.drafter = dspark.
+- --drafter-path → opt.drafter.weights_path. --draft-shortlist → opt.drafter.shortlist_path. --suffix-corpus → opt.drafter.suffix_corpus_path. suffix_corpus && (drafter == none || (preset == none && !overrides.drafter)) → ArgError "--suffix-corpus needs a drafter...".
+- --min-confidence → opt.drafter.min_confidence + explicit. --draft-tokens → max_tokens + explicit. --draft-experts → max_active_experts. --draft-profile → expert_profile_path.
+- --prompt-skip → allow_prompt_skip = parse_toggle_bool. --embed-host → overrides.is_embed_host = parse_tri_toggle. --kv-grow → opt.kv_grow. --kv-resident → parse_kv_resident(mode, tokens).
+- --vision → parse_vision_spec(vision_preference, vision_path). --vision-path: пусто → fail; given("--vision") && preference == off → ArgError "cannot be combined with --vision off"; vision_path = path; preference ∈ {auto_pick, off} → enabled.
+- --ple-path → opt.ple_path. --ple-io → parse_ple_io. --ple-cache → parse_ple_cache.
+- --extra-weights: пусто → fail; opt.extra_weights.push_back. f.verify_pack → opt.verify_pack = true.
+- --lora: parse_scale_suffix → LoraAdapterSpec{id = stem(path) ?: path, path, scale, LoraMode::folded}.
+- --layer-policy → validate_overrides_syntax + layer_policy_spec. --quant-override-dir → weight_overrides.quant_override_dir.
+- --ablate → edit.ablation_path. --steer → edit.steer_path. --steer-scale → edit.steer_scale.
+- --control-vector → edit.control_vectors.clear() + append_control_vectors по каждому. --control-vector-layer-range → parse_control_layer_range → control_layer_start/end.
+- --kv-host-budget → parse_host_budget(f.kv_host_budget, opt.tier). --vram-budget → parse_vram_budget.
+- --vram-reserve → require_unit_suffix(allow_off = true) + parse_vram_reserve; иначе --vram-reserve-mib → parse_vram_reserve.
+- --moe-host-budget → require_unit_suffix(allow_off = true, allow_auto = true) + parse_moe_host; иначе --moe-host-mib.
+- --spill-mode → named(k_spill_mode_names). --lm-head-q6 → parse_toggle_bool. --peer-gpus → parse_peer_gpus.
+- --plan-reclaim → clear + parse_plan_reclaim по каждому (require_unit_suffix для части после ':'); иначе --plan-reclaim-mib.
+- --kv-disk: trim; пусто → fail "empty directory"; off-token → kv_disk_disabled = true, tier.disk_dir/disk_budget reset; иначе disk_dir = (auto ? default_kv_disk_dir() : path). --kv-pool-tokens: off → reset; иначе number<int>. --kv-pool-floor-tokens → number<int>.
+- default_kv_disk && !kv_disk_disabled && !disk_dir → disk_dir = default_kv_disk_dir().
+- --kv-disk-budget: !disk_dir → ArgError "requires --kv-disk (or SEPPIA_KV_DISK_DIR)"; disk_budget_bytes = parse_disk_budget. disk_dir && !disk_budget → k_default_disk_budget_bytes.
+- --min-park-tokens → tier.min_park_tokens. --max-batch: "auto" → max_batch_slots = 0; иначе number ∈ [1, 64] иначе fail "expected auto or 1..64".
+- --checkpoint-slots → parse_checkpoint_slots. --cache-isolation → named(k_cache_isolation_names). isolation == off → проверки совместимости: --kv-host-budget не off → ArgError; --kv-disk не off → ArgError; --kv-disk-budget given → ArgError; --checkpoint-slots has_value && > 0 → ArgError.
+- --itl-target-ms < 0 → fail "must be >= 0". --kv-idle-reclaim-ms < 0 → fail. --multi-slot-spec/--cuda-graphs/--strict-fastpath → parse_toggle_bool. --device → device_index.
+- qcache: qc.enabled = !env::flag("SEPPIA_NO_QCACHE").value_or(false); SEPPIA_QCACHE env → qc.enabled; qc.dir = qcache::default_dir(); --qcache-dir → dir; --qcache → enabled. qcache::configure(move(qc)).
+- validate_options(opt); return opt.
+
+### Флаги подкоманд (add_flags / check_flags)
+- **add_flags(ap, BenchFlags&)** — add_engine_flags(ap, f.engine); секция "bench options": --suite SUITE (v3 default/all/smoke/short/code/agent/long); --bench-dir DIR (llm-serving-bench v3.3 JSONL); --limit N (0 = all); --lengths LIST (4096,32768 или 4K,32K); --repeat-long N (> 32K, default 1); --json PATH; --tokens N (default 512); --runs N (default 3); --effort LEVEL; --temperature F (default 0.0); --concurrency LIST; --requests N (default C); --mixed-prefill (flag); --par-test (flag).
+  **check_flags(f)** — tokens/runs/repeat_long > 0; limit/requests ≥ 0; temperature ∈ [0, 2]; validate_effort_value; concurrency непуст → parse_concurrency_list; mixed_prefill && concurrency.empty() → invalid_argument "--mixed-prefill requires --concurrency".
+- **add_flags(ap, ValidateFlags&)** — add_engine_flags; секция "validate options": --golden DIR (manifest.json); --cases SUBSTR; --prompts FILE; --record-logits PATH; --compare-logits PATH; --verify-path FILE; --decode-steps N (default 8); --gen-tokens N; --effort; --temperature; --json PATH; --generate (flag); --path N; --tie-margin X (default 0.5); --max-gap-rate R; --max-kl X (default 0.25); --max-mean-kl X (default 0.01); --min-top1 F (default 0.95); exclusive {--record-logits, --compare-logits, --verify-path, --gen-tokens, --generate, --path}.
+  **check_flags(ap, f)** — decode_steps ≥ 0; --gen-tokens > 0; --path > 0; temperature ∈ [0, 2]; effort; tie_margin ≥ 0 (check_nonneg); max_gap_rate (если given) ≥ 0; max_kl ≥ 0; max_mean_kl ≥ 0; min_top1 ∈ [0, 1].
+- **add_flags(ap, WarmupFlags&)** — add_engine_flags; секция "warmup options": --preset NAME {opencode, opencode-build, opencode-plan, none}; --messages FILE (OpenAI request JSON); exclusive {--preset, --messages}; --effort LEVEL; --dry-run (flag).
+  **check_flags(ap, f, opt)** — opt.model_path пуст → "MODEL is required"; effort; --kv-disk off → "--kv-disk off is not valid for warmup".
+- **add_flags(ap, DoctorFlags&)** — positional MODEL (опционально); --device N (default 0); --json (flag). **check_flags(f)** — device ≥ 0.
+- **add_flags(ap, PplFlags&)** — add_engine_flags; секция "ppl options": --corpus FILE (JSON-корпус или текст); alias --file; --out PATH; alias --json; --window N (default: model --ctx); --stride N (default window/2); --max-tokens N (0 = unlimited); --prefill-eval S; --prefill-tail N; exclusive {--prefill-eval, --prefill-tail}; --domains SUBSTR; --add-bos (flag); --special (flag).
+  **check_flags(f, opt, gpu_plan)** — model_path пуст || (!gpu_plan && corpus пуст) → "MODEL and --corpus FILE are required"; window/stride/max_tokens ≥ 0; prefill_eval_stride/prefill_tail_tokens ≥ 0 && не оба > 0.
+- **add_flags(ap, SuffixBuildFlags&)** — positional MODEL (обязателен, "model directory or GGUF path (for tokenizer)"); --out PATH (required); alias -o; --from SOURCE (opencode/claude/auto, repeatable); --since DURATION (default 90d); --input PATH (repeatable); --include-tools (flag, nullptr out); --no-tools (flag); exclusive {--include-tools, --no-tools}; --include-thinking (flag); --max-tokens N (default 16M); --stats (flag).
+  **check_flags(f)** — sources: только opencode/claude/auto.
+- **add_flags(ap, PlanFlags&)** — add_engine_flags; --json (flag, as_json).
+
+### Реестр команд
+- **make_command_schema<FlagsT>(id, name, desc) → CommandSchema** (анонимный неймспейс) — storage = make_unique<FlagsStorage>(in_place_type<FlagsT>); ap = ArgParser("seppia " + name, desc); add_flags(ap, get<FlagsT>(*storage)); return CommandSchema{id, name, desc, move(storage), move(ap)}.
+- **all_command_schemas() → vector<CommandSchema>** — reserve(k_command_count); по порядку: serve ("OpenAI-compatible HTTP/SSE server and offline seppia chat UI."), bench ("End-to-end llm-serving-bench v3.3 and throughput benchmark."), ppl ("Compute exact teacher-forced cross-entropy NLL and perplexity via LogitsSession."), validate ("Verify logits, greedy generation, and speculative invariance."), warmup ("Park an agent prompt prefix in the NVMe KV cache for instant TTFT."), suffix_build ("Build read-only mmap Tier-2 suffix corpus cache (.bin)"), doctor ("Check build metadata, GPU, model sidecars, KV disk cache, and suffix corpora."), plan ("Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only).").
+
