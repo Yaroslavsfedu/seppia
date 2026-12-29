@@ -621,8 +621,8 @@
 - [x] src/nn/ctx.h
 - [x] src/nn/dispatch.cpp
 - [x] src/nn/dispatch.h
-- [ ] src/nn/embedding.cpp
-- [ ] src/nn/embedding.h
+- [x] src/nn/embedding.cpp
+- [x] src/nn/embedding.h
 - [ ] src/nn/head.cpp
 - [ ] src/nn/head.h
 - [x] src/nn/internal.h

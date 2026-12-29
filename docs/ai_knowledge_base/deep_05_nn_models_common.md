@@ -134,3 +134,28 @@ act != swiglu || has_bias → separate. is_split = up_w.rows > 0: split → gate
 - **preferred_quant_act_kind** — rows ≤ k_max_decode_m || data null → none; по pick_linear_path: mxfp8_lt → mxfp8; native_fp8/fp8_dequant → fp8; q8_tc → q8_tc; w8a8 → int8; small_gemm_q8 → q8_small; остальные → none.
 - **supports_fused_quant_act** — валидные размеры, data, kind != none; probe QuantAct::fused; pick_linear_path с prefill_act; mxfp8 → path == mxfp8_lt && rows ≥ k_mxfp8_lt_min_m; nvfp4 → nvfp4_lt; fp8 → (native_fp8 || fp8_dequant) && rows ≥ 16; int8 → w8a8; q8_tc → q8_tc; q8_small → small_gemm_q8;:auto_pick/a16/f32/q8_0/q8_k/exl3_had128/none → false.
 
+## src/nn/embedding.h (51 строка)
+
+Embedding-примитив. `seppia::nn`. Зависит от nn/{ctx,tensor}.h, seppia/{gpu_facts,weights}.h.
+
+- **`Embedding`** (trivially copyable) — {weights::Dense table; const float* norm_w; const gpu::Paths* paths; float norm_eps = 1e-6f}; vocab_size() = table.rows; dim() = table.cols; has_norm() = norm_w != null; operator()(Ctx, int32 tokens, tokens) → Tensor<Bf16> (alloc + forward); forward(Ctx, int32*, tokens, Tensor<Bf16>); operator()(Ctx, int64*, tokens) → Tensor<float>; forward(Ctx, int64*, tokens, Tensor<float>); forward_host(Ctx, span<int32>, ...) → Tensor<Bf16>; forward_host(Ctx, span, Tensor<Bf16>).
+- **`release_host_embed_staging()`** — освобождение pinned-staging буферов.
+
+## src/nn/embedding.cpp (228 строк)
+
+Реализация Embedding: gather через dequant_rows либо kernels::dense::embed; host-путь с pinned staging.
+
+### Внутреннее
+- `k_host_embed_stage_bytes = 2 MiB`; `k_max_stage_devices = 16`.
+- **`HostEmbedStage`** — {mutex mu; cuda::PinnedRing<byte> ring; size_t failed_pin_limit; bool pin_failed}; ensure_pinned_locked(dev) — ring уже есть → true; иначе PinnedRing::create(2, 2 MiB, dev, allow_empty), fallback create(1, …); провал → pin_failed = true, failed_pin_limit = os::host_pin_limit_bytes(); release() — ring.reset + сброс флагов.
+- **`host_embed_stages()`** — static array<HostEmbedStage, 16> (new, никогда не освобождается).
+- **`host_embed_stage()`** — cudaGetDevice (ошибка → clear_nonfatal_error, dev = 0); clamp [0, 15]; возвращает {dev, &stages[dev]}.
+- **`is_host_ptr_pinned(ptr)`** — cudaPointerGetAttributes → type == Host.
+- **`stream_is_capturing(stream)`** — cudaStreamIsCapturing → Active.
+
+### Методы
+- **`forward(c, int32* token_ids, tokens, Tensor<Bf16> out)`** — shape-проверка (invalid_argument); tokens == 0 || measuring → return; null-проверки; gather = table с rows = tokens, row_map = token_ids; kernels::dense::dequant_rows(gather, out.data, stream, table.rows); has_norm → kernels::norm::rms_norm(in-place).
+- **`forward(c, int64* token_ids, tokens, Tensor<float> out)`** — требует has_norm; kernels::dense::embed(token_ids, tokens, table, norm_w, out.data, resolve_paths(paths), stream).
+- **`forward_host(c, span<int32> host_token_ids, Tensor<Bf16> out)`** — shape-проверка; table.format == bf16 (иначе invalid_argument); tokens == 0 || measuring → return; range-проверка id ∈ [0, vocab_size) (out_of_range); table_pinned = is_host_ptr_pinned(table.data); путь 1: tokens == 1 && table_pinned →单一 cudaMemcpyAsync строки; путь 2: !stream_is_capturing → host_embed_stage + ensure_pinned_locked: row_bytes ≤ slab → чанками rows_per_chunk = slab/row_bytes: acquire slot, memcpy строк, copy_h2d_bytes_and_commit; row_bytes > slab → построчно по slab-чанкам; copied = true; путь 3 (fallback): copied = false → perf::state().note("pageable_h2d", …) (если unpinned) + построчный cudaMemcpyAsync; has_norm → rms_norm in-place.
+- **`release_host_embed_staging()`** — release() по всем 16 устройствам.
+
