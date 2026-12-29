@@ -508,7 +508,7 @@
 - [x] src/models/inkling2/kernels/ops.cuh
 - [x] src/models/inkling2/kernels/vision/vision.cu
 - [x] src/models/inkling2/kernels/vision/vision.h
-- [ ] src/models/inkling2/load.cpp
+- [x] src/models/inkling2/load.cpp
 - [x] src/models/inkling2/load_host.cpp
 - [x] src/models/inkling2/load_host.h
 - [x] src/models/inkling2/names.cpp
