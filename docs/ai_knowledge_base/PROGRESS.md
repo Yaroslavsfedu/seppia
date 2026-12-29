@@ -671,8 +671,8 @@
 - [x] src/serve/telemetry.h
 - [x] src/serve/trace.cpp
 - [x] src/serve/trace.h
-- [ ] src/text/channels.cpp
-- [ ] src/text/channels.h
+- [x] src/text/channels.cpp
+- [x] src/text/channels.h
 - [ ] src/text/chat.cpp
 - [ ] src/text/chat.h
 - [ ] src/text/chat_internal.h
