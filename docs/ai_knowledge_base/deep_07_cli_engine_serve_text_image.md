@@ -1227,3 +1227,91 @@ Tier-интеграция KvPool: checkpoint-страницы, tier-index (attac
 - **verify_pages_locked()** — conservation: free + active + cached_unpinned + retiring + shrinking == mapped_pages_; free_pages_.size() == free_page_count_. expected_refs по активным слотам (pid ∈ [0, mapped)); counted_slots == active_slot_count_. По всем pages: refcount == expected_refs; p ≥ mapped → Unmapped && refcount == 0 && radix invalid && ckpt < 0. Иначе по state: Unmapped → false; Free → refcount == 0 && radix invalid && ckpt < 0, ++counted_free; Evicting/Invalidating → то же, ++counted_retiring; Shrinking → то же, ++counted_shrinking; Staging/ActivePrivate/SealedShared → refcount > 0: ckpt < 0, ++counted_active; иначе: (radix != invalid) XOR (ckpt ≥ 0), ++counted_cached; Poisoned → false. Бакет-счётчики == счётчикам полей.
 - **verify_nodes_locked()** — по live ckpt: ++counted_ckpts; owner > 0 → owner < nodes.size() && alive, ++expected_ckpt_pins[owner]; иначе require is_sealed && sealed_pages == 0 && owner == 0. expected_pages = tokens.size()/page_tokens; sealed_pages + tail_pages.size() == expected_pages. По tail_pages: pid ∈ [0, mapped); ps.checkpoint_slot == c && refcount == 0 && radix invalid. По alive узлам: ++counted_nodes; nid == 0 → skip; по pages: ps.radix_node == nid; pin_sum == self_pin_count; ckpt_pin_count == expected_ckpt_pins[nid]; direct_ckpt_slot ≥ 0 → checkpoints[direct].owner_radix_node == nid. counted_nodes == alive_radix_nodes_; counted_ckpts + free_checkpoint_slots_.size() == checkpoint_slots. tier_index_.verify_invariants().
 - **verify_invariants()** — lock; verify_pages_locked; verify_nodes_locked.
+
+## src/engine/kv_state.cpp (590 строк)
+
+Состояние KV-слоёв: TierIndex (префиксный индекс tier-хэндлов), KvState (admit/checkpoint scopes, park-read fencing, VMM shrink, slot states, idle-warm). Неймспейс seppia::engine. Зависит от engine/kv_state.h, core/check.h, core/perf.h, engine/kv_pool.h.
+
+### Анонимный неймспейс
+- require_logic (logic_error).
+
+### note_reuse_miss(reason, detail)
+- none_cold/hit_l1_extend/hit_l1_checkpoint/hit_l2_ram/hit_l3_disk/isolation_off/unaligned_prefix/cache_disabled_req/vmm_shrunk_evicted/tier_evicted_before_restore/restore_cancelled → return.
+- tier_eio_quarantined → perf note "tier_disk_io_error" (detail ?: "disk KV entry quarantined after I/O error").
+- tier_enospc_unparked → "tier_disk_enospc" ("disk KV park skipped due to ENOSPC/EDQUOT").
+- tier_checksum_corrupt → "tier_checksum_corrupt" ("tier KV checksum mismatch; entry poisoned").
+- tier_metadata_mismatch → "tier_metadata_mismatch" ("tier KV slot metadata magic/version mismatch").
+- restore_host_pin_oom → "tier_restore_pressure" ("tier KV restore failed under host pin pressure").
+- bundle_unsupported → "tier_bundle_unsupported" ("model runtime state bundle unsupported").
+
+### invalidate_restored_host_pages(runtime, page_ids) — page_ids не пуст → runtime.invalidate_kv_pages(page_ids).
+
+### TierIndex
+- **ctor** — nodes_.emplace_back (корень, is_alive); alive_nodes_ = 1.
+- **alloc_node()** — free_nodes_ не пуст → pop + Node{} reset; иначе emplace_back. is_alive = true; ++alive_nodes_.
+- **prune_node(node_id)** — пока node_id > 0 && < size: node не alive || handle.valid() || children не пуст → break. parent_children.find(chain_hash) → bucket.erase(node_id); bucket пуст → erase. node = Node{}; free_nodes_.push_back; −−alive_nodes_; node_id = parent. В конце compact_trailing_nodes().
+- **compact_trailing_nodes()** — size ≤ max(1, alive_nodes_)·4 + 256 → return. Пока size > 1 && !back.is_alive → pop_back. free_nodes_.clear(); перестройка: по i ∈ [1, size): !is_alive → push_back.
+- **attach(prefix_tokens, images, eff_tenant, store_id, level, page_tokens, min_prefix_align_tokens, generation = 0) → bool** — store_id == 0 || level == none || page_tokens ≤ 0 || align ≤ 0 → false. detached_ids_ содержит store_id → false. effective_gen = generation ?: next_generation_++; effective_gen ≤ clear_watermark_ → false; ≥ next_generation_ → next_generation_ = effective_gen + 1. aligned_tokens = (raw_len/align)·align; ≤ 0 → false. total_pages = aligned/page_tokens. nodes_ пуст → корень. store_index_ содержит store_id → erase; prev_nid > 0 && handle.store_id == store_id → handle = {}; prune_node. По страницам p: page_toks = subspan; img_dig/has_img = compute_page_image_digest; h = kv_page_chain_hash(cur_hash, eff_tenant, has_img, img_dig, page_toks). children.find(h): по bucket — alive && tenant == eff_tenant && has_image == has_img && (!has_img || digest match) && tokens.size() == page_tokens && equal(tokens, page_toks) → next_id. Не найден → alloc_node; parent = cur; tenant_ns; chain_hash = h; has_image; image_digest; tokens; children[h].push_back. cur = next_id; cur_hash = h. leaf = nodes_[cur]: handle.valid() && store_id != store_id → generation != 0: effective_gen < leaf.handle.generation → false; иначе leaf.handle.level == level && store_id < leaf.handle.store_id → false. store_index_.erase(leaf.handle.store_id). leaf.handle = {effective_gen, store_id, level}; store_index_[store_id] = cur; true.
+- **match_prefix(prompt, images, eff_tenant, max_match_pages, page_tokens, min_prefix_align) → pair<int32, TierHandle> noexcept** — nodes_ ≤ 1 || max_match_pages ≤ 0 || page_tokens ≤ 0 || align ≤ 0 → {0, {}}. По p < max_match_pages: page_toks; img_dig/has_img; h = kv_page_chain_hash. children.find(h) → нет → break. По bucket: совпадение (alive/tenant/image/tokens) → next_id; нет → break. cur = next_id; cur_hash = h. matched_pages = p + 1; node.handle.valid() && (matched_pages·page_tokens % align == 0) → best_pages/best_handle. Возврат {best_pages, best_handle}.
+- **find_exact_id(prefix, images, eff_tenant, page_tokens, min_prefix_align) → u64 noexcept** — aligned_tokens = (raw/align)·align; ≤ 0 || page_tokens ≤ 0 → 0. need_pages = /page_tokens. (matched_pages, handle) = match_prefix(subspan(0, aligned), images, eff_tenant, need_pages, ...). (matched_pages == need_pages && handle.valid()) ? store_id : 0.
+- **detach(store_id)** — 0 → return. detached_ids_.insert(store_id).second → detached_ring_.push_back; ring > k_max_detached_ids (4096) → erase front из detached_ids_, pop_front. store_index_.find(store_id) → нет → return. nid = it->second; erase. nid валиден && alive && handle.store_id == store_id → handle = {}; prune_node(nid).
+- **clear()** — clear_watermark_ = next_generation_++; nodes_/free_nodes_/store_index_/detached_ids_/detached_ring_.clear(); корень заново; alive_nodes_ = 1.
+- **verify_invariants()** — по alive узлам: ++counted_alive; handle.valid() → ++counted_handles; store_index_[store_id] == nid; handle.generation > clear_watermark_. counted_alive == alive_nodes_; counted_handles == store_index_.size().
+
+### KvState
+- **ctor(pool, runtime, fence_park_reads_fn)** — pool_, runtime_, fence_park_reads_fn_, slot_states_(max_slots, Free). pool_.set_managed_reclaim(true, quiesce_reclaim).
+- **quiesce_reclaim()** — batch = pool_.begin_reclaim(); batch.need_fence || park_read_pending_ → fence_park_reads(). batch.pages не пуст → runtime_.invalidate_kv_pages(batch.pages); pool_.finish_reclaim(batch.pages).
+- **fence_park_reads() noexcept** — !park_read_pending_ → return. Маски/флаги сброс; pool_.set_park_read_pending(false). !fence_park_reads_fn_ → return. try fn_ catch → perf note "park_read_fence_error" (what / "unknown error while fencing KV park reads").
+- **force_fence_park_reads()** — сброс масок/флагов; pool_.set_park_read_pending(false); fn_ → вызов (без catch).
+- **record_park_read(state_slot) noexcept** — park_read_pending_ = true; pool_.set_park_read_pending(true). !state_slot → return. id вне [0, 64) → park_read_overflow_ = true. bit = 1 << id. kind == checkpoint → park_read_ckpt_mask_ |= bit; иначе park_read_active_mask_ |= bit.
+- **fence_park_slot(dst_slot) noexcept** — !park_read_pending_ → return. mask = ckpt ? ckpt_mask : active_mask. overlaps = overflow || (id вне [0, 64) ? mask != 0 : (mask & bit) != 0). overlaps → fence_park_reads().
+- **AdmitScope::commit(next_state = Prefilling) noexcept** — state_ && slot_id_ ≥ 0 → set_slot_state(slot_id_, next_state); slot_id_ = −1.
+- **AdmitScope::discard() noexcept** — state_ null || slot_id_ < 0 → return. sid; slot_id_ = −1. try: restore_order != 0 && !release_admission(sid, restore_order) → return; on_discard_ → on_discard_(sid, spec_bound); restore_order == 0 → release_slot(sid). catch (...) → pass.
+- **kv_admit(slot_id, on_discard)** — set_slot_state(Admitting); return AdmitScope(*this, slot_id, move(on_discard)).
+- **CheckpointScope::commit() noexcept** — state_ && ckpt_slot_ ≥ 0 → try pool_.commit_checkpoint(ckpt_slot_) catch; ckpt_slot_ = −1.
+- **CheckpointScope::rollback() noexcept** — state_ null || ckpt_slot_ < 0 → return. cid; ckpt_slot_ = −1. try: pool_.discard_checkpoint(cid); quiesce_reclaim(). catch pass.
+- **kv_checkpoint(ckpt_slot)** — return CheckpointScope(*this, ckpt_slot).
+- **kv_shrink(desired_pages, release_to_driver) → int** — quiesce_reclaim(); fence_park_reads(); target = pool_.begin_shrink_mapped(desired). ShrinkRollback RAII (!committed → try rollback_shrink_mapped(target) + perf note "kv_vmm_shrink_rollback"). rt_after = runtime_.shrink_kv_pages(target, release_to_driver). SEPPIA_CHECK(rt_after ≥ target, "runtime shrank below KvPool live page floor"). pool_.commit_shrink_mapped(target, rt_after). rollback.committed = true. return rt_after.
+- **restore_expert_cache(mapped_pages)** — !runtime_.elastic_cache_state().is_degraded() || pool_.stats().mapped_pages != mapped_pages → return. fence_park_reads(). runtime_.shrink_kv_pages(mapped_pages) != mapped_pages || batch_spec().mapped_kv_pages != mapped_pages → logic_error "expert restoration changed the committed KV mapping".
+- **release_slot(slot_id)** — set_slot_state(Releasing); pool_.release_slot; set_slot_state(Free); quiesce_reclaim().
+- **release_admission(slot_id, admit_order) → bool** — released = pool_.release_admission; released → set_slot_state(Free) + quiesce_reclaim(). return released.
+- **preempt_slot(slot_id) → optional<KvPreemptedSlot>** — prev = slot_state; set Preempting; res = pool_.preempt_slot; res → set Free + quiesce_reclaim; иначе set prev. return res.
+- **trim_tail_pages(slot_id, keep_pages)** — pool_.trim_tail_pages; quiesce_reclaim().
+- **evict_cached_above(page_limit) → int** — pool_.evict_cached_above; quiesce_reclaim; return.
+- **evict_unpinned_excluding(protected_pages) → int** — pool_.evict_unpinned_excluding; quiesce_reclaim; return.
+- **cow_page(slot_id, logical_page_idx, evict_policy) → KvCowResult** — pool_.cow_page; quiesce_reclaim; return.
+- **slot_state(slot_id) noexcept** — вне диапазона → Free; иначе slot_states_[slot_id]. **set_slot_state(slot_id, state)** — вне диапазона → return.
+- **enter_idle_warm(warm) noexcept** — warm_slot_ = move(warm); active = true; set_slot_state(0, IdleWarm). **take_idle_warm() noexcept** — out = move(warm_slot_); warm_slot_ = {}; set_slot_state(0, Admitting); return out. **clear_idle_warm_metadata() noexcept** — warm_slot_ = {}.
+
+## src/engine/kv_state.h (289 строк)
+
+`#pragma once`. Неймспейс seppia (+ seppia::engine). Зависит от models/common/model.h, seppia/tier.h, tier/state.h. Forward: KvPool, KvCowResult, KvPreemptedSlot, KvEvictMode.
+
+### enum-ы и константы
+- using tier::BlockState, k_block_state_count.
+- **PageState : uint8** — {Unmapped = 0, Free = 1, Staging = 2, ActivePrivate = 3, SealedShared = 4, Evicting = 5, Invalidating = 6, Shrinking = 7, Poisoned = 8}; k_page_state_count = 9 (static_assert на границы).
+- **SlotState : uint8** — {Free = 0, Admitting = 1, Prefilling = 2, Decoding = 3, IdleWarm = 4, Preempting = 5, Releasing = 6}; k_slot_state_count = 7.
+- **TierLevel : uint8** — {none = 0, l1_vram = 1, l2_ram = 2, l3_disk = 3}.
+- **ReuseMissReason : uint8** — {none_cold = 0, hit_l1_extend = 1, hit_l1_checkpoint = 2, hit_l2_ram = 3, hit_l3_disk = 4, isolation_off = 5, unaligned_prefix = 6, cache_disabled_req = 7, vmm_shrunk_evicted = 8, tier_evicted_before_restore = 9, tier_eio_quarantined = 10, tier_enospc_unparked = 11, tier_checksum_corrupt = 12, tier_metadata_mismatch = 13, restore_cancelled = 14, restore_host_pin_oom = 15, bundle_unsupported = 16}; k_reuse_miss_reason_count = 17.
+- **TierHandle** — {generation, store_id (u64), level}; valid() = generation != 0 && store_id != 0 && level != none; operator== default; trivially_copyable.
+- **tier_level_of(tier::Location) constexpr** — host_ram → l2_ram; disk → l3_disk; иначе none.
+- void note_reuse_miss(ReuseMissReason, const char* detail = nullptr).
+
+### class TierIndex
+- ctor; next_generation() noexcept. attach(prefix_tokens, images, eff_tenant, store_id, level, page_tokens, min_prefix_align_tokens, generation = 0) → bool. match_prefix(prompt, images, eff_tenant, max_match_pages, page_tokens, min_prefix_align) → pair<int32, TierHandle> noexcept. find_exact_id(prefix, images, eff_tenant, page_tokens, min_prefix_align) → u64 noexcept. detach(store_id); clear(); node_count() noexcept; verify_invariants() const.
+- Приватно: k_invalid_node = −1; k_max_detached_ids = 4096. **Node** — {parent, tenant_ns, chain_hash, handle, is_alive, has_image, image_digest (array<u64,4>), tokens, children (unordered_map<u64, vector<i32>>)}. alloc_node(); prune_node(node_id); compact_trailing_nodes(). Поля: next_generation_ = 1; clear_watermark_; alive_nodes_; nodes_; free_nodes_; store_index_ (unordered_map<u64, i32>); detached_ids_ (unordered_set<u64>); detached_ring_ (deque<u64>).
+
+### WarmSlot и обёртки
+- **WarmSlot** — {active, tenant_ns, prompt_tokens, saved_split, tokens, image_digests, drafter_synced}.
+- void invalidate_restored_host_pages(models::Model& runtime, page_ids).
+
+### class KvState
+- **AdmitScope** — ctor(state, slot_id, on_discard = {}); dtor → discard(); move-ctor; copy deleted. commit(next_state = Prefilling); discard(); slot_id(). Поля: spec_bound (bool), restore_order (u64). Приватно: state_, slot_id_, on_discard_.
+- **CheckpointScope** — ctor(state, ckpt_slot); dtor → rollback(); move-ctor; copy deleted. commit(); rollback(); slot(). Приватно: state_, ckpt_slot_.
+- ctor(KvPool&, models::Model&, fence_park_reads_fn = {}); copy deleted.
+- quiesce_reclaim(); fence_park_reads() noexcept; force_fence_park_reads(); fence_park_slot(models::SlotRef) noexcept; record_park_read(optional<SlotRef>) noexcept.
+- kv_admit(slot_id, on_discard = {}) → AdmitScope; kv_checkpoint(ckpt_slot) → CheckpointScope; kv_shrink(desired_pages, release_to_driver = false) → int; restore_expert_cache(mapped_pages).
+- release_slot(slot_id); release_admission(slot_id, admit_order) → bool; preempt_slot(slot_id) → optional<KvPreemptedSlot>; trim_tail_pages(slot_id, keep_pages); evict_cached_above(page_limit) → int; evict_unpinned_excluding(protected_pages) → int; cow_page(slot_id, logical_page_idx, evict_policy) → KvCowResult.
+- slot_state(slot_id) noexcept; set_slot_state(slot_id, state) noexcept.
+- has_idle_warm() noexcept; idle_warm() noexcept; enter_idle_warm(WarmSlot) noexcept; take_idle_warm() noexcept; clear_idle_warm_metadata() noexcept.
+- Приватно: pool_, runtime_, fence_park_reads_fn_, slot_states_ (vector<SlotState>), warm_slot_, park_read_active_mask_, park_read_ckpt_mask_ (u64), park_read_pending_, park_read_overflow_ (bool).

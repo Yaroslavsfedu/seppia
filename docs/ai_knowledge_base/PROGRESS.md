@@ -126,8 +126,8 @@
 - [x] src/engine/kv_pool.h
 - [x] src/engine/kv_pool_tier.cpp
 - [x] src/engine/kv_pool_vmm.cpp
-- [ ] src/engine/kv_state.cpp
-- [ ] src/engine/kv_state.h
+- [x] src/engine/kv_state.cpp
+- [x] src/engine/kv_state.h
 - [ ] src/engine/live.cpp
 - [ ] src/engine/live.h
 - [ ] src/engine/loop.cpp
