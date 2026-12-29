@@ -5071,3 +5071,45 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
 - shared_ptr<TokenConstraint> wrap_thinking_guard(const ThinkingGuardOptions&, span<const int32> prefill_ids, shared_ptr<TokenConstraint> inner).
 - void clear_cache() noexcept.
 - Приватно: struct Impl; void ensure_initialized(). Поля: ChatFormat fmt_; unique_ptr<Impl> impl_.
+
+## src/text/jinja.h (37 строк)
+
+`#pragma once`. Неймспейс seppia::text. Зависит от nlohmann/json.
+
+### struct TemplateError : std::runtime_error — using runtime_error::runtime_error.
+### struct RenderedPart — {string text; bool is_literal = false}.
+### struct RenderedParts — {string text; vector<RenderedPart> parts}.
+### class JinjaTemplate
+- explicit JinjaTemplate(const string& source).
+- RenderedParts render_parts(const ordered_json& context) const.
+- string render(const ordered_json& context) const.
+- Приватно: struct Impl; shared_ptr<const Impl> impl_.
+
+## src/text/jinja.cpp (121 строка)
+
+Реализация JinjaTemplate через библиотеку jinja (lexer/parser/runtime). Неймспейс seppia::text. Зависит от text/limits.h, jinja/{lexer,parser,runtime}.h.
+
+### Анонимный неймспейс
+- **struct Raised** — {string message}.
+- **jinja::value convert_json(input, is_literal, depth = 0)** — depth > limits::k_max_template_json_depth → invalid_argument(\"template context JSON nesting depth limit exceeded\"). is_null → mk_val<value_none>. is_boolean → value_bool. is_number_float → value_float. is_number_unsigned → number > int64_max → value_float(double); иначе value_int. is_number_integer → value_int. is_string → value_string(jinja::string(str, 0, is_literal)). is_array → value_array; рекурсивно push_back. is_object → value_object; insert(string(key, 0, is_literal), convert_json(value)). Иначе invalid_argument(\"unsupported template JSON value\").
+
+### struct JinjaTemplate::Impl
+- {string source; jinja::program program}.
+
+### JinjaTemplate
+- **ctor(source)** — impl = make_shared<Impl>. tokens = jinja::lexer().tokenize(source). impl->source = move(tokens.source); tokens.source = impl->source. impl->program = jinja::parse_from_tokens(tokens). impl_ = move(impl). catch TemplateError → throw. catch exception → throw TemplateError(error.what()).
+- **RenderedParts render_parts(input)** — !input.is_object() → invalid_argument(\"template context must be an object\"). try: context = jinja::context(impl_->source). step_count = 0; context.checkpoint = [&step_count] { ++step_count > limits::k_max_template_steps → throw Raised{\"template execution step limit exceeded\"} }. По item ∈ input.items(): is_literal = key != \"bos_token\" && key != \"eos_token\"; context.set_val(key, convert_json(value, is_literal)). context.set_val(\"raise_exception\", value_func с лямбдой: args.ensure_count(1, 1); throw Raised{args.get_pos(0)->as_string().str()}). runtime = jinja::runtime(context). rendered = runtime::gather_string_parts(runtime.execute(impl_->program)). out.text.reserve(rendered->val_str.byte_size()). По part ∈ rendered->val_str.parts: part.val.empty() → continue. out.text.append(part.val). !out.parts.empty() && back().is_literal == part.literal → back().text.append(part.val). Иначе out.parts.push_back(RenderedPart{part.val, part.literal}). return out. catch Raised → throw TemplateError(raised.message). catch exception → throw TemplateError(error.what()).
+- **string render(input)** → render_parts(input).text.
+
+## src/text/limits.h (39 строк)
+
+`#pragma once`. Неймспейс seppia::text::limits. Все константы — inline constexpr.
+
+- k_max_json_depth = 64; k_max_json_bytes = 64 MiB.
+- k_max_pyjson_depth = 900; k_max_pyjson_dump_depth = 64; k_max_pyjson_dump_bytes = 16 MiB.
+- k_max_template_steps = 1000000; k_max_template_json_depth = 64; k_render_cache_max_bytes = 8 MiB.
+- k_max_tool_schema_depth = 16; k_max_value_probe_bytes = 192.
+- k_max_header_tokens = 1024; k_max_recipient_header_bytes = 256; k_max_tag_probe_tokens = 16; k_max_tag_probe_bytes = 256; k_max_pending_utf8_bytes = 64.
+- k_max_grammar_schema_depth = 64; k_max_additional_property_name_chars = 48; k_grammar_cache_max_bytes = 256 MiB (int64).
+- k_min_thinking_loop_ngram_tokens = 8; k_max_thinking_loop_ngram_tokens = 128; k_default_thinking_loop_ngram_tokens = 32; k_thinking_loop_window_tokens = 2048.
+- k_max_vocab_id = 2·1024·1024 (int32).

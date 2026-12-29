@@ -681,9 +681,9 @@
 - [x] src/text/chat_tool.h
 - [x] src/text/grammar.cpp
 - [x] src/text/grammar.h
-- [ ] src/text/jinja.cpp
-- [ ] src/text/jinja.h
-- [ ] src/text/limits.h
+- [x] src/text/jinja.cpp
+- [x] src/text/jinja.h
+- [x] src/text/limits.h
 - [ ] src/text/pretokenize.cpp
 - [ ] src/text/pretokenize.h
 - [ ] src/text/pyjson.cpp
