@@ -663,7 +663,7 @@
 - [x] src/serve/protocol.h
 - [x] src/serve/reactor.cpp
 - [x] src/serve/reactor.h
-- [ ] src/serve/responses.cpp
+- [x] src/serve/responses.cpp
 - [ ] src/serve/router.cpp
 - [ ] src/serve/router.h
 - [ ] src/serve/routes.h
