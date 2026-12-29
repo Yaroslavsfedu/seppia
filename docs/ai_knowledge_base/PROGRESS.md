@@ -576,7 +576,7 @@
 - [x] src/models/qwen35/adapters.cpp
 - [x] src/models/qwen35/adapters.h
 - [x] src/models/qwen35/arch.h
-- [ ] src/models/qwen35/batch.cpp
+- [x] src/models/qwen35/batch.cpp
 - [ ] src/models/qwen35/forward.cpp
 - [ ] src/models/qwen35/internal.h
 - [ ] src/models/qwen35/load.cpp
