@@ -30,8 +30,8 @@
 - [x] src/cli/doctor.h
 - [x] src/cli/history.cpp
 - [x] src/cli/history.h
-- [ ] src/cli/hud.cpp
-- [ ] src/cli/hud.h
+- [x] src/cli/hud.cpp
+- [x] src/cli/hud.h
 - [ ] src/cli/main.cpp
 - [ ] src/cli/models_preset.cpp
 - [ ] src/cli/models_preset.h

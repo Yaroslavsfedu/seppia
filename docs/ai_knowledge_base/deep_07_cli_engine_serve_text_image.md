@@ -406,3 +406,87 @@
 - **Snippet** — {time_ms (int64), text, tool}.
 - Объявления: parse_duration_ms(text) → int64; parse_count(text) → int64; parse_iso8601_ms(text) → optional<int64>; now_ms() → int64; scrub(text, redactions = nullptr) → string; parse_claude_line(line, filter) → vector<Snippet>; parse_opencode_part(part_json, filter) → optional<Snippet>; opencode_root()/claude_root() → path; sqlite_available() → bool; read_opencode_db(db, filter) → optional<vector<Snippet>>; read_opencode_storage(storage, filter) → vector<Snippet>; read_opencode(root, filter) → vector<Snippet>; read_claude(projects, filter) → vector<Snippet>.
 
+## src/cli/hud.cpp (740 строк)
+
+HUD сервера (live-табло): форматирование строк, HudStats (парсинг structured-логов), LoadProgressHud (прогресс загрузки), Hud (painter-поток). Неймспейс seppia::cli. Зависит от cli/hud.h, cli/sfumato_ui.h, core/log.h, core/os.h, core/perf.h, seppia/draft.h, seppia/kv.h, serve/i18n.h.
+
+### Анонимный неймспейс — константы и хелперы
+- k_bar_width = 24; k_history = 64; k_pending_cap = 32; k_message_rows = 4.
+- **field(fields, key)** — парсинг "key=value key=value": поиск '=' с позиции at; name = substr(at, eq − at); end = следующий ' '; name == key → value; at = end + 1. Не найден → "".
+- **field_tail(fields, key)** — как field, но value = всё до конца строки (для label со пробелами).
+- **field_f64(fields, key)** — stod; исключение → 0.0. **field_int** — from_chars; ошибка → 0.
+- **ratio_f32(value, total)** — total ≤ 0 → 0; clamp(value/total, 0, 1).
+- **tint(out, color, code, text)** — color → code + text + reset.
+- **append_sep(out, color)** — color → " " + smoke600 + "·" + reset + " "; иначе " | ".
+- **append_line(out, line, term_cols)** — term_cols > 0 → clip_ansi(line, cols); + '\n'.
+- **finish_tint(finish)** — stop/tool_calls/end_turn → palette::ok; length → warn; иначе err.
+- **format_header_line(state, color)** — " " + mark + " " + bone_bold "seppia" + "  " + bone100 model_id + sep + smoke300 short_gpu_name + (url → sep + url).
+- **format_vram_line** — "vram     " + sfumato_bar(ratio(vram_used/vram_total), 24) + "   " + bone100 "X / Y GB" (gib_number) + sep + smoke400 "util N%" + sep + "%.0f/%.0f W" + sep + "N °C" (color) / "N C".
+- **format_ram_line** — аналогично: "ram      " + bar(ram_used/ram_total) + "X / Y GB" + "cpu N%" + "swap Z GB".
+- **format_ctx_line** — "ctx      " + bar(used_ctx/max(max_ctx,1)) + "used / max tok" + "kv <name>" + (precision → sep + precision).
+- **format_draft_line** — "draft    " + bone100 draft::name_of(drafter) + sep + "key <key_mode>" + sep + "schema on|off" + sep + "up Ns" (ready_s).
+- **format_status_line** — lbl = serve::hud_labels(lang). !in_flight.active → mark + idle_pad (lbl.idle до 10 симв.) + lbl.waiting. !prefilled → prefill-бар: has_exact = prefill_total > 0 → bar(prefill_done/total) + "done / total tok"; has_est = rate_tok_s > 0 && prompt_tokens > 0 → bar(clamp(elapsed·rate/prompt, 0, 0.99)) + "cache reused / prompt" (reused > 0) или "prompt tok"; frac% или ~frac% est; "elapsed s". prefilled → decode_s = max(elapsed − prefill_s, 0.001); tok_s = generated/decode_s; lbl.decode_pad + "N tok" + "N tok/s" + "N s" + (reused → "cache reused / prompt").
+- **format_request_line(r, color)** — " %-13s" time; " %7d %9d" prompt/prefilled; " %7d %8.1f %7.2f %6.2f  " completion/tok_s/accept/ttft; finish (tint по finish_tint).
+- **format_message_line(m, color)** — " " + smoke600 time + "  " + body (text > 92 → substr(0, 89) + "..."); level error → err, warn → warn, иначе smoke500.
+- **format_footer_line(state, color)** — "N <requests>" + sep + "<median> N tok/s" + sep + "<truncated> N (p%)" (warn если > 0) + sep + "<cancelled> N" (err если > 0).
+
+### format_hud(state, color, rows, term_cols) → string
+- reserve(2048). Строки: header, vram, ram, ctx, draft, '\n', status, '\n'.
+- Заголовок таблицы: lang пуст/"en" → " time           prompt   prefill     out    tok/s  accept   ttft  finish"; иначе из lbl (time/prompt/prefill/out/tok/s/accept/ttft/finish).
+- Показаны последние min(rows, recent.size()) запросов; добивка '\n' до rows.
+- Сообщения: последние min(messages.size(), 4); добивка до 4.
+- footer.
+
+### HudStats
+- **note_accept(accept)** — last_accept_ = accept.
+- **reset_in_flight()** — in_flight = {}; rate_tok_s сохранён.
+- **tick(elapsed_s)** — active → in_flight.elapsed_s = elapsed_s.
+- **feed(word, fields)**:
+  - "start" → reset_in_flight; active = true; prompt_tokens = field_int("prompt"); prefill_mark_s_ = 0.
+  - "prefill" → !active → return; prefill_done = field_int("done"); prefill_total = field_int("total").
+  - "prefilled" → prefilled = true; reused_tokens = field_int("reused"); prefill_s = elapsed_s; prefill_mark_s_ = elapsed_s.
+  - "decode" → generated_tokens = field_int("generated").
+  - "cancel" → ++cancelled; reset_in_flight.
+  - "request" → Pending{reused, prefilled, prefill_s}; prefilled > 0 && prefill_s > 0.05 → rate = prefilled/prefill_s; rate_tok_s_ = EMA 0.5/0.5; in_flight.rate_tok_s. id = field("id"); поиск в recent (обратный) → обновить reused/prefilled/prefill_s; return. pending_.size() ≥ 32 → clear; pending_[id] = p.
+  - "chat" → HudRequest{r.id = field("id"), r.time = os::local_time_hms_ms(), prompt/completion/tok_s/ttft_s, finish (пусто → "none"), accept = last_accept_}. pending_ contiene → reused/prefilled/prefill_s; erase. ++total; finish == "length" → ++truncated. tok_s > 0 → speeds_.push_back; median = sorted[size/2]. recent.push_back; size > 64 → erase begin. reset_in_flight.
+  - Иначе → return.
+
+### LoadProgressHud
+- **Impl** — {default_label, label, done, total, color, painted, stop_flag (atomic), mu, cv, painter, stage_start}.
+  - **note_progress(word, fields)** — word != "load" → return. lock. done/total = field_int; label = field_tail("label"): пусто/"weights" → default_label ?: raw; иначе raw. label изменился || (total > 0) сменился → stage_start = now. cv.notify_one.
+  - **paint()** — snapshot под lock; line = format_load_line(done, total, elapsed (now − stage_start), label ?: default, color); cols > 0 → clip_ansi. out: !painted && color → "\x1b[?25l"; '\r' + line + "\x1b[K". painted = true. fwrite + fflush.
+- **ctor(enabled, default_label)** — !enabled → return (impl_ пуст). impl_ = Impl; color = has_colour(). log::set_sink(note_progress); log::set_console_echo(false); perf::set_console_echo(false). painter-поток: while !stop_flag → paint(); cv.wait_for(100 ms).
+- **dtor** — stop(). **stop()** — !impl_ || !joinable → return. stop_flag = true; notify_all; join. log::set_sink(null); echo true; perf echo true. painted → clear: color ? "\r\x1b[K\x1b[?25h" : "\r\x1b[K".
+
+### Hud
+- **Impl** — {refresh (Refresh), rows = 8, painted = 0, color = true, stop_flag, painter, mu, cv, tracker (HudStats), started}.
+  - **note_perf(s)** — lock; tracker.note_accept(spec_rounds > 0 ? (accepted + rounds)/rounds : 0).
+  - **note_log(word, fields)** — lock; "start" → started = now. "prefill"/"prefilled"/"decode" → tracker.tick(now − started). tracker.feed(word, fields); cv.notify_one.
+  - **is_structured(message)** — starts_with "start "/"request "/"chat "/"cancel ".
+  - **collect_messages()** — log::recent(128): info && is_structured → skip; иначе picked. > 4 → хвост 4. tracker.state().messages = picked.
+  - **paint() → bool** — lock: refresh(tracker.state()); collect_messages(); in_flight.active → tick(now − started); snapshot = state. frame = format_hud(snapshot, color, rows, terminal_cols). out: painted > 0 → "\x1b[<painted>A\r" (курсор вверх); иначе color → "\x1b[?25l". По строкам frame: append + "\x1b[K\n"; painted = lines. fwrite + fflush. return snapshot.in_flight.active && !prefilled (fast-режим).
+- **Hud()** — impl_ = Impl. **~Hud()** — stop().
+- **start(refresh, rows)** — refresh/rows/color = has_colour(). log::set_sink(note_log); log echo false; perf::set_sink(note_perf); perf echo false. painter-поток: while !stop → fast = paint(); cv.wait_for(fast ? 100 : 500 ms).
+- **stop()** — !impl_ || !joinable → return. stop_flag = true; notify_all; join. log/perf sink null; echo true. painted > 0 && color → "\x1b[?25h" (курсор обратно).
+
+## src/cli/hud.h (126 строк)
+
+`#pragma once`; include seppia/engine.h, serve/telemetry.h. Неймспейс seppia::cli.
+
+### Структуры состояния HUD
+- **HudRequest** — {id, time, prompt_tokens, reused_tokens, prefilled_tokens, completion_tokens, prefill_s, tok_s, ttft_s, accept, finish}.
+- **HudMessage** — {time, level, text}.
+- **HudInFlight** — {active, prefilled, prompt_tokens, reused_tokens, prefill_done, prefill_total, generated_tokens, elapsed_s, prefill_s, rate_tok_s}.
+- **HudState** — {stats (LiveStats), tel (telemetry::Snapshot), url, key_mode = "none", lang = "en", structured_outputs = true, in_flight, messages, recent, total, truncated, cancelled, median_tok_s}.
+- **format_hud(state, color, rows, term_cols = 0) → string**.
+
+### HudStats
+- feed(word, fields); note_accept(accept); tick(elapsed_s); state() (mut/non-mut).
+- Приватно: Pending{reused, prefilled, prefill_s}; reset_in_flight(); state_; speeds_ (vector<double>); pending_ (map<string, Pending>); last_accept_; rate_tok_s_; prefill_mark_s_.
+
+### LoadProgressHud
+- ctor(bool enabled, string default_label = {}); dtor; copy deleted; stop(). PImpl (Impl).
+
+### Hud
+- Refresh = function<void(HudState&)>. ctor(); dtor(); copy deleted. start(Refresh, rows); stop(). PImpl (Impl).
+
