@@ -439,3 +439,40 @@ SlotInput/SlotError/SlotSampling из kernels; wants_logprobs(SlotSampling) = wa
 - **`check_tensor_shape(info, want)`** — rank + shape match.
 - **`read_tensor_bf16_into(bundle, t, dst, expect_elems)`** — read_tensor_f32 → f32_to_bf16.
 
+## src/models/common/dflash2_config.h (487 строк)
+
+Конфиг и планирование DFlash2 drafter-а. `seppia::dflash2`. Зависит от core/check, kernels/common/tree_spec, kernels/head/topk_lm_head, models/common/spec/suffix, seppia/{draft,gpu_facts,model_config,types,weights}.
+
+### Константы
+`k_max_block_size = 16`; `k_max_batch_draft_slots = 64`; `k_min_full_ring_tokens = 4096`; `k_max_batch_draft_rows = 128`; `k_max_batch_draft_graphs = 96`; `k_max_batch_layers = 16`; `k_draft_temp_scale = 0.80f`; `k_slot_tau_slope = 0.02f`; `k_max_top_k = head::k_topk_max_k`; `k_max_selector_rank = 1024`; `k_max_conv_taps = 4`; `k_ctx_chunk_rows = 256`; `k_topk_chunks`/`k_q6k_topk_max_blocks` из head; `k_q4_tile_bytes = 288`; `k_q4_topk_max_blocks = 256`; `k_q4_max_top_k = 32`; `k_shortlist_tier0 = 98304`; `k_shortlist_hot_slots = 512`; `k_max_shortlist_tiers = 4`; exl3-shortlist: hot_strips = 64, tail_strips = 4, tier0_strips = 324, tier1_strips = 640, tier2_strips = 1152 (static_assert: hot_strips степень двойки и ≤ hot_slots); `k_shortlist_graph_headroom_bytes = 8 MiB`; `k_suffix_hint_min_match_len = 6`; `k_suffix_wide_min_match_len = 12`; `k_max_suffix_hint_tokens = k_max_block_size − 1`.
+- **`q4_lm_head_bytes(rows, cols)`** — cols > 0 && % 32 == 0 → ceil(rows/16)·(cols/32)·288; иначе 0.
+- **`q4_topk_blocks(prefix_vocab)`** — ceil(vocab/16), ≤ 256.
+- **`q4_hot_tail_blocks(hot_count)`** — ceil(hot/4), ≤ 128.
+
+### Shortlist
+- **`enum ShortlistMode : uint8_t`** — full, rows, compact_q4, strips.
+- **`CompactQ4`** — {int tier = −1; int rows; size_t bytes}.
+- **`is_boundary_shortlist_tier(tier, tier_count)`** — tier_count ≤ 2 || tier == 0 || tier == count − 1.
+- **`should_warm_middle_shortlist_tiers(tier_count, avail_vram_above_floor, extra_graphs, remaining_graph_slots = 1)`** — tier_count ≤ 2 || extra ≤ 0 || remaining < extra → false; needed = extra·8 MiB ≤ avail.
+- **`should_build_compact_q4(avail, reserve, compact_bytes)`** — compact > 0 && avail ≥ reserve && compact ≤ avail − reserve.
+- **`ShortlistTierPlan`** (trivially copyable) — {array<int, 4> vocabs; int count; size_t map_elems; int total_strips; array<CompactQ4, 2> compact}; map_bytes() = map_elems·4; map_length(tier) = total_strips ? vocabs/128 : vocabs; tail_count() = total_strips ? 4 : 0; fill_map(span) (реализация в config.cpp); hot_slots() = total_strips ? 64 : 512; hot_pin_bytes(); preferred(free, reserve) — последний подходящий CompactQ4 (reverse).
+- **`plan_shortlist_tiers(valid_vocab, selector_top_k, cols = 0, vocab_override = 0, mode = compact_q4)`** — невалидно → пустой; k_min_margin = 4096, k_min_step = 8192, k_align = 4096; override/full/малый vocab → 1 tier; strips-режим: total_strips = ceil(vocab/128); тиры {324, 640, 1152}·128 пока strips ≥ total − 32; + full tier; иначе push_tier(98304), push_tier(196608), mid = (prev + (vocab − prev)/2) & ~4095, + full tier; compact_q4-тиры: rows = v − 512, bytes = q4_lm_head_bytes(rows, cols) при top_k ≤ 32.
+
+### Батчинг
+- **`bucket_batch_slots(active_slots, max_slots)`** — 1/2/4/8/16/32/64; clamp к max_slots; max(b, active).
+- **`batch_block_size(active_slots, verify_row_cap, max_block, has_offloaded_experts)`** — active ≤ 1 → max_block; eff_cap_rows = verify_row_cap ?: 48; want = eff_cap/active; slot_cap по active (≥ 9: 3/4; ≥ 5: 4/6; 4: 5/7; 3: 6/8; 2: 7/8); row_cap = 128/active; want ∈ [2, max_block] → min(want, max_block).
+
+### Enums/структуры
+- **`SoftcapMode : uint8_t`** — before_correction = 0; after_correction = 1. **`TapMode : uint8_t`** — hidden = 0; block_readout = 1.
+- **`RingOffsets`** — {size_t k; size_t v}.
+- **`Config`** — {hidden_size; intermediate_size; num_layers; num_attention_heads; num_kv_heads; head_dim; vocab_size; valid_vocab_size; num_target_layers; sliding_window; use_sliding_window; is_causal; rms_norm_eps = 1e-6; rope_theta = 10000; block_size = 8; mask_token_id; conv_kernel_size; conv_group_size; selector_rank; selector_top_k = 16; final_logit_softcapping; output_multiplier = 1; softcap_mode; tap_mode; shift_label; vector<int> target_layer_ids; vector<uint8> layer_is_sliding; vector<uint8> layer_uses_rope; string target_architecture}; effective_vocab(target_vocab); num_taps(); num_draft_tokens() = block_size > 1 ? block_size − 1 : 0; q_dim() = heads·head_dim; kv_dim() = kv_heads·head_dim; conv_num_groups(); conv_proj_out() = 2·conv_kernel_size·conv_num_groups; is_sliding_layer(layer); sliding_window_for(layer); uses_rope(layer); has_full_attention_layer(); full_attention_ring_bytes_per_token(); effective_ring_slots_for(layer, max_ctx, full_ring_cap); effective_ring_slots(max_ctx, full_ring_cap); total_kv_ring_bytes(max_ctx, full_ring_cap, slots, offsets); validate().
+- **`validate_shared_weights(cfg, shared)`** — embed/unembed data; cols == hidden_size; mask_token_id < embed.rows; unembed.rows ≤ vocab_size; host-embed → bf16.
+- **`CodebookLayout`** — {pred_data_off_bytes; pred_scale_off_bytes; succ_data_off_bytes; succ_scale_off_bytes; scale_bytes; total_bytes}; plan_codebook_layout(rows, cols, fmt).
+- **`should_use_host_codebooks(explicit_pref, avail_vram, reserve, base_vram, codebook_bytes)`** — explicit ?: (avail < reserve + base + codebook).
+- **`WeightFormatSpec`** (trivially copyable) — {fc/qkv/heavy/conv_proj/selector_proj QuantFormat = bf16; heavy_group_elems = 128}.
+- **`default_full_ring_cap(free_above_floor, full_ring_bytes_per_token = 0, max_ctx_tokens = 0)`** — ring_budget = free/4; bpt = full_ring_bytes ?: 8192; fit = budget/bpt; target = max_ctx ?: 524288; fit ≥ target → 0; clamp(fit, 4096) & ~1023.
+- **`RuntimeFootprint`** (trivially copyable) — {bytes; headroom_bytes; neural_slot_bytes; max_neural_slots}; estimate_dflash2_vram_bytes / estimate_dflash2_runtime_footprint.
+- **`PlacementInput`** — {drafter_path; gpu::Facts; unembed Dense; format; target_vocab; max_ctx_tokens; full_ring_cap; embed_on_host; host_codebooks; max_tokens; vocab_override}; effective_max_tokens(cfg); MeasurePlacementsFn; measure_placements(in); resize_placement(cfg, choice, max_ctx_tokens).
+- **`ArchMatcherFn`**; parse_config_json/gguf; load_config; is_compatible; find_tensor; require_tensor; check_tensor_shape; read_tensor_bf16_into; is_dflash2_checkpoint; discover_checkpoint; wants_hybrid_dflash2.
+- **`SuffixHint`** (trivially copyable) — {match_len; count; tokens[15]}; **`TreeSuffixPlan`** — {wide_tokens; hint}; plan_tree_suffix(suffix, tree_wide_win, wide_max_tokens, out_tokens, placeholder_id, vocab_size).
+

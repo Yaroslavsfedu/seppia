@@ -355,7 +355,7 @@
 - [x] src/models/common/adapter_stage.h
 - [x] src/models/common/batch.h
 - [x] src/models/common/dflash2/config.cpp
-- [ ] src/models/common/dflash2_config.h
+- [x] src/models/common/dflash2_config.h
 - [ ] src/models/common/dflash2/forward.cpp
 - [ ] src/models/common/dflash2/graph.cpp
 - [ ] src/models/common/dflash2.h
