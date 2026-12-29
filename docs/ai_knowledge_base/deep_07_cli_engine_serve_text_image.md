@@ -2166,3 +2166,85 @@ Tier-операции Loop: парковка KV-веток в tier-сторед�
 - family → in.max_dflash2_cascade_passes = family->caps.max_dflash2_cascade_passes; in.model_max_verify_nodes = family->caps.max_verify_nodes.
 - in.model_max_mtp_depth = detected.config.max_mtp_depth; in.drafter_format = settings.weight_format; in.drafter_kind_explicit = overrides.drafter.has_value(); in.weight_format_explicit; in.max_tokens_explicit; in.explicit_max_tokens = settings.max_tokens; in.off_reason = choice.off_reason.
 - return draft::solve_auto_spec_budget(in).
+
+## src/engine/plan.h (98 строк)
+
+`#pragma once`. Неймспейсы seppia::plan и seppia::engine. Зависит от engine/kv_pool.h, models/common/batch.h, seppia/{draft,engine}.h, mem/layout.h. Forward-decl seppia::models::Model.
+
+### Функции (seppia::plan)
+- **target_pool(limits: BatchSpec, draft: SlotCaps, layout: gpu::MemoryPlan, options: Options, prefill_chunk_tokens, accepts = function<bool(const PoolConfig&)>{}, prepare_only = false) → models::PoolConfig**.
+- **bind_pool(runtime: Model&, drafter: Drafter*, pool: PoolConfig)**; **validate_bound_pool(runtime, drafter, pool)**.
+- **sealkv_checkpoint_tail_pages(kv_fmt, has_checkpoints, page_tokens) constexpr → int noexcept** — !is_sealed || !has_checkpoints || page_tokens ≤ 0 → 0; иначе ceil_div(k_seal_eff_tail_tokens, page_tokens) = (k_seal_eff_tail_tokens + page_tokens − 1) / page_tokens.
+- **max_prompt_tokens(admissible_ctx_tokens, reserved_kv_pages, page_tokens, kv_fmt, has_checkpoints) constexpr → int noexcept** — ctx ≤ 1 || pages ≤ 0 || page_tokens ≤ 0 → 0. tail_pages = sealkv_checkpoint_tail_pages; usable_pages = pages > tail ? pages − tail : 0. pool_ctx = usable_pages·page_tokens (int64). usable_ctx = min(ctx, pool_ctx). return usable_ctx > 1 ? usable_ctx − 1 : 0.
+- **validate(prompt, max_new_tokens, sampling, max_ctx_tokens, prefill_chunk_tokens, has_vision, vision_grid, supports_logprobs, allow_sliced_vision = false)** — бросает invalid_argument.
+- **can_admit(stats: KvPoolStats, page_tokens, unmatched_tokens, headroom_tokens = 256, max_active_kv_ratio = 0.92, active_pending_pages = 0, newly_pinned_pages = 0) → bool noexcept**.
+- **slot(max_slots, slot_occupied: span<const bool>) → int32 noexcept**.
+- **ChunkInput** — {start_pos = 0, prompt_tokens = 0, prefill_chunk_tokens = 2048, active_decode_slots = 0, itl_target_ms = 0, measured_prefill_tok_s = 0.0, vision_grid, images: span<const PromptImage>, allow_sliced_vision = false}.
+- **chunk_tokens(ChunkInput) → int noexcept**; **snap_split_before_images(split_pos, align_tokens, images, vision_grid, allow_sliced_vision = false) → int noexcept**; **should_yield(active_remaining_tokens, waiting_min_tokens, yields_so_far, max_yields = 2) → bool noexcept**; **victim(active_slots: span<const KvSlotSnapshot>) → int32 noexcept**; **resume_penalties(prompt_ids, committed_gen, repeat_last_n) → vector<int32>**.
+
+### Функция (seppia::engine)
+- **compute_steady_vram_floor(is_wddm, vram_bytes, explicit_reserve_bytes = nullopt) → size_t noexcept** — обёртка vram::steady_floor_bytes.
+
+## src/engine/plan.cpp (328 строк)
+
+Планирование пула KV, валидация промпта, чанкинг префилла, выбор жертвы preempt. Неймспейс seppia::plan. Зависит от core/math.h, models/common/{model,spec/policy}.h, mem/{solver,layout}.h.
+
+### Анонимный неймспейс
+k_default_mixed_itl_ms = 100; k_min_explicit_itl_chunk_tokens = 128; k_min_auto_itl_chunk_tokens = 256; k_cold_start_mixed_chunk_tokens = 512; k_itl_chunk_align_tokens = 128.
+
+### PoolConfig target_pool(limits, caps, layout, options, prefill_chunk_tokens, accepts, prepare_only)
+- options.max_batch_slots < 0 → invalid_argument "invalid target pool dimensions".
+- pool_limits = gpu::build_pool_limits(PoolLimitsInput{max_slots, recommended_max_slots, checkpoint_slots, max_spec_verify_rows = min(limits.max_spec_verify_rows, draft::k_batch_max_verify_rows), requested_max_batch_slots, requested_checkpoint_slots, cache_isolation_enabled = isolation != off, use_multi_slot_spec, max_neural_slots = caps.max_neural_slots, max_suffix_slots = caps.max_suffix_slots, auto_expand_slots = (bool)accepts && max_batch_slots == 0}).
+- return gpu::select_pool(pool_limits, layout, prefill_chunk_tokens, accepts, prepare_only).
+
+### void validate_bound_pool(runtime, drafter, pool)
+- bound = runtime.batch_spec(); draft = drafter ? drafter->slot_caps() : SlotCaps{}; chunk = runtime.effective_prefill_chunk_tokens().
+- Любое из: bound.max_slots != pool.max_slots; bound.max_kv_pages != pool.reserved_kv_pages; bound.mapped_kv_pages != pool.initial_kv_pages; bound.checkpoint_slots != pool.checkpoint_slots; bound.max_spec_verify_rows < pool.max_spec_verify_rows; draft.max_neural_slots < pool.neural_slots; draft.max_suffix_slots < pool.suffix_slots; (chunk && chunk < pool.prefill_chunk_tokens) → logic_error "bound capacity differs from selected pool: slots=.../... reserved_kv=.../... mapped_kv=.../... ckpt=.../... verify_rows=.../... neural=.../... suffix=.../... chunk=.../...".
+
+### void bind_pool(runtime, drafter, pool)
+- limits = runtime.batch_spec(); reason = models::validate_batch_spec(limits) → invalid_argument(reason).
+- draft = drafter ? slot_caps() : {}.
+- Любое из: pool.max_slots < 1 || > limits.max_slots; checkpoint_slots < 0 || > limits.checkpoint_slots; max_spec_verify_rows < 0 || > limits.max_spec_verify_rows; neural_slots < 0 || > min(pool.max_slots, draft.max_neural_slots); suffix_slots < 0 || > min(pool.max_slots, draft.max_suffix_slots); ctx_tokens < 1; prefill_chunk_tokens < 1; initial_kv_pages < 1 || > reserved_kv_pages; math::ceil_div(ctx_tokens, limits.page_tokens) != reserved_kv_pages → logic_error "selected pool exceeds owner capacity".
+- runtime.init_batch_pool(pool); drafter → drafter->init_slots(pool.neural_slots, pool.suffix_slots, runtime.stream()); validate_bound_pool(runtime, drafter, pool).
+
+### void validate(prompt, max_new_tokens, sampling, max_ctx_tokens, prefill_chunk_tokens, has_vision, vision_grid, supports_logprobs, allow_sliced_vision)
+- prompt.ids пуст → "prompt is empty". max_new_tokens < 0 → ошибка. prompt_tokens ≥ max_ctx_tokens → "prompt of N tokens does not fit max_ctx M".
+- !isfinite(temperature) || < 0 → "temperature must be finite and >= 0". !isfinite(top_p) || ≤ 0 || > 1 → "top_p must be in (0, 1]". !isfinite(min_p) || < 0 || > 1 → "min_p must be in [0, 1]".
+- sampling.logprobs && !supports_logprobs → "logprobs is not supported by this model".
+- !images.empty() && !has_vision → "prompt has images but vision is disabled".
+- По images: !rgb || height ≤ 0 || width ≤ 0 || rgb->size() != height·width·3 → "invalid prompt image dimensions". img_toks = vision_grid.tokens(h, w); ≤ 0 → "invalid prompt image token count". !allow_sliced_vision && prefill_chunk > 0 && img_toks > prefill_chunk → "single prompt image exceeds prefill_chunk_tokens". img.token_pos < prev_end || token_pos + img_toks > prompt_tokens → "prompt images overlap or out of bounds". prev_end = token_pos + img_toks; total_img_tokens += img_toks.
+- negative_count = количество id < 0 в prompt.ids. covered = (negative_count == total_img_tokens). По images:covered && k < img_toks → covered = ids[token_pos + k] < 0. !covered → "negative token ids do not match prompt image spans".
+
+### bool can_admit(stats, page_tokens, unmatched_tokens, headroom_tokens = 256, max_active_kv_ratio = 0.92, active_pending_pages = 0, newly_pinned_pages = 0) noexcept
+- stats.active_slots ≥ stats.max_slots || page_tokens ≤ 0 → false.
+- pending_pages = max(0, active_pending_pages); pin_pages = max(0, newly_pinned_pages); unmatched_clamped = max(0, unmatched_tokens); headroom_clamped = max(0, headroom_tokens) (int64).
+- incoming_pages = ceil_div(unmatched_clamped, page_tokens). need_pages = pending + pin + ceil_div(unmatched + headroom, page_tokens). avail_pages = free_pages + evictable_unpinned_pages() (int64). avail < need → false.
+- active_slots > 0 && mapped_pages > 0: projected_active_pages = active_pages + pending + pin + incoming; ratio = projected / mapped; ratio ≥ max_active_kv_ratio → false. return true.
+
+### int32 slot(max_slots, slot_occupied) noexcept
+- n = min(max_slots, occupied.size()). Первый !occupied[i] → i. Иначе −1.
+
+### int chunk_tokens(ChunkInput in) noexcept
+- rem = prompt_tokens − start_pos; ≤ 0 → 0. base_cap = max(1, prefill_chunk_tokens). cap = base_cap.
+- active_decode_slots ≥ 1: eff_itl = itl_target > 0 ? itl_target : 100. min_chunk = itl_target > 0 ? 128 : 256. isfinite(measured_prefill_tok_s) && > 0 → raw_d = eff_itl·measured/1000; raw = isfinite(raw_d) ? clamp(raw_d, 0, base_cap) : base_cap; aligned = (raw/128)·128; cap = clamp(aligned, min(min_chunk, base_cap), base_cap). Иначе cap = min(base_cap, 512).
+- end = min(prompt_tokens, start_pos + cap). По images: img_toks = grid.tokens(h, w); ≤ 0 → continue. img_start = token_pos; img_end = img_start + img_toks. img_start < end < img_end → (allow_sliced_vision && img_toks ≤ cap) → (img_start > start_pos ? end = img_start : end = min(prompt_tokens, img_end)); иначе (без slicing) img_start > start_pos → end = img_start; иначе end = min(prompt_tokens, img_end). break.
+- return max(1, end − start_pos).
+
+### int snap_split_before_images(split_pos, align_tokens, images, vision_grid, allow_sliced_vision) noexcept
+- align ≤ 0 || split_pos ≤ 0 → 0. snapped = (split_pos/align)·align. allow_sliced_vision || images пусты || snapped ≤ 0 → snapped.
+- Цикл: adjusted = false; по images: img_toks ≤ 0 → continue; img_start/img_end; img_start < snapped < img_end → snapped = img_start > 0 ? (img_start/align)·align : 0; adjusted = true; break. !adjusted || snapped ≤ 0 → break. return snapped.
+
+### bool should_yield(active_remaining_tokens, waiting_min_tokens, yields_so_far, max_yields = 2) noexcept
+- yields_so_far ≥ max_yields → false. active_remaining ≤ 0 || waiting_min ≤ 0 → false. return waiting_min·2 < active_remaining.
+
+### int32 victim(active_slots: span<const KvSlotSnapshot>) noexcept
+- size ≤ 1 → −1. newest_slot = −1, newest_order = 0; по s: newest_slot < 0 || s.admit_order > newest_order → newest = s. return newest_slot (самый свежий admit_order).
+
+### vector<int32> resume_penalties(prompt_ids, committed_gen, repeat_last_n)
+- repeat_last_n == −1 → out = prompt_ids + committed_gen (полная история).
+- == 0 → out = committed_gen.
+- > 0 → keep = min(committed.size(), repeat_last_n); out = последние keep токенов committed_gen.
+- < −1 → пустой out (не обрабатывается ни одной ветровкой).
+
+### std::size_t seppia::engine::compute_steady_vram_floor(is_wddm, vram_bytes, explicit_reserve_bytes) noexcept
+- return vram::steady_floor_bytes(is_wddm, vram_bytes, explicit_reserve_bytes).

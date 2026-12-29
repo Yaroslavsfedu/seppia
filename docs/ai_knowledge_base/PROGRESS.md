@@ -138,8 +138,8 @@
 - [x] src/engine/memory_map.h
 - [x] src/engine/options.cpp
 - [x] src/engine/options.h
-- [ ] src/engine/plan.cpp
-- [ ] src/engine/plan.h
+- [x] src/engine/plan.cpp
+- [x] src/engine/plan.h
 - [ ] src/engine/scheduler.cpp
 - [ ] src/engine/scheduler.h
 - [ ] src/engine/sources.cpp
