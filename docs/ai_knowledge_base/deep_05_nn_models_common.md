@@ -2665,3 +2665,48 @@ n_workers = clamp(worker_count, 1, k_max_pool_workers); DRAM-проба: Aligned
 - **`run_layer(host_expert, shape, w13_stride_bytes, w2_stride_bytes, rows, ids_host, x_host, out_host)`** — strides{w13, 0, 0, w2, 0,0,0,0} → перегрузка ниже.
 - **`run_layer(host_expert, shape, plane_strides, rows, ids_host, x_host, out_host)`** — rows ≤ 0 → return; CHECK rows ≤ max_decode_rows; hidden/inter ∈ (0, max]; top_k > 0 && rows·top_k ≤ max_pairs; validate_expert_planes(..., false); use_fused_col_g32 = w2_layout == mxfp4_col_g32 → CHECK w13_factor/w2_factor == null; CHECK размеры ids/x/out. n_missed = 0; row_needed[32] = {}; по (r, k): e = ids[r·top_k + k]; e < 0 → continue; row_needed[r] = 1; поиск st.expert_id == e (линейно); не найден → новый слот (expert_id = e, pair_count = 0); CHECK pair_count < 32; pair_indices[pc] = pid; row_indices[pc] = r; ++pc. n_missed == 0 → return. isa = resolve_isa(); w13_act_kind/w2_act_kind = act_kind_for(format, prefer_bf16_act(isa, format)); x_q8_0_blocks = ⌈hidden/32⌉; x_q8_k_blocks = hidden/256; act_q8_0/k_blocks по inter. По нужным строкам r: x = x_host + r·hidden; w13_act_kind: f32 → ничего; a16 → convert_row_bf16 → x_bf16_all; q8_0/q8_k → квантизация; exl3_had128 → shared_suh ? fwht128_row(x, w13_scale) → x_had_all. gu_row_align = (group_rows > 1 && interleaved) ? max(1, group_rows/2) : max(1, group_rows); down_row_align = max(1, w2 group_rows). active_threads = worker_count + 1; fused → total_groups = inter/32; pf = (n_missed ≥ threads && n_missed % threads == 0) ? 1 : clamp(⌈threads·3/n_missed⌉, 1, min(k_max_fused_parts, total_groups)); parts_left = pf; total_tasks = n_missed·pf; иначе max_pg = max(1, inter/max(16, gu_align)); max_pd аналогично hidden; pg = pd = clamp(⌈threads·2/n_missed⌉, 1, max_p?); gu_left = pg; ready = 0; total_tasks = n_missed·(pg + pd). use_avx2_act = isa != scalar && has_avx2 && has_fma; job_line.job = EpochJob{...}; next_task = 0; epoch_abort = 0; epoch_err = null; remaining_workers = worker_count; next_gen = generation + 1; generation.store(next_gen, seq_cst); sleeping_workers != 0 → lock mu + cv_work.notify_all; try execute_epoch(worker_count) catch → err + abort; ожидание done_generation == next_gen: спин 256 → спин до k_caller_spin_us (2 мс) → cv_done.wait(caller_sleeping = true); epoch_err → rethrow.
 
+## src/models/common/spill/host.h (551 строк)
+
+Публичный интерфейс хост-стороны spill-MoE. `seppia::models`. Зависит от core/checked.h, core/os.h, mem/layout.h, seppia/weights.h, weights/repack.h.
+
+### Константы
+- **`k_max_pool_workers = 32`**; **`k_spill_max_decode_rows = 32`**; **`k_spill_tile_nt = 8`**; **`k_spill_prefill_stage_wave_slots = 48`**; **`k_spill_pe128_tail_tokens = 256`**; **`k_spill_planes = 8`**.
+- **`spill_decode_wave_rows(total_rows, row_offset) → int`** (constexpr) — offset вне [0, total) → 0; rem = total − offset; min(rem, 32).
+- **`expert_plane_ptr(ex, plane)` / `set_expert_plane_ptr(ex, plane, ptr)`** (constexpr) — plane 0..7 ↔ {w13, w13_scale, w13_factor, w2, w2_scale, w2_factor, w13_svh, w2_svh}.
+- **`is_shared_exl3_w13_suh(ex)`** (constexpr) — w13_format == exl3 && (exl3_flags & k_exl3_flag_shared_w13_suh).
+
+### Поддержка форматов
+- **`supports_cpu_miss_compute_format(fmt, layout)`** (constexpr) — mxfp4: row_major || mxfp4_col_g32; nvfp4/mxfp8/bf16/fp8/fp8_block/int8/q4_0/q5_0/q8_0/q2_k/q3_k/q4_k/q5_k/q6_k/iq4_nl/iq4_xs/exl3/q4_1/q5_1/q2_0/iq1_s/iq1_m/iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s/mxfp8_block32: только row_major; f32/f16/fp8_e5m2/mxfp6_e3m2/mxfp6_e2m3/int4/aqlm/tq1_0/tq2_0/q8_1/q8_k → false.
+- **`supports_cpu_miss_compute_layer(w13_fmt, w13_layout, w2_fmt, w2_layout, gate_up, hidden, inter, exl3_w13_bits, exl3_w2_bits, exl3_codebook, exl3_flags, require_shared_w13_suh = true) → bool`** — hidden/inter ≤ 0 → false; формат-чексы; w13_layout == mxfp4_col_g32 → false; w2 == col_g32 && (w13 != mxfp4 || hidden % 64 || inter % 32) → false; exl3_req_flags = require ? (moe_strips | shared_w13_suh) : moe_strips; check_matrix(fmt, is_w13, rows, cols, bits): spec.qk/group_rows ≤ 0 → false; cols % qk || rows % group_rows → false; fp8_block/mxfp8_block32 → hidden % group_rows || inter % group_rows → false, is_w13 && gate_up != split → false; exl3 → hidden % 128 || inter % 128 → false, bits ∉ {2,3,4} → false, codebook != mcg → false, flags не покрывают req → false; up_rows = w13_rows(gate_up, inter); check(w13) && check(w2).
+- **`measure_spill_hybrid_stage_bytes(layers, offloaded_slots) → size_t`** (inline) — размеры не совпадают → invalid_argument; max_miss_plane_bytes[8]; table_bytes; has_offloaded; по слою: offloaded = min(slot, 48); ≤ 0 → continue; по plane со stride > 0: max_miss_plane_bytes[p] = max(·, offloaded·stride); нет stride && slab > 0 → plane 0; map_elems = 2·experts + 256·top_k + 32·top_k; table_bytes += map_elems·4; !has_offloaded → 0; total = table_bytes + 2·sizeof(u32) + Σ 2·plane_bytes.
+
+### Enum'ы и структуры
+- **`SlotState : uint8`** — empty = 0, resident = 1, in_flight = 2.
+- **`CpuMoeIsa : uint8`** — scalar = 0, avx2 = 1, avx2_vnni = 2, avx512_vnni = 3, avx512_bf16 = 4.
+- **`LruConfig`** (trivially copyable) — {admit_uses = 2; use_half_life_tokens = 128; victim_half_life_tokens = 256; admit_margin = 2; max_claims_per_row = 128; look_cap = 15}.
+- **`PromoClaim`** (trivially copyable) — {layer = 0; new_expert = −1; evicted_expert = −1; dst_slot = −1}.
+- **`LayerLruState`** — публично: ctor(experts, slots, cfg = {}); reset; seed_initial; seed_experts; warm_slot; resize_live_slots; begin_spec_window; observe_window; land_claim; cancel_in_flight; settle_accepted(accepted_rows, top_k, ids, layer_id = 0, claims_out = null); expert_to_slot() → span; slot_state/slot_to_expert/slot_stamp/slot_looks/use_count; is_dirty/clear_dirty/has_promo_in_flight/live_slots/capacity_slots/experts. Приватно: advance_decay_and_stamp; поля experts_/capacity_slots_/live_slots_/cfg_/stamp_clock_/tokens_seen_/next_use_decay_tokens_/next_victim_decay_tokens_/is_dirty_/promo_in_flight_; векторы expert_to_slot_/slot_to_expert_/slot_state_/slot_stamp_(u64)/slot_looks_/use_count_/scratch_in_window_(u8); spec-снапшот: has_spec_snapshot_ + snap_stamp_clock_/snap_tokens_seen_/snap_next_*_decay_/snap_slot_stamp_/snap_slot_looks_/snap_use_count_. Реализация — host.cpp.
+- **`compute_pe128_scores(experts, tokens, top_k, ids, scores_out)`**; **`rank_experts_pe128(scores, limit) → vector<int32>`**.
+- **`ExpertPoolPlan`** — {worker_count = 1; pinned_numa_node = −1; is_numa_pinned = false; vector<vector<int>> worker_cpu_sets}; **`plan_expert_pool(topo, gpu_numa_node, host_expert_bytes, gpu_numa_free_bytes, is_gpu_numa_allowed)`**.
+- **`HostComputeProbe`** (trivially copyable) — {dram_gbps = 0; cpu_gflops = 0}; **`probe_host_compute(worker_count)`**.
+- **`CrossoverInput`** (trivially copyable) — {dram_gbps/pcie_h2d_gbps/hbm_gbps/cpu_gflops = 0; hit_rate = 0.5; experts = 128; top_k = 8; hidden = 2048; expert_slab_bytes = 0; eff_bytes_per_weight = 17/32}; **`compute_crossover_tokens(in)`**; **`should_stage_spill_prefill(prompt_tokens, crossover_tokens)`**; **`is_pinned_hybrid_spill_profitable(in)`**.
+- **`select_cpu_moe_isa(features)`**; **`is_cpu_moe_isa_supported(features, isa)`**; **`partition_rows_quarter_tail(total_rows, parts, part_idx, row_align = 1)`**; **`convert_row_bf16(src, cols, dst)`**.
+- **`UpActMode : uint8`** — nongated_sqrelu_tanh = 0, gated_interleaved = 1, gated_interleaved_softcap = 2, gated_split = 3, gated_split_softcap = 4. **`resolve_up_act_mode(layout, shape)`** (constexpr) — nongated → nongated_sqrelu_tanh; split → softcap ? gated_split_softcap : gated_split; иначе interleaved(_softcap).
+- **`eval_up_act_host(mode, gate, up, swiglu_limit, act_clamp, is_exl3 = false)`**; **`required_expert_plane_bytes(ex, shape, plane)`**; **`validate_expert_planes(ex, shape, plane_strides, require_shared_w13_suh)`**.
+- **`HostSpanMapping`** (trivially copyable) — {device_ptr, host_ptr, bytes}; **`resolve_host_expert_planes(mappings, dev_expert, shape, host_expert_out, plane_strides_out)`**.
+- using-декларации: weights::repack_mxfp4_even_odd_to_col_g32 / repack_mxfp4_experts_col_g32_inplace / repack_mxfp4_row_to_col_g32.
+
+### namespace detail
+- **`k_mxfp4_block_bytes = 17`**; **`k_mxfp4_qk = 32`**; **`k_max_fused_parts = 4`**.
+- **`FusedColG32Scratch`** (trivially copyable) — {out_even, out_odd, grp_even, grp_odd (float*)}.
+- **`gather_col_g32_active_cols(grp_cols, half_d, act_row, mask, col_ptrs, act_vals) → int`** (static inline) — по битам mask: col_ptrs[count] = grp_cols + k·half_d; act_vals[count] = act_row[k].
+- **`gather_active_tokens(nz_mask_t, nt, k, active_ts) → int`** — по t: бит k в nz_mask_t[t] → active_ts.
+- **`gather_flagged_tokens(flags, nt, out_ts) → int`** — по t: flags[t].
+- **`make_e8m0_lut() / make_e8m0_half_lut() → array<float, 256>`** (constexpr) — полный: 0xFF → NaN (0x7FC00000), 0x00 → 0x00400000 (2^−126), иначе i << 23; half: 0xFF → NaN, i < 2 → 0x00200000 << i (2^−127/2^−126), иначе (i − 1) << 23. Инстансы **k_e8m0_lut / k_e8m0_half_lut** (inline constexpr).
+- **`k_mxfp4_s8_lut[16]`** (alignas 16, inline constexpr, int8) — {0,1,2,3,4,6,8,12, 0,−1,−2,−3,−4,−6,−8,−12} (E2M1 → s8-масштаб ×4, без подвыражения).
+- Объявления (реализации в avx2.cpp/avx512.cpp/quant_scalar.cpp): mxfp4_matvec_scalar_bf16/scalar_f32/avx2/avx512_f32/avx512_bf16; eval_up_act_row_avx2; fused_sqrelu_mxfp4_col_g32_scalar/avx2/avx512_f32/avx512_bf16; warm_down_until_ready(ptr, bytes, ready, epoch_abort).
+
+### ExpertPool
+- ctor(plan, max_hidden, max_inter, max_decode_rows = 32, max_top_k = 16, forced_isa = nullopt); dtor; copy/move deleted.
+- **run_layer** ×2 (plane_strides-версия и w13/w2-stride-версия); **worker_count()**; **active_isa(rows = 1)**. Приватно: struct Impl; unique_ptr<Impl>.
+
