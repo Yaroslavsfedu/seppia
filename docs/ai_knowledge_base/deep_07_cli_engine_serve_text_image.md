@@ -694,3 +694,85 @@ smoke700 = ESC[38;2;57;52;49m; smoke600 = 89;84;80; smoke500 = 132;127;122; smok
 - bool has_colour() noexcept.
 - bayer_row(row, is_colour); sfumato_bar(fraction, width, is_colour); sfumato_wave_bar(elapsed_s, width, is_colour); clip_ansi(text, max_cols); format_load_line(done, total, elapsed_s, label, is_colour, width = 24).
 - short_gpu_name(name); format_commas(value); gib_number(bytes); format_gb(bytes); strip_kv_token(precision).
+
+## src/cli/suffix_build.cpp (203 строки)
+
+Команда `seppia suffix-build`: сборка read-only mmap Tier-2 suffix-корпуса (.bin) из файлов/истории opencode/Claude. Неймспейс seppia::cli. Зависит от cli/{args,commands,history}.h, core/os.h, models/common/spec/suffix.h, text/tokenizer.h.
+
+### Анонимный неймспейс
+- k_max_source_file_bytes = 4 MiB; k_min_snippet_tokens = 4; k_top_tools = 10.
+- **skip_dir_name(p)** — имя пустое || начинается с '.' || starts_with "build" || == "node_modules".
+- **collect_files(root, out)** — regular file → push; не directory → return. recursive_directory_iterator (skip_permission_denied): директория && skip_dir_name → disable_recursion_pending; не regular → skip; размер ∈ (0, 4 MiB] → push.
+- **Tally** — {name, found, kept, tokens, dupes, short_, redactions, tools (map<string, size_t>)}.
+- **Corpus** — {tok_ (const Tokenizer&), budget_tokens_, tokens_ (vector<int32>), seen_ (unordered_set<size_t> хэшей), full_}.
+  - is_full(); tokens().
+  - **add(raw, tool, tally)** — full_ → return. ++found. text = history::scrub(raw, &redactions). Хэш text уже в seen_ → ++dupes, return. ids = tok_.encode(text, false); ids.size() < 4 → ++short_, return. tokens_.size() + ids.size() + 1 > budget → full_ = true, return. Иначе append ids + токен-разделитель -1; ++kept; tokens += ids.size(); tool не пуст → ++tools[tool].
+- **Tagged** — {snippet (history::Snippet), tally (Tally*)}.
+- **print_tally(t, stats)** — "suffix-build: <name> <kept> snippets, <tokens> tokens"; !stats → return; "  found <found>, duplicates <dupes>, under 4 tokens <short>, redactions <redactions>"; tools не пуст → stable_sort по count убыв., top 10, "  top tools: name=count ...".
+
+### suffix_build(argc, argv) → int
+- SuffixBuildFlags flags; ArgParser("seppia suffix-build", "Build read-only mmap Tier-2 suffix corpus cache (.bin)"); add_flags; parse.
+- check_flags(flags). want_opencode/want_claude = true если sources пусты; по sources: "opencode" → want_opencode; "claude" → want_claude; "auto" → оба.
+- filter: cutoff_ms = now_ms() − parse_duration_ms(since); tools = !no_tools; thinking = flags.thinking. budget_tokens = parse_count(max_tokens).
+- tok = Tokenizer::load(flags.model); Corpus corpus(tok, budget).
+- inputs: Tally "input"; collect_files по каждому input; sort; read_text; содержит '\0' → skip; corpus.add(text, {}, tally).
+- gather(name, root, read): Tally; !exists → "suffix-build: <name> not found at <root>"; иначе read(root, filter) → Tagged в history_snippets.
+- want_opencode → gather("opencode", history::opencode_root(), history::read_opencode); want_claude → gather("claude", history::claude_root(), history::read_claude).
+- stable_sort history_snippets по time_ms убыв.; по ним corpus.add (break при is_full).
+- draft::SuffixIndex::build_corpus_file(out_path, corpus.tokens()).
+- print_tally по каждому Tally; итог: "suffix-build: total <snippets> snippets, <tokens> tokens[ (budget reached)], <redactions> redactions -> <path> (<MiB> MiB)". return 0.
+- catch → fprintf "seppia suffix-build: <what>"; return 1.
+
+## src/cli/validate_core.h (140 строк)
+
+`#pragma once`. Неймспейс seppia::cli::validate_core. Зависит от text/chat.h, seppia/engine.h, seppia/gpu.h, nlohmann/json.
+
+### Константы и enum
+- k_logits_magic = array<char, 8> {'S','E','P','L','O','G','1','\0'}; k_default_fingerprint_top_k = 16.
+- **LogitsFileFormat : uint8** — {binary_seplog1, json_golden}.
+
+### Структуры
+- **StageMetrics** — {kl, max_diff, rmse, cosine (double), top1, non_finite (bool)} — метрики сравнения стадии логитов.
+- **Totals** — {stages, top1, non_finite_stages (int), max_kl, sum_kl, sum_rmse, max_rmse, sum_cosine, min_cosine = 1.0, max_diff (double)}. Методы: add(stage); top1_rate(); mean_kl(); mean_rmse(); mean_cosine(); passes(max_kl_limit, max_mean_kl_limit, min_top1_limit, check_kl = true).
+- **Thresholds** — {max_kl = 0.15, max_mean_kl = 0.02, min_top1 = 0.99}.
+- **GoldenDecodeStep** — {input_token (int32), pos (int), fingerprint (json)}.
+- **GoldenCase** — {name, messages (optional<ordered_json>), effort, prompt_ids (vector<int32>), prefill (json), decode (vector<GoldenDecodeStep>), verify_m8 (vector<json>), greedy_tokens (vector<int32>)}.
+- **GoldenDocument** — {schema_version = 1, family, checkpoint_id, reference_oracle, prompts_sha256, max_kl_budget = 0.05, max_mean_kl_budget (optional<double>), min_top1_agreement = 1.0, cases}.
+
+### Объявления
+- argmax_token(logits) → int32; argmax_logit_gap(logits, token_id) → double; compare_logits(golden, logits) → StageMetrics; compare_full_logits(ref, cand) → StageMetrics; make_stage_fingerprint(logits, top_k_count = k_default_fingerprint_top_k) → ordered_json; sniff_logits_format(path) → LogitsFileFormat; has_json_extension(path) → bool; parse_golden_document(root) → GoldenDocument; resolve_thresholds(doc, has_max_kl_override, max_kl_override, has_max_mean_kl_override, max_mean_kl_override, has_min_top1_override, min_top1_override) → Thresholds; verify_case_prompt_ids(fmt, item, default_effort, rendered_out = nullptr) → bool; build_summary_json(pass, totals, prompt_ids_match, reference_oracle, shapes = {}, cases = {}) → ordered_json.
+
+### namespace seppia::cli (обёртки)
+- using validate_core::k_logits_magic; k_max_logits_header_bytes = 64 MiB; k_max_logits_vocab_size = 16 Mi tokens; using StageMetrics.
+- **LogitsBinaryHeader** — {vocab_size (size_t), doc (json)}.
+- Объявления: make_phase2_logits_options(base) → Options; compute_path_ctx(opt, longest_prompt, path_tokens) → gpu::CtxLimit; argmax_token; argmax_logit_gap; compare_golden_logits; read_logits_binary_header(in) → LogitsBinaryHeader.
+
+## src/cli/validate_core.cpp (546 строк)
+
+Реализация ядра верификации логитов: метрики KL/RMSE/cosine, golden-документы, бинарный формат SEPLOG1. Неймспейс seppia::cli::validate_core (+ обёртки seppia::cli). Зависит от cli/validate_core.h, core/json.h.
+
+### Анонимный неймспейс
+- **non_finite_metrics()** — {kl = inf, max_diff = inf, rmse = inf, cosine = 0, top1 = false, non_finite = true}.
+- **all_finite(values)** — все isfinite.
+
+### validate_core
+- **has_json_extension(path)** — extension в lower == ".json".
+- **Totals::add(stage)** — ++stages; top1 += stage.top1. non_finite || !isfinite(kl) → ++non_finite_stages; max_kl/sum_kl/max_diff = inf; !isfinite(rmse) → max_rmse/sum_rmse = inf; return. Иначе sum_kl += kl; max_kl = max(max_kl, kl) (если finite); sum_rmse += rmse; max_rmse аналогично; sum_cosine += cosine; min_cosine = stages == 1 ? cosine : min; max_diff = max (если finite).
+- **top1_rate()** — stages > 0 ? top1/stages : 0. **mean_kl()** — stages ≤ 0 → 0; non_finite_stages > 0 → inf; sum_kl/stages. **mean_rmse()** — аналогично через sum_rmse (inf если не finite). **mean_cosine()** — sum_cosine/stages.
+- **passes(max_kl_limit, max_mean_kl_limit, min_top1_limit, check_kl)** — stages ≤ 0 || non_finite_stages > 0 → false. check_kl → !isfinite(max_kl) || !isfinite(mean) → false; max_kl > limit || mean > mean_limit → false. Возврат top1_rate() ≥ min_top1_limit.
+- **argmax_token(logits)** — пусто → invalid_argument "empty logits vector"; !all_finite → "non-finite value in logits vector"; max_element индекс.
+- **argmax_logit_gap(logits, token_id)** — best = argmax_token; token_id вне [0, size) → out_of_range "emitted token id N out of logits range [0, size)"; best == token_id → 0; иначе logits[best] − logits[token_id] (double).
+- **compare_logits(golden, logits)** — валидация: logits не пуст; golden object с logsumexp/top_ids/top_logits; оба массива; ids не пуст; размеры равны. По ids: integer; [0, logits.size()); vals[k] null → non_finite_metrics; число; !isfinite → non_finite. logsumexp null → non_finite; число; !isfinite(lse_g) || !all_finite(logits) → non_finite. mx = max logits; lse_c = mx + log(Σ exp(v − mx)); !isfinite → non_finite. По top-k: lp = top_vals[k] − lse_g; lq = logits[id] − lse_c; p = exp(lp); kl += p·(lp − lq); p_in += p; q_in += exp(lq); max_diff = max(|top_vals − cand|). p_rem = max(0, 1 − p_in); q_rem = max(1e-30, 1 − q_in); p_rem > 0 → kl += p_rem·log(p_rem/q_rem). !isfinite(kl || max_diff) → non_finite. kl = max(0, kl); top1 = (arg == top_ids[0]).
+- **compare_full_logits(ref, cand)** — размеры равны и не пуст; !all_finite → non_finite. max_r/max_c + arg_r/arg_c одним проходом; lse_r/lse_c через exp(v − max); !isfinite → non_finite. По элементам: kl += exp(lp)·(lp − lq); sq_err += d²; max_diff; dot/nr/nc. !isfinite(kl || sq_err) → non_finite. rmse = sqrt(sq_err/n); cosine = (nr > 0 && nc > 0) ? dot/sqrt(nr·nc) : 0; top1 = (arg_r == arg_c).
+- **make_stage_fingerprint(logits, top_k_count)** — пусто/top_k ≤ 0/!all_finite → invalid_argument. k = min(top_k, size); order = iota; partial_sort по (logit убыв., id возр.); mx = logits[order[0]]; lse = mx + log(Σ exp(v − mx)); out = {logsumexp, top_ids: order[0..k), top_logits: их значения}.
+- **sniff_logits_format(path)** — ifstream binary; не открылся → runtime_error "cannot open". Читаем 64 байта; magic "SEPLOG1\0" в начале → binary_seplog1. BOM EF BB BF → pos = 3; пропуск whitespace; '{' → json_golden. has_json_extension → json_golden. Иначе runtime_error "unrecognized logits reference format (expected SEPLOG1 or JSON)".
+- **parse_golden_document(root)** — object; cases array не пуст. schema_version (default 1) != 1 → "unsupported golden schema_version". family/checkpoint_id/prompts_sha256 (default ""); reference_oracle default "unknown". max_kl_budget: число, finite ≥ 0. max_mean_kl_budget (не null): число, finite ≥ 0. min_top1_agreement: число ∈ [0, 1]. По case: object; name; effort (default ""); prompt_ids не пуст; messages (не null) → array → json_checked(dump()); prefill; decode → массив объектов {input_token, pos (default prompt_ids.size() + i), fingerprint = сам step}; verify_m8 (не null) → массив; greedy_tokens (не null) → vector<int32>.
+- **resolve_thresholds(...)** — out.max_kl = override ?: doc.max_kl_budget; out.max_mean_kl = override ?: doc.max_mean_kl_budget.value_or(doc.max_kl_budget); out.min_top1 = override ?: doc.min_top1_agreement.
+- **verify_case_prompt_ids(fmt, item, default_effort, rendered_out)** — messages нет → true. eff = item.effort ?: default_effort; не пуст → chat_opts.reasoning_effort. rendered = fmt.render(*messages, {}, chat_opts); rendered_out → ids; возврат rendered.ids == item.prompt_ids.
+- **build_summary_json(...)** — finite_or_null(v) → v или null. doc: pass, max_kl, mean_kl, top1_rate, non_finite_stages, prompt_ids_match, reference_oracle, stages, top1_matches, mean_rmse, max_rmse, mean_cosine, min_cosine, max_abs_diff; shapes/cases не пуст → добавить.
+
+### namespace seppia::cli (обёртки)
+- **make_phase2_logits_options(base)** — копия base; overrides.drafter = draft::Kind::none; drafter.weights_path/suffix_corpus_path.reset().
+- **compute_path_ctx(opt, longest_prompt, path_tokens)** — total = longest_prompt + max(0, path_tokens) + 64; needed = ceil(total/4096)·4096. ctx auto_fit: is_uncapped_auto → auto_uncapped; иначе auto_fit max(ctx.tokens, needed). Иначе fixed max(cur (default 8192), needed).
+- argmax_token/argmax_logit_gap/compare_golden_logits — делегирование validate_core.
+- **read_logits_binary_header(in)** — magic 8 байт != k_logits_magic → "invalid logits file header". header_bytes (u64): 0 или > 64 MiB → "invalid logits file header length". Чтение header_str; обрыв → "truncated logits file header". json_checked; object с vocab_size и cases-array; vocab_size ∈ (0, 16 Mi] → LogitsBinaryHeader{vocab_size, doc}.

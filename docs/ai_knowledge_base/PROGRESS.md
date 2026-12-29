@@ -51,9 +51,9 @@
 - [x] src/cli/serve.cpp
 - [x] src/cli/sfumato_ui.cpp
 - [x] src/cli/sfumato_ui.h
-- [ ] src/cli/suffix_build.cpp
-- [ ] src/cli/validate_core.cpp
-- [ ] src/cli/validate_core.h
+- [x] src/cli/suffix_build.cpp
+- [x] src/cli/validate_core.cpp
+- [x] src/cli/validate_core.h
 - [ ] src/cli/validate.cpp
 - [ ] src/cli/warm.cpp
 - [ ] src/cli/warm.h
