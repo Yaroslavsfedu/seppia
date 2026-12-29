@@ -423,11 +423,11 @@
 - [x] src/models/common/spec/pending_commits_host.cpp
 - [x] src/models/common/spec/policy.cpp
 - [x] src/models/common/spec/policy.h
-- [ ] src/models/common/spec/round.h
-- [ ] src/models/common/spec/suffix.cpp
-- [ ] src/models/common/spec/suffix_drafter.cpp
-- [ ] src/models/common/spec/suffix_drafter.h
-- [ ] src/models/common/spec/suffix.h
+- [x] src/models/common/spec/round.h
+- [x] src/models/common/spec/suffix.cpp
+- [x] src/models/common/spec/suffix_drafter.cpp
+- [x] src/models/common/spec/suffix_drafter.h
+- [x] src/models/common/spec/suffix.h
 - [ ] src/models/common/spec/suffix_hybrid.h
 - [ ] src/models/common/spec/verify.cpp
 - [ ] src/models/common/spec/verify_cuda.cpp
