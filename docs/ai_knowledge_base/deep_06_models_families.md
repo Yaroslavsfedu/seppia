@@ -5863,3 +5863,35 @@ Slot-версии PLE-ядер для batched decode: dilated conv (deferred/com
 - k_src/v_src/k_stride/v_stride: kv_slice → kv = run_linear(*kv_slice, x, x_q8); k_src = kv.data; v_src = kv.data + kv_dim; strides = 2·kv_dim. Иначе qsa.qkv.data → qkv = run_linear(qsa.qkv, ...); k_src = qkv.data + qg_dim; v_src = + qg_dim + kv_dim; strides = qg_dim + 2·kv_dim. Иначе k/v = run_linear(qsa.k/qsa.v, ...); strides = kv_dim.
 - !measuring → SEPPIA_CHECK(pool_ initialized). QsaDirectKvStore kv_store{pool slabs, kv_fmt_, block_tables, max_pages_per_slot, page strides}; kernels_q4::qsa_qkv_prep_slots_bf16(null, 0, k_src, k_stride, v_src, v_stride, null, qsa.k_norm, null, null, null, slots_dev, bucket_slots, total_rows, 0, kv_heads, head_dim, rotary_dim, eps, rope_theta, true, stream, &kv_store, null, rope_off_dev).
 
+## src/models/qwen4/mtp.h (276 строк)
+
+Публичный интерфейс MTP-drafter qwen4: MtpWeights, MtpState, MtpDrafter. Неймспейс seppia::models::qwen4. Зависит от cuda/{arena,heap,buffer,stream}.h, models/common/spec/{mtp,mtp_ops,mtp_pool,suffix_hybrid}.h, models/qwen4/internal.h, seppia/draft.h, cuda_bf16.h.
+
+### Константы
+- k_default_mtp_steps = 2; k_max_mtp_steps = k_max_decode_m − 1; k_mtp_kv_chunk = 128; k_mtp_sparse_k = kernels::head::k_max_sparse_topk; k_default_mtp_vocab = 65536; k_mtp_vocab_tier1 = 98304; k_mtp_vocab_tier2 = 151648; k_mtp_vocab_min = 1024.
+- static_assert(k_mtp_max_batch_slots == draft::k_max_handle_slots); static_assert(k_max_mtp_steps ≤ MtpBatchStaging::k_max_steps).
+
+### struct MtpWeights
+- heap (cuda::Heap); enorm/hnorm (const float*, норм-веса MTP-входов); eh_proj/fc_embedding/fc_hidden (weights::Dense); layer (LayerWeights — слой MTP-трансмера); hc_head (HcWeights); hash (uint64).
+- **has_fused_eh() noexcept** — eh_proj.data != nullptr (слитый projection [e;h] → hidden против раздельных fc_embedding/fc_hidden + add-broadcast).
+- **load_mtp_weights(cfg, model, stream) → unique_ptr<MtpWeights>** (реализация в load.cpp).
+
+### struct MtpSoloSampleParams
+- {int32 top_k = 0; float temperature = 0; float top_p = 1; uint64 seed = 0}. static_assert trivially_copyable && !polymorphic (H2D-копируется как POD).
+
+### struct MtpState
+- Кconstructor: MtpState(Model& rt, const draft::Settings& settings, int max_ctx_tokens); ~MtpState noexcept; copy-/delete.
+- Методы: bind_host(const spec::MtpHost*) noexcept; hc_dim() noexcept; image_token_id() noexcept; vram_floor_bytes() noexcept; slot_rope_deltas() → span<const int64>; stable_taps_ptr() → const void*; config() → spec::MtpConfig; make_pool_spec(slot0_ctx, usable_vram_bytes, requested_slots) → MtpSlotPoolSpec noexcept; on_pool_rebuilt(const MtpSlotPool&); allocate_fixed_buffers(); allocate_scratch(const MtpSlotPool&); observe_tokens(span<const int32>) noexcept; active_draft_vocab() noexcept; stage_host_embed (см. mtp/forward.cpp); stage_solo_sampling(temperature, seed, steps, stream); emit_input_proj/emit_head/emit_step/emit_kv_only_slot/emit_kv_only_slots (см. mtp/forward.cpp); make_proposal(produced, stochastic, draft_vocab) → draft::Proposal noexcept; wait_sample_stage().
+- **scratch_ctx(s)** — noexcept inline: q8_ws = state_ ? Q8WorkspaceView{state_->q8_workspace.data(), bytes} : {}; return nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), (cudaStream_t)s, {}, q8_ws).
+- Поля: rt_ (Model&); weights_ (unique_ptr<MtpWeights>); host_ (const spec::MtpHost*); pool_ (const MtpSlotPool*); kv_fmt_ = kv::Format::fp8; fitted_ctx_tokens_ = 16; max_ctx_tokens_ = 16; max_steps_ = k_default_mtp_steps; vocab_override_ = 0; graphs_enabled_ = true; fingerprint_hash_ = 0; obs_total_/obs_gt_t0_/obs_gt_t1_/obs_gt_t2_ (uint64 — метрики наблюдения ground-truth); sampling_top_k_ = 0; sampling_top_p_ = 1.0; fixed_arena_/scratch_arena_ (cuda::Arena); sample_pinned_ (cuda::PinnedHost); sample_h2d_done_ (cuda::Event); sample_h2d_in_flight_ = false; dev_hc_cur_/dev_embed_stage_ (bf16*); dev_draft_tokens_/dev_sparse_ids_ (int32*); dev_sparse_probs_ (float*); dev_solo_sampling_/host_solo_sampling_ (MtpSoloSampleParams*).
+- static_assert(!std::is_polymorphic_v<MtpState>).
+
+### class MtpDrafter final : public draft::Drafter
+- ctor MtpDrafter(Model&, const draft::Settings&, int max_ctx_tokens); ~MtpDrafter noexcept override = default; copy deleted.
+- Все методы — прямая делегация host_ (spec::MtpHost): kind(); display_name(); has_taps(); requested_tap_layers() → span<const int>; max_tokens(); workspace_bytes(); fingerprint_hash(); proposal_buffers(); set_sampling(top_k, top_p); reset(stream); clear_caches(); note_prompt(tokens, taps_bf16_dev, start_token_pos, stream); propose(anchor_token, token_pos, temperature, seed, stream) → Proposal; advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev, first_verified_pos, temperature, seed, stream); finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev, first_accepted_pos, stream); save_checkpoint(stream); restore_checkpoint(stream); checkpoint_read_spans()/checkpoint_write_spans(); context_tokens(); can_adopt_checkpoint(ctx_tokens); adopt_checkpoint(ctx_tokens, stream); slot_caps(); init_slots(neural_slots, suffix_slots, stream); warm_slots(slot_counts, verify_row_cap, stream, vram_floor_bytes = 0); reset_slot(slot_id, stream); retain_slot_prefix(slot_id, prefix_tokens, stream); observe_slot(slot_id, start_token_pos, tokens, taps_bf16_dev, stream); observe_slots(slots, accepted_token_ids, taps_bf16_dev, tap_row_stride_elems, stream); propose_slots_begin(source, slots, verify_row_cap, stream) → BatchProposeHandle; propose_slots_end(handle, out_tokens, out_confs, out_counts, slot_stride_tokens, stream); consume_pending_device_draft(handle, stream); propose_slots(source, slots, out_tokens, out_confs, out_counts, slot_stride_tokens, stream).
+- Дополнительно: max_ctx() const noexcept; resize_ctx(int fitted_ctx_tokens); host() noexcept → spec::MtpHost&; приватный ctor MtpDrafter(unique_ptr<MtpState>, int max_ctx_tokens, Stream); поле host_.
+
+### Свободные функции
+- **make_mtp_drafter(rt, kind, settings, max_ctx_tokens) → unique_ptr<draft::Drafter>**.
+- **resize_mtp_drafter_ctx(drafter, fitted_ctx_tokens)**.
+
