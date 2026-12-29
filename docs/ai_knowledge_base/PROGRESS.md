@@ -608,8 +608,8 @@
 - [x] src/models/qwen4/mtp/load.cpp
 - [x] src/models/qwen4/ple.cpp
 - [x] src/models/qwen4/ple.h
-- [ ] src/models/qwen4/probe.cpp
-- [ ] src/models/qwen4/probe.h
+- [x] src/models/qwen4/probe.cpp
+- [x] src/models/qwen4/probe.h
 - [ ] src/models/qwen4/prompt.cpp
 - [ ] src/models/qwen4/prompt.h
 - [ ] src/models/qwen4/qwen4.cpp
