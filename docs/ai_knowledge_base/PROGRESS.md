@@ -433,9 +433,9 @@
 - [x] src/models/common/spec/verify_cuda.cpp
 - [x] src/models/common/spec/verify.h
 - [x] src/models/common/spec/window.h
-- [ ] src/models/common/spill/avx2.cpp
-- [ ] src/models/common/spill/avx2_vnni.cpp
-- [ ] src/models/common/spill/avx512.cpp
+- [x] src/models/common/spill/avx2.cpp
+- [x] src/models/common/spill/avx2_vnni.cpp
+- [x] src/models/common/spill/avx512.cpp
 - [ ] src/models/common/spill/forward.cpp
 - [ ] src/models/common/spill/host.cpp
 - [ ] src/models/common/spill/host.h

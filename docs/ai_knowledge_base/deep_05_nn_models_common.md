@@ -2449,3 +2449,61 @@ advance_full = 0; propose_full = 1; advance_d1 = 2; propose_d1 = 3; tail_after_d
 ### Прочее
 - **`mtp_kv_scratch_probe_tokens(chunk_cap)`** (constexpr) — views::iota(1, max(0, chunk_cap) + 1).
 
+## src/models/common/spill/avx2_vnni.cpp (13 строк)
+
+x86-only (`__x86_64__ || _M_X64`). `seppia::models::detail::quant`. Только include spill/quant_avx2_int.h.
+
+- **`matvec_vnni(const QuantMatvecArgs& args) noexcept`** — тонкая обёртка: `avx2_int::dispatch_int_matvec<avx2_int::IntDotIsa::avx_vnni>(args)` (интенсивная INT8-матвек через VNNI `vpdpbusd`).
+
+## src/models/common/spill/avx2.cpp (665 строк)
+
+x86-only. `seppia::models::detail`. AVX2-ядра MXFP4 matvec + активации. Зависит от spill/host.h, core/convert.h, immintrin.h.
+
+### Внутреннее (анонимный неймспейс)
+- `k_prefetch_ahead_bytes = 272`.
+- **`hsum_ps(__m256) → float`** — горизонтальная сумма 8 float: lo+hi 128-бит, movehl, shuffle 0x55.
+- **`hsum4_ps(a0..a3, float* dst)`** — 4 аккумулятора через 3× `_mm256_hadd_ps` → 8 float в dst.
+- **`dot_mxfp4_block_nt1(blk, lut, mask, x0..x3, acc) → __m256`** — dot блока MXFP4 (32 квант-элемента) с x: raw = loadu(blk+1); lo_s8/hi_s8 = pshufb(lut, nibble-маски); w0..w3 = cvtepi8_epi32 → cvtepi32_ps (четверти по 8); sc = set1(k_e8m0_half_lut[blk[0]]); b0 = mul(w0,x0) + fma(w1,x1); b1 = mul(w2,x2) + fma(w3,x3); acc = fma(b0+b1, sc, acc).
+- **`matvec_avx2_nt1(w_base, row_begin, row_end, nblocks, row_bytes, x_f32, y_out)`** — nt == 1: три прохода (4 строки сразу с prefetch T0 на +272 байт вперёд по 4 потокам; 2 строки; 1 строка); x загружается как 4×__m256 (k_mxfp4_qk = 32 float на блок); итог hsum4_ps / hsum_ps в y_out[r − row_begin].
+- **`matvec_avx2_multi<kSubNt>(w_base, row_begin, row_end, cols, nblocks, row_bytes, x_tile, y_tile, y_stride)`** — nt > 1, tile по kSubNt ∈ {2,3,4}: пары строк (r, r+1), acc0[dt]/acc1[dt]; на блок: sc0/sc1 = k_e8m0_half_lut; raw0/raw1; lo/hi через pshufb; lambda fma_quarter(q0, q1, q_off): wv0/wv1 = cvt·sc; по dt: xv = loadu(x_tile + dt·cols + x_off + q_off); acc0[dt] = fma(wv0, xv, acc0[dt]); acc1[dt] = fma(wv1, xv, ...); четверти (lo, 0), (lo>>8, 8), (hi, 16), (hi>>8, 24); вывод: y_tile[dt·y_stride + lr] = hsum_ps(acc0[dt]); [+1] = hsum_ps(acc1[dt]); хвостовая одинарная строка аналогично.
+- **`round_bf16_avx2(__m256) → __m256`** — RNE-округление f32 → bf16 → f32: abs_u = u & 0x7FFFFFFF; is_nan = abs_u > 0x7F800000; lsb = (u >> 16) & 1; bias = 0x7FFF + lsb; rounded = (u + bias) & 0xFFFF0000; qnan = (u & hi_mask) | 0x00400000; blendv(rounded, qnan, is_nan).
+- **`exp_avx2(__m256) → __m256`** — exp: clamp x ∈ [−87.3365, 88]; n = round(x·log2e); r = x − n·ln2 (две fnmadd: 0.693145751953125, 1.428606765330187e-6); полином 7-й степени (1/720…1) через fmadd; exp_bits = (cvt(n) + 127) << 23; res = p · bitcast; x > 88.722839 → inf; NaN → x.
+- **`tanh_avx2(__m256) → __m256`** — clamp ±7.90531110763549805; p = полином степени 6 (x²) · x (коэффициенты −2.76e-16…4.89e-3); q = полином степени 3 (1.198e-6…4.89e-3); res = p/q; NaN → x.
+- **`eval_gated_vec(g_raw, u_raw, is_softcap, swiglu_limit) → __m256`** — g_bf/u_bf = round_bf16; softcap: sig = 1/(1 + exp(−g)); tg = 4·tanh(0.25·g); tu = 25·tanh(0.04·u); return round_bf16(tg·sig·tu); иначе: swiglu_limit > 0 → g = min(limit, g_bf), u = clamp(u_bf, ±limit); sig = sigmoid(g); return round_bf16(g·sig·u).
+- **`round_bf16_scalar(x)`** — bf16_to_f32(f32_to_bf16(x)).
+- **`decode_e8m0_half_avx2(__m256i e) → __m256`** — normal = (e − 1) << 23; e == 0 → 0x00200000 (2^−127); e == 1 → 0x00400000; e == 255 → 0x7FC00000 (NaN).
+- **`decode_e8m0_pair_avx2(sc16, byte_lo_mask, sc_e, sc_o)`** — sub2 = sc16 − 2; cap = 252; ev/od = cvtepu16_epi32 по младшим/старшим байтам; все (sub2 > cap) == 0xFFFF → быстрый путь: (ev − 1) << 23, (od − 1) << 23; иначе decode_e8m0_half_avx2 для обоих.
+- **`eval_sqrelu_group32_avx2(raw, act_clamp, act_out) → uint32`** — по 8 (k_mxfp4_qk = 32): g = loadu; x = round_bf16(g); movemask(x ≤ 0) == 0 → skip; t = clamp ? clamp·tanh(x/clamp) : x; r = max(0, t); sq = r·r; res = sq & (x > 0); NaN(g) → g; act = round_bf16(res); storeu; nz_mask |= (act != 0 movemask) << c; возвращает 32-битную маску ненулевых активаций.
+- **`prefetch_col_lines(ptr, bytes)`** — _mm_prefetch T0 каждые 64 байта.
+
+### Публичные функции
+- **`mxfp4_matvec_avx2(w_base, row_begin, row_end, cols, x_f32, nt, y_out, y_stride)`** — nblocks = cols/32; row_bytes = nblocks·k_mxfp4_block_bytes; nt == 1 → matvec_avx2_nt1; иначе тайлы по 4 токенa: sub_nt = min(4, nt − t0); x_tile/y_tile; sub_nt == 1 → nt1, иначе matvec_avx2_multi<sub_nt>.
+- **`eval_up_act_row_avx2(mode, gate, up, count, swiglu_limit, act_clamp, dst)`** — nongated_sqrelu_tanh: вектор 8 (x = round_bf16(g); movemask ≤ 0 → zero-store; t = clamp·tanh(x/clamp) или x; r = max(0,t); sq = r²; res = sq & (x>0); NaN → g; dst = round_bf16); хвост — scalar eval_up_act_host; gated_interleaved(_softcap): interleave-шuffle (a = gate[2c..], b = gate[2c+8..]; g_shuf/u_shuf через _mm256_shuffle_ps + permute4x64) → eval_gated_vec; хвост scalar; gated_split: g = gate[c], u = up[c] → eval_gated_vec; хвост scalar.
+- **`fused_sqrelu_mxfp4_col_g32_avx2(w1_e, w2_e, hidden, g_begin, g_end, act_clamp, x_f32, nt, scratch, out_f32, out_stride)`** — half_d = hidden/2; group_bytes = hidden·block_bytes; raw_g/act_g[k_spill_tile_nt][32] (alignas 32); out_init[nt]. По группе g: mxfp4_matvec_avx2(w1_e, g·32, (g+1)·32, hidden, x_f32, nt, raw_g, 32); nz_mask_t[t] = eval_sqrelu_group32_avx2; union == 0 → continue; grp_scales = w2_e + g·group_bytes; grp_cols = +hidden. nt == 1: gather_col_g32_active_cols → col_ptrs/act_vals; по j += 16: lo/hi через pshufb; acc_e0/e1/o0/o1 = va0·cvt(...); по ki < n_k: fmadd; sc_a/sc_b = loadu(grp_scales + 2j / +2j+16); decode_e8m0_pair_avx2; first_group → store mul, иначе store fmadd с load; out_init[0] = true. nt > 1: по bit-маске nz_mask_union (countr_zero + mask &= mask−1): col_k; prefetch следующей колонки или scales; active_ts = gather_active_tokens(nz_mask_t, nt, k); по j += 16: we0/we1/wo0/wo1 = cvt; по ai: va = act_g[t][k]; grp_even/grp_odd scratch: !grp_init → store mul, иначе fmadd; grp_init[active_ts] = true. Затем scale_ts = gather_flagged_tokens(grp_init); по j += 8: sc16 = loadu(grp_scales + 2j); decode pair; по si: out_even/out_odd: !out_init → store mul, иначе fmadd; out_init[scale_ts] = true. Финал: по t: !out_init → memset 0; иначе interleave even/odd: unpacklo/unpackhi + permute2f128 (0x20/0x31) → storeu в out_f32 + t·out_stride.
+
+## src/models/common/spill/avx512.cpp (674 строки)
+
+x86-only. `seppia::models::detail`. AVX-512F/BF16/VBMI ядра MXFP4 matvec + активации. Зависит от spill/host.h, immintrin.h.
+
+### Внутреннее (анонимный неймспейс)
+- `k_prefetch_ahead_bytes = 272`; **`k_e2m1_bf16_lut[32]`** (alignas 64) — bf16-биты значений E2M1 {0, 0.5, 1, 1.5, 2, 3, 4, 6} × знак (0x0000/0x3F00/0x3F80/0x3FC0/0x4000/0x4040/0x4080/0x40C0 + 0x8000-инверсия).
+- **`dot_mxfp4_block_avx512_nt1(blk, lut, mask, x_lo, x_hi, acc) → __m512`** — raw = loadu(blk+1); lo_s8/hi_s8 = pshufb; w_lo/w_hi = cvtepi8_epi32 → cvtepi32_ps (16 элементов); sc = set1(k_e8m0_half_lut[blk[0]]); prod = fma(w_hi, x_hi, mul(w_lo, x_lo)); acc = fma(prod, sc, acc).
+- **`dot_mxfp4_pair_avx512_nt1(blk0, blk1, lut512, mask512, xp, acc) → __m512`** — два блока за раз: raw0/raw1 → raw01 (inserti128); rep = shuffle_i64x2 (дублирование 128-бит halves); shifted = mask_srli_epi16(rep, 0xFF00FF00, rep, 4) (mask 0xFF00FF00 = битовая маска старших байтов); s8 = shuffle_epi8(lut512, shifted & mask512); s8_0/s8_1 = нижняя/верхняя половина; w0_lo/w0_hi/w1_lo/w1_hi = cvt; p0 = fma(w0_hi, load(xp+16), mul(w0_lo, load(xp))); p1 = fma(w1_hi, load(xp+48), mul(w1_lo, load(xp+32))); acc = fma(p0, sc0, fma(p1, sc1, acc)) — sc из k_e8m0_half_lut[blk0/1[0]].
+- **`matvec_avx512_f32_nt1(w_base, row_begin, row_end, nblocks, row_bytes, x_f32, y_out)`** — nt == 1: 4-строковый проход (b по парам блоков через dot_pair, prefetch T0; остаточные блоки — dot_block с x_lo/x_hi); hвост: одиночные строки; y_out[lr+i] = _mm512_reduce_add_ps(acc_i).
+- **`mxfp4_matvec_avx512_bf16_impl(w_base, row_begin, row_end, cols, x_bf16, nt, y_out, y_stride)`** — `[[gnu::target("avx512bf16,avx512vbmi")]]` (вне MSVC): BF16-путь. bf16_lut = load_si512(k_e2m1_bf16_lut); тайлы k_spill_tile_nt; пары строк: sc0/sc1 = k_e8m0_lut (полный LUT, не half); nib0 = set_m128i(raw & 0x0F, (raw >> 4) & 0x0F); wb0 = bit_cast<__m512bh>(permutexvar_epi16(cvtepu8_epi16(nib0), bf16_lut)); по dt: xv = loadu_si512(x_bf16 + (t0+dt)·cols + x_off); d0 = _mm512_dpbf16_ps(zero, wb0, xb); acc0[dt] = fma(d0, sc0, acc0[dt]); вывод reduce_add_ps; хвостовые одиночные строки аналогично.
+- **`round_bf16_avx512(__m512) → __m512`** — RNE f32→bf16→f32 (аналог avx2-версии, но через __mmask16 is_nan + mask_mov).
+- **`tanh_avx512(__m512) → __m512`** — тот же полином-отношение (p/q, степени 6/3), clamp ±7.9053; is_nan mask → x.
+- **`decode_e8m0_half_avx512(__m512i e) → __m512`** — mask-вариант: normal = (e−1)<<23; e==0 → 0x00200000; e==1 → 0x00400000; e==255 → 0x7FC00000.
+- **`decode_e8m0_pair_avx512(__m256i sc32, byte_lo_mask, sc_e, sc_o)`** — sub2 = sc32 − 2; cmpgt_epu8_mask(sub2, 252) == 0 → быстрый путь (ev−1)<<23 / (od−1)<<23; иначе decode_e8m0_half_avx512.
+- **`eval_sqrelu_group32_avx512(raw, act_clamp, act_out) → uint32`** — по 16 (c += 16 < 32): x = round_bf16(g); cmp_ps_mask(x, 0, NLE) == 0 → skip; t = clamp·tanh(x/clamp) или x; r = max(0,t); sq = r²; gt_zero/is_nan masks; res = maskz_mov(gt_zero, sq); mask_mov(is_nan, g); act = round_bf16(res); storeu; nz_mask |= (act != 0 mask) << c.
+- **`prefetch_col_lines_512(ptr, bytes)`** — prefetch каждые 64 байта.
+- **`accumulate_group_w2_col_avx512(w2_e, hidden, g, nt, act_g, nz_mask_t, nz_mask_union, scratch, out_init)`** — half_d; grp_scales/grp_cols; nt == 1: gather_col_g32_active_cols; lut256/mask256; по j += 32: raw0 = loadu_si256; lo0/hi0 = shuffle_epi8(lut256, ...); acc_e0/o0/e1/o1 = va0·cvt (128-half split); по ki: fmadd; sc32_a/sc32_b = loadu_si256(grp_scales + 2j / +2j+32); decode_e8m0_pair_avx512; first_group → store mul, иначе fmadd+load (512-бит); out_init[0] = true; return. nt > 1: по битам nz_mask_union (countr_zero); col_k; prefetch; active_ts = gather_active_tokens; по j += 16: raw = loadu_si128; lo_s8/hi_s8 = pshufb; w_even/w_odd = cvt; по ai: va = act_g[t][k]; grp_even/grp_odd scratch: !grp_init → store mul, иначе fmadd+load; grp_init[active_ts] = true. Затем scale_ts = gather_flagged_tokens(grp_init); по j += 16: sc32 = loadu_si256(grp_scales + 2j); decode pair; по si: out_even/out_odd mul/fmadd; out_init[scale_ts] = true.
+- **`finalize_interleave_avx512(hidden, nt, scratch, out_init, out_f32, out_stride)`** — idx_lo = {0,16,1,17,...,7,23}; idx_hi = {8,24,...,15,31}; по t: !out_init → memset 0; иначе по j += 16: ev/od = load; storeu(dst + 2j, permutex2var_ps(ev, idx_lo, od)); storeu(dst + 2j + 16, permutex2var_ps(ev, idx_hi, od)) — interleave even/odd → чётно-нечётный порядок.
+- **`fused_sqrelu_mxfp4_col_g32_avx512_impl<w2_e, hidden, g_begin, g_end, act_clamp, nt, scratch, out_f32, out_stride, MatvecFn&&>`** — template на matvec_fn(r0, r1, dst): по группе g: matvec_fn(g·32, (g+1)·32, raw_g); nz_mask_t[t] = eval_sqrelu_group32_avx512; union == 0 → continue; accumulate_group_w2_col_avx512; финал finalize_interleave_avx512.
+
+### Публичные функции
+- **`mxfp4_matvec_avx512_f32(w_base, row_begin, row_end, cols, x_f32, nt, y_out, y_stride)`** — nt == 1 → matvec_avx512_f32_nt1; иначе тайлы k_spill_tile_nt: sub_nt == 1 → nt1; пары строк: w0_lo/w0_hi/w1_lo/w1_hi = cvt·sc (k_e8m0_half_lut); по dt: x_lo/x_hi = loadu; acc0[dt] = fma(w0_lo, x_lo) + fma(w0_hi, x_hi); acc1[dt] аналогично; reduce_add; хвостовые одиночные строки.
+- **`mxfp4_matvec_avx512_bf16(...)`** — прямой вызов mxfp4_matvec_avx512_bf16_impl.
+- **`fused_sqrelu_mxfp4_col_g32_avx512_f32(w1_e, w2_e, hidden, g_begin, g_end, act_clamp, x_f32, nt, scratch, out_f32, out_stride)`** — impl с лямбдой matvec = mxfp4_matvec_avx512_f32(w1_e, r0, r1, hidden, x_f32, nt, dst, k_mxfp4_qk).
+- **`fused_sqrelu_mxfp4_col_g32_avx512_bf16(...)`** — impl с лямбдой mxfp4_matvec_avx512_bf16_impl.
+
