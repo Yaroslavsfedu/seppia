@@ -1298,3 +1298,89 @@ Host-кэш CUDA-графиков (LRU + required). `seppia::model`. Завис�
   - `apply_solo_step_args(args_dev, dev_pos, dev_ple_prev, ple_prev_cap, stream)`.
   - `verify_accept_tree_topk_dev(topk_ids, topk_vals, top_k, tree_spec_dev, args_dev, accept_out, commit_out, emitted_out, stream)`.
 
+## src/models/common/hybrid/kernels/device.cuh (307 строк)
+
+Device-хелперы hybrid-операций. `seppia::models::hybrid_ops::detail`. Зависит от kernels/attn/gqa_common.cuh, kernels/common/{convert,numerics,pdl}.cuh, kernels/common/slot_input.h.
+
+- **`Bf16x8`** (alignas 16) — {__nv_bfloat162 p0..p3}; static_assert sizeof/alignof == 16.
+- **`u4_to_bf16x8(uint4)` / `bf16x8_to_u4(Bf16x8)`** — reinterpret.
+- **`ld_dep_bf16x8(const Bf16x8*)`** — pdl_ldg_dep_u4 → u4_to_bf16x8.
+- **`is_aligned_16(const void*) → bool`** (host inline).
+- **`pack_q8x4(q0..q3) → int32`** — упаковка 4 int8-квантов в слово.
+- **`emit_q8_1_lane4(Bf16x8 v, int32* dst_qs, float2* dst_ds, int sub4)`** — 8 значений (p0..p3 low/high); amax по 8 + shfl_xor (1, 2); valid_quant_amax; quant_scale_pair(amax, 127) → d, inv_d; q = clamp(round(f·inv_d), ±127) (invalid → 0); int2-запись (pack_q8x4 ×2) в dst_qs[sub4]; qsum + shfl_xor (1, 2); sub4 == 0 → dst_ds = {d, d·qsum}.
+- **`emit_q8_1_warp32(float xf, int32* dst_qs, float2* dst_ds, int lane)`** — amax по варпу (shfl 16..1); quant_scale_pair; q; b0..b3 через shfl_xor (1, 2, (b1,2)); lane % 4 == 0 → слово; qsum по варпу; lane 0 → dst_ds.
+- **`rope_sincos_cody_waite(pair, pos, neg_2_log2_theta_over_d, s, c)`** — inv_freq = rope_base_inv_freq_f64(pair, ...); sincos_cody_waite_f64(pos·inv_freq).
+- **`block_reduce_max_n<k_n_threads>(v, smem) → float`** — shfl_down max → smem[warp] → warp 0 редукция → smem[0] (двойной syncthreads).
+- **`rmsnorm_neox_rope_head<k_n_threads>(src, norm_w, dst, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos, apply_rope, smem, s_rot, dst_fp8 = null, dst_fp8_scale = null, dst_i8 = null, dst_i8_scales = null, post_scale = 1, interleaved_rope = false)`** — v = src[tid] (tid < head_dim); ss = block_reduce_sum(v²); inv_rms = safe_inv_rms(ss/head_dim, eps) (isfinite) иначе fallback: amax → v_scaled = v/amax, второй проход (eps·inv_m²); w = norm_w[tid]·post_scale; normed = bf16(v_scaled·inv_rms·w); !apply_rope || rotary ≤ 0 → store (fp8/i8/bf16); rope: s_rot[tid] = normed; half_dim = rotary/2; tid < half → sincos; i0/i1 = interleaved ? (tid·2, +1) : (tid, tid + half); поворот в bf16; store.
+- **`find_slot_row(slots, bucket_slots, row_idx) → int`** — линейный поиск слота с offset_rows ≤ row_idx ≤ offset_rows + draft_tokens; −1 если нет.
+- **`slot_rmsnorm_neox_rope<k_nt>(src, norm_w, dst_data, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos, apply_rope, smem, s_rot, dst_aux = null, dst_fmt = bf16, post_scale = 1, interleaved_rope = false)`** — стридовый вариант (d += k_nt): ss/local_max; total_ss; inv_rms (fallback amax-путь); s_rot[d] = bf16(src·inv_m·inv_rms·w); rope по half_rot парам; store: fp8 → gqa_fp8_store_block; int8 → gqa_i8_store_warp32; иначе bf16-запись.
+
+## src/models/common/hybrid/kernels/ops.cu (2238 строк)
+
+Реализация hybrid-операций (kernel-лаунчеры). `seppia::models::hybrid_ops`. Зависит от hybrid.h, device.cuh, core/{check,math}, cuda/check, kernels/{attn/gqa_common,common/{convert,fp8x,l2,pdl,quant_blocks,topk},head/head_device}.cuh. k_threads = 256.
+
+### Внутреннее (анонимный неймспейс)
+- **`combine_pair<HasShared, AccumSs, HasCvec>(h_pair, b0, b1, s_pair, sh_g, inj, ss, c0, c1) → __nv_bfloat162`** — a = b (+ shared: sh_g·s); r = inj·a + h; + cvec; h_new = bf16(r); AccumSs → ss += v².
+- **`combine_vec8<HasShared, AccumSs, HasCvec>(h_old, b0, b1, s_val, sh_g, inj, cvec_dir, tid, ss) → Bf16x8`** — 4×combine_pair; HasCvec → ld_ro_weight_f32x4 cvec.
+- **`grouped_rms_norm_bf16_vec8_kernel`** (256) — grid = tokens·groups; tg = blockIdx.x; g = tg % groups; n_vec = group_dim >> 3; w0/w1 = ld_ro_weight_f32x4; pdl_wait; xv = x[row_off]; ss; inv_rms = rsqrtf(block_reduce_sum/group_dim + eps); yv = x·inv_rms·w; out; q8_qs → emit_q8_1_lane4 (blk = tg·(n_vec >> 2) + tid >> 2); pdl_trigger.
+- **`grouped_rms_norm_bf16_kernel`** (256) — скалярный вариант (d += 256).
+- **`block_reduce_sum_fast_256(v, smem)`** — shfl_down → smem[warp] → float4-сумма 8 варпов.
+- **`hc_post_combine_vec8_kernel<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec, EvictHcState, StreamsPerCta>`** (256; launch_bounds 256/2 до CUDA 13) — groups_per_tok = hc_count/StreamsPerCta; t/c0 из bid (спец-кейсы 4/2); n_vec = hidden >> 3; w0/w1 (WithNorm && StreamsPerCta == 1); pdl_wait_fenced; sh_g = sigmoid(shared_gate_logit[t]) (HasShared); vmask (FromSlots: top_k ≤ 32 → ballot slot_idx < experts); b0/b1 (FromSlots: top_k == 8 && vmask == 0xFF → 8-слотовое суммирование float4; иначе по валидным слотам; round через bf16; BlockIsF32 → float4; иначе bf16); HasShared → sh_g-смешивание; цикл по streams: hc_vec_off; inj = inject_w[tc] ?: 1; h_old (EvictHcState → l2::ld_kv first); h_new = combine_vec8<false, WithNorm, HasCvec>; store (st16 evict first/none); WithNorm → block_reduce_sum_fast_256 → inv_rms → normed → st16 + emit_q8_1_lane4; pdl_trigger.
+- **`hc_post_combine_scalar_kernel<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec>`** (256) — tc = blockIdx.x; t/c; pdl_wait; inj; sh_g; по d (+= 256): blk (FromSlots: сумma по слотам, round bf16; иначе f32/bf16); HasShared → round(sh_g·shared + blk); res = hc_state; val = inj·blk + res (+ cvec); h_new; hc_state[d] = h_new; WithNorm → ss; редукция → hc_norm_out = v·inv_rms·w[c·hidden + d]; pdl_trigger.
+- **`launch_hc_post_combine_vec8<...>`** — grid = tokens·(hc_count/StreamsPerCta); pdl_launch.
+- **`launch_hc_post_combine<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec> → bool`** — grid = tokens·hc_count; use_pdl = tokens ≤ 16 && pdl_device_enabled; aligned = 16-байты по ролям; hidden ∈ (0, 2048] && % 8 == 0 && aligned → emit_q8 = WithNorm && q8 && hidden % 256 == 0; FromSlots: hc_count == 4 && tokens ≥ 128 → StreamsPerCta = 4; ≥ 64 → 2; иначе (не FromSlots) tokens ≥ 64 → EvictHcState = true, StreamsPerCta = 1; иначе StreamsPerCta = 1; иначе scalar-ядро; return emit_q8.
+- **`dispatch_hc_post_combine<HasShared, BlockIsF32, FromSlots> → bool`** — cvec/with_norm комбинаторика → launch_hc_post_combine.
+- **`q_extract_rmsnorm_kernel`** (256) — grid = tokens·q_heads; src_off = th·2·head_dim; head_dim ≤ 256 → один проход; иначе стридовый.
+- **`split_cols_kernel<VecT>` / `split_qkv_kernel<VecT>`** (256) — поэлементное разбиение строки [width_a | width_b] / [q | k | v].
+- **`select_row_bf16_kernel` / `select_last_row_bf16_kernel`** (256) — выбор строки (последняя активная: active = *active_rows_dev ?: max_rows; row = clamp(active − 1)).
+- **`compact_rows_u16_kernel` / `compact_batch_rows_u16_kernel`** (256) — compaction по TreeCommit.path (i ≥ 1; src != i → buf[dst] = buf[src]; #pragma unroll 1 против спекулятивных записей ptxas sm_120).
+- **`qsa_qkv_prep_bf16_kernel`** (256) — grid = tokens·total_slots; blk → token/slot; map_kv_ptok-лямбда (kv_pos → block_tables[lp] << 4 | sub); V-головы: direct_kv (fp8/int8/bf16 store) или v_out; Q/K: src/dst/norm_w/post_scale по типу головы; delta = tree_depth_dev ? depth : token; pos = pos_dev[0] + delta или pos0 + delta; rmsnorm_neox_rope_head; pdl_trigger.
+- **`qsa_qkv_prep_bf16_hd128_warp_kernel<k_apply_rope>`** (128 = 4 варпа) — head_slot = blockIdx.x·4 + warp; V: store_head (bf16/fp8/i8); Q/K: warp_reduce_sum ss (4 значения на лэйн), inv_rms (fallback amax), norm wlo/whi, rope (interleaved: pair0 = lane, pair1 = lane + 32; NeoX: pair0 = 2·lane, pair1 = 2·lane + 1), store_head.
+- **`gdn_compute_gates_strided_kernel`** (256) — idx → t/h; neg_a = a_is_neg_exp ? a_log[h] : −expf(a_log[h]); g = neg_a·softplus(ba[row + v_heads + h] + dt_bias[h]); beta = sigmoid(ba[row + h]).
+- **`scale_unpad_vec4_multirow_kernel<SrcT, BlockThreads, RowsPerThread>`** — cols4-блоки; cs = col_scales float4; r0 = blockIdx.y·RowsPerThread; v (bf16x4 или int4→float4); dst = v·rs·cs.
+- **`launch_scale_unpad_multirow`** — grid (ceil(cols4/BlockThreads), ceil(rows/RowsPerThread)).
+- **`scale_unpad_kernel<SrcT>`** — поэлементно.
+- **`launch_scale_unpad<SrcT>(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols, err, stream)`** — CHECK; выровненный путь (cols/ld % 4 == 0, 8/16-байтное выравнивание): rows ≥ 16 → cols4 ≤ 64 → (64, 2); ≤ 96 → (96, 2); ≤ 128 → (128, 4); иначе (256, 4); rows < 16 → (256, 1); иначе scalar.
+- **`qsa_qkv_prep_slots_kernel`** (256) — grid = max_rows·total_slots; row_idx/slot; tid 0: find_slot_row → s_pos = seq_tokens + rope_delta + pos_off (pos_off = slot_trees.depth[dt] или dt); direct_kv: s_kv_sub/s_phys_page из block_tables[slot_id·max_pages + lp]; s_pos < 0 → pdl_launch_dependents + return; V-головы → store в page (fp8/int8/bf16) или v_out; Q/K → slot_rmsnorm_neox_rope с dst_data/dst_aux/dst_fmt; pdl_launch_dependents.
+- **`imrope_neox_bf16_kernel`** (256) — grid (tokens, ceil(total_heads·half_dim/256)); head/pair; pos = mrope_thw[token·3 + pair % 3]; rope_sincos; vec = q или k; поворот пары (pair, pair + half_dim).
+- **`mtp_concat_eh_kernel<VecT>`** (256) — idx → row/d; t = row/hc_count; out[row·2w + d] = e_norm[t·w + d]; out[... + w + d] = h_norm[idx]; pdl_wait/trigger.
+- **`mask_inactive_router_rows_kernel`** (256) — idx → row; active = *active_rows_dev; row ≥ active → top_idx = −1, top_wts = 0; pdl.
+- **`copy_strided_bf16_kernel`** (256) — idx → r/c; dst[r·dst_stride + c] = src[r·src_stride + c]; pdl_wait_fenced/launch_dependents.
+- **`apply_solo_step_args_kernel`** (32) — tid 0: dev_pos[0..1] = verify_pos; dev_ple_prev[0..n) = ple_prev (n = min(count, cap, k_max_ple_ngram)); pdl.
+- **`solo_compute_sorted_topk_probs(vals, k, temperature, top_p, min_p, softcap, probs)`** (device) — inv_t = 1/max(temp, 1e-6); inv_sc; zmax = transform_logit(vals[0], ...); min_z = min_p > 0 ? min(zmax + log(min_p), zmax) (min_p ≥ 1 → zmax) : −inf; z_i = transform_logit(vals[i]); w = (i == 0 || z ≥ min_z) ? exp(z − zmax) : 0; нормализация (sum > 0 иначе probs[0] = 1); top_p ∈ (0, 1): cdf-обрезка (keep i == 0 || (p > 0 && cdf < top_p)); renorm kept.
+- **`solo_sample_cdf_topk(ids, probs, k, u) → int32`** (device) — cdf-проход по валидным id (≥ 0, != 0x7FFFFFFF); cdf > u → id; иначе last_valid.
+- **`verify_accept_tree_topk_dev_kernel`** (32, только thread 0) — smem probs[k_max_pruned_topk]; eff_k = effective_top_k(top_k, row_stride); цикл: probs = solo_compute_sorted_topk_probs; u = random_bits(seed, counter + accepted, 0x544F504B)·2⁻²⁴; pred = solo_sample_cdf_topk; emitted[accepted] = pred; cm = child_mask[cur] & prefix_bitmask(n_nodes); поиск ребёнка с token == pred; нет/accepted + 1 ≥ n_nodes → accept{accepted, next = pred}, commit{count = accepted + 1}; иначе path[accepted] = next_c; cur = next_c.
+- **`zero_inactive_rows_bf16_kernel`** (256) — row = blockIdx.x; active = любой слот покрывает row; !active → обнуление строки (uint4 или поэлементно); pdl.
+- **`mtp_gather_slot_hc_vec8_kernel` / `mtp_gather_slot_hc_scalar_kernel`** (256) — b = blockIdx.y; sid = slot_ids[b]; sid < 0 → ноль; иначе pool[sid·hc_dim + col].
+- **`mtp_gather_step_tokens_kernel` / `mtp_scatter_draft_step_tokens_kernel`** (64) — out[b] = mat[b·stride + step] / mat[b·stride + dst_step] = step_toks[b].
+- **`mtp_sample_batch_step_tokens_kernel`** (32) — b = blockIdx.x; temp ≤ 0 → row_ids[0]; иначе val/cid по lane; u = random_bits(seed, step_idx, 0x53504152)·2⁻²⁴ (lane 0, shfl); warp_sample_sparse_topk → chosen; lane 0 → mat[b·stride + step_idx].
+- **`patch_batch_draft_tokens_kernel`** (32) — src_tokens = *src_tokens_ptr_dev; stride = *src_stride_dev; по слотам b (src_idx ≥ 0, slot_id ≥ 0, draft_tokens > 0): draft_base = offset_rows − b; по j (lane-стрйд 32): tok = src_row[j]; batch_tokens[offset_rows + 1 + j] = tok (< max_rows); sampler_draft_tokens[draft_base + j] = tok.
+- **`patch_batch_tree_specs_kernel`** (32) — по слотам: копия TreeSpec (uint4-векторами); lane 0: n_nodes = clamp(num_nodes, 1, min(1 + draft_tokens, k_max_tree_nodes)); keep_mask = prefix_bitmask(n_nodes); child_mask/attn_mask &= keep_mask; max_depth; tokens[0] = batch_tokens[offset_rows]; tokens[j] → batch_tokens[offset_rows + j].
+
+### Публичные функции
+- **`grouped_rms_norm_bf16(x, w, out, tokens, groups, group_dim, eps, stream, q8_qs, q8_ds) → bool`** — tokens ≤ 0 → false; grid = tokens·groups; use_pdl = tokens ≤ 16; vec8-путь (group_dim ≤ 2048, % 8, 16-байты) + emit_q8 (group_dim % 32 == 0) → true; иначе scalar → false.
+- **`hc_post_combine(...) → bool`** — tokens ≤ 0 → false; has_shared/block_is_f32/with_norm; CHECK block output + shared_gate_logit; dispatch_hc_post_combine<HasShared, BlockIsF32> (f32 без shared → CHECK).
+- **`hc_post_combine_moe_slots(...) → bool`** — CHECK moe slot inputs; dispatch<HasShared, true, true> со slot_idx/top_k/experts.
+- **`q_extract_rmsnorm(qg, q_norm_w, q_out, tokens, q_heads, head_dim, eps, stream)`** — grid = tokens·q_heads; kernel<<<256>>>.
+- **`split_cols_bf16(src, dst_a, dst_b, tokens, cols_a, cols_b, stream)`** — выровненный → Bf16x8-путь; иначе scalar.
+- **`split_qkv_bf16(src, dst_q, dst_k, dst_v, tokens, cols_q, cols_k, cols_v, stream)`** — аналогично.
+- **`select_row_bf16(src, row_idx, cols, dst, stream)`**; **`select_last_row_bf16(src, active_rows_dev, max_rows, cols, dst, stream)`** (CHECK src/dst).
+- **`compact_rows_u16(buf, row_elems, commit_dev, stream)`**; **`compact_batch_rows_u16(bufs_dev, num_bufs, row_elems, commit_dev, stream)`** (grid.y = num_bufs).
+- **`apply_imrope_neox_bf16(q, k, mrope_thw, tokens, q_heads, kv_heads, head_dim, rotary_dim, rope_theta, stream)`** — CHECK; neg_2_log2_theta_over_d = −2·log2(theta)/rotary_dim; grid (tokens, ceil(total_heads·half/256)).
+- **`mtp_concat_eh_bf16(e_norm, h_norm, out, tokens, hidden, hc_count, stream)`** — CHECK; use_pdl = tokens ≤ 16; Bf16x8 или scalar.
+- **`qsa_qkv_prep_bf16(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out, k_out, v_out, tokens, q_heads, kv_heads, head_dim, rotary_dim, eps, rope_theta, pos0, pos_dev, apply_rope, stream, tree_depth_dev, kv_store, q_scale, rope_kind, q_head_stride)`** — CHECK (non-null, direct kv формат, head_dim ≤ 256, rotary чётный, rope_theta > 1); need_v = direct_kv || (v_out && v_src && v_out != v_src); total_slots = q_heads + kv_heads + (need_v ? kv_heads : 0); do_rope = apply_rope && rotary > 0; eff_q_head_stride = q_head_stride > 0 ?: 2·head_dim; interleaved_rope = rope_kind == interleaved; use_hd128_warp = head_dim == 128 && (!do_rope || rotary == 128) && все 8-байтные выравнивания → warp-ядро (grid = ceil(total_head_slots/4), 128 потоков, k_apply_rope); иначе qsa_qkv_prep_bf16_kernel (grid = tokens·total_slots, 256).
+- **`gdn_compute_gates_strided(ba, ba_row_stride, a_log, dt_bias, tokens, v_heads, g_out, beta_out, stream, a_is_neg_exp)`** — CHECK; grid = ceil(tokens·v_heads/256).
+- **`scale_bf16_unpad(...)`** — launch_scale_unpad<__nv_bfloat16>.
+- **`mask_inactive_router_rows(top_idx, top_wts, tokens, top_k, active_rows_dev, stream)`** — CHECK; pdl_launch.
+- **`qsa_qkv_prep_slots_bf16(qg, ..., slots_dev, bucket_slots, max_rows, q_heads, kv_heads, head_dim, rotary_dim, eps, rope_theta, apply_rope, stream, kv_store, slot_trees_dev, slot_rope_deltas_dev, q_scale, rope_kind, q_head_stride)`** — bucket_slots/max_rows ≤ 0 → return; direct kv → CHECK block_tables + max_pages + формат; дефолтные page strides (gqa_k_bytes/gqa_aux_bytes); total_slots = q_heads + 2·kv_heads; grid = max_rows·total_slots; qsa_qkv_prep_slots_kernel.
+- **`copy_strided_bf16(src, src_row_stride, dst, dst_row_stride, rows, cols, stream)`** — CHECK strides ≥ cols; pdl_launch.
+- **`zero_inactive_rows_bf16(rows_bf16, slots_dev, bucket_slots, batch_rows, cols, stream)`** — CHECK; grid = batch_rows.
+- **`apply_solo_step_args(args_dev, dev_pos, dev_ple_prev, ple_prev_cap, stream)`** — CHECK args; kernel<<<1, 32>>>.
+- **`verify_accept_tree_topk_dev(topk_ids, topk_vals, top_k, tree_spec_dev, args_dev, accept_out, commit_out, emitted_out, stream)`** — CHECK (top_k ∈ (0, k_max_pruned_topk]); kernel<<<1, 32>>>.
+- **`patch_batch_draft_tokens(batch_tokens, sampler_draft_tokens, slots_dev, bucket_slots, src_tokens_ptr_dev, src_stride_dev, src_slot_idx_dev, max_rows, stream)`** — CHECK; kernel<<<1, 32>>>.
+- **`patch_batch_tree_specs(batch_tokens, dst_trees_dev, slots_dev, bucket_slots, src_trees_ptr_dev, src_slot_idx_dev, max_rows, stream)`** — CHECK; kernel<<<1, 32>>>.
+- **`mtp_gather_slot_hc(pool, slot_ids_dev, exec_slots, hc_dim, out, stream)`** — CHECK; vec8 (hc_dim % 8 == 0, 16-байты) или scalar; grid (ceil(dim/256), exec_slots).
+- **`mtp_gather_step_tokens(draft_tokens_mat, exec_slots, stride, src_step, out_step_toks, stream)`** — CHECK src_step ∈ [0, stride); kernel<<<ceil(exec/64), 64>>>.
+- **`mtp_scatter_draft_step_tokens(step_toks, exec_slots, stride, dst_step, draft_tokens_mat, stream)`** — аналогично.
+- **`mtp_sample_batch_step_tokens(cand_ids, cand_logits, exec_slots, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, stride, draft_tokens_mat, stream)`** — CHECK (k_elems ∈ [1, 32], step_idx ∈ [0, stride)); kernel<<<exec_slots, 32>>>.
+

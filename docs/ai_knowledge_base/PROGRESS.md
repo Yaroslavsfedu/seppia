@@ -385,8 +385,8 @@
 - [x] src/models/common/graph_host.h
 - [x] src/models/common/head_policy.h
 - [x] src/models/common/hybrid.h
-- [ ] src/models/common/hybrid/kernels/device.cuh
-- [ ] src/models/common/hybrid/kernels/ops.cu
+- [x] src/models/common/hybrid/kernels/device.cuh
+- [x] src/models/common/hybrid/kernels/ops.cu
 - [ ] src/models/common/kv_lifecycle.cpp
 - [ ] src/models/common/kv_lifecycle.h
 - [ ] src/models/common/kv_mirror.cpp
