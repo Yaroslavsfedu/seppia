@@ -2835,3 +2835,74 @@ Slot-сэмплирование и coupled-верификация для batched
 - **`topk_merge(stage_vals, stage_ids, rows, num_chunks, top_k, output_multiplier, pre_softcap, cand_ids_out, unary_logits_out, stream, row_map = null)`**.
 - **`topk_candidates(logits, rows, valid_vocab, row_stride, top_k, output_multiplier, pre_softcap, stage_vals, stage_ids, cand_ids_out, unary_logits_out, stream, row_map = null)`**.
 
+## src/kernels/norm/mhc.cu (301 строка)
+
+MHC (multi-head compression) ядра: вычисление pre/post/comb-смесей (Sinkhorn-нормализация), pre-collapse, post-expand, mean по streams. `seppia::kernels::norm::mhc`. Зависит от kernels/common/convert.cuh.
+
+### Константы
+`k_max_hc = 4`; `k_mix_threads = 256`; `k_vec_threads = 256`.
+
+### Ядра
+- **`mhc_compute_mixes_kernel`** — `__launch_bounds__(256)`; grid = tokens; smem sm_red[8], sm_proj[24]; n_out = 3·hc_count (pre + post + hc²-матрица); x_row = x + tok·flat_dim (flat_dim = hc_count·hidden); (1) sum_sq по uint4-векторам (unpack_bf16x8), block_reduce_sum_256, rsqrt_rms = rsqrtf(tot_sq/flat_dim + rms_eps); (2) по каждому out-riu o: dot(x, fn[o]) через block_reduce_sum_256; tid 0: sm_proj[o] = fmaf(sum·rsqrt_rms, alpha[o] (1.0 если null), bias[o] (0.0 если null)); (3) warp 0: lane < hc_count: pre_out[tok·hc + lane] = sigmoid(sm_proj[lane]) + sinkhorn_eps; post_out = 2·sigmoid(sm_proj[hc + lane]); матрица: r = lane/hc, c = lane % hc; val = sm_proj[2hc + lane]; row-softmax (rmax через shfl, exp, rsum) → val/(rsum) + sinkhorn_eps; col-нормализация (csum) → val/(csum + sinkhorn_eps); итерации Sinkhorn (sinkhorn_iters − 1 раз): row-/col-делении; comb_out[tok·mat_n + lane] = val (только lane < mat_n).
+- **`mhc_pre_collapse_kernel`** — `__launch_bounds__(256)`; grid (ceil(vec_n/256), tokens); vec_n = hidden >> 3; out[tok·vec_n + col] = Σ_s pre[tok·hc + s] · x[s·vec_n + col] (bf16→f32, обратно pack_bf16x2).
+- **`mhc_post_expand_kernel<Hc>`** — `__launch_bounds__(256)`; sf = sub[tok·vec_n + col]; rf[Hc] = res; для c: acc = post[c]·sf; по r: acc += comb[r·Hc + c]·rf[r]; out[(tok·Hc + c)·vec_n + col] = pack(acc).
+- **`mhc_mean_streams_kernel`** — `__launch_bounds__(256)`; acc = Σ_s x[s·vec_n + col]; out = acc/hc_count.
+
+### Хост-функции
+- **`compute_mixes(x_bf16, tokens, hc_fn_bf16, hc_alpha_f32, hc_bias_f32, pre_out_f32, post_out_f32, comb_out_f32, params, stream)`** — проверки (tokens ≥ 0; hc_count ∈ 1..4; hidden > 0 и % 8 == 0; sinkhorn_iters ≥ 1; указатели); flat_dim = hc_count·hidden; kernel<<<tokens, 256>>>.
+- **`pre_collapse(x_bf16, pre_mix_f32, tokens, hidden, hc_count, out_bf16, stream)`** — проверки; grid (ceil(hidden/8/256), tokens); kernel<<<grid, 256>>>.
+- **`post_expand(sub_bf16, res_bf16, post_mix_f32, comb_f32, tokens, hidden, hc_count, out_bf16, stream)`** — проверки; switch hc_count 1..4 → mhc_post_expand_kernel<Hc>.
+- **`mean_streams(x_bf16, tokens, hidden, hc_count, out_bf16, stream)`** — проверки; kernel<<<grid, 256>>>.
+
+## src/kernels/norm/mhc.h (35 строк)
+
+API MHC. `seppia::kernels::norm::mhc`. Зависит от seppia/types.h.
+
+- **`Params`** (trivially copyable, не polymorphic) — {int hidden = 5120; int hc_count = 4; int sinkhorn_iters = 20; float rms_eps = 1e-20f; float sinkhorn_eps = 1e-6f}.
+- **`compute_mixes(x_bf16, tokens, hc_fn_bf16, hc_alpha_f32, hc_bias_f32, pre_out_f32, post_out_f32, comb_out_f32, params, stream)`**.
+- **`pre_collapse(x_bf16, pre_mix_f32, tokens, hidden, hc_count, out_bf16, stream)`**.
+- **`post_expand(sub_bf16, res_bf16, post_mix_f32, comb_f32, tokens, hidden, hc_count, out_bf16, stream)`**.
+- **`mean_streams(x_bf16, tokens, hidden, hc_count, out_bf16, stream)`**.
+
+## src/kernels/norm/norm.cu (426 строк)
+
+Нормализации и активации: row_norm (RMS/LayerNorm с fallback-масштабированием), add/convert-ядра, активации (gelu_tanh/gelu_exact/silu/squared_relu_tanh), swiglu, fused squared_relu_tanh → q8_1. `seppia::kernels::norm`.
+
+### Константы/хелперы
+`k_warp_size = 32`; `k_block_threads = 256`. **`from_f32<T>(v)`** — float → v; bf16 → __float2bfloat16_rn; иначе f32_to_f16_clamped.
+
+### Ядра
+- **`row_norm_kernel<InT, OutT, WeightT, CenterMean>`** — `__launch_bounds__(256)`; grid = rows; smem shared[8]; (1) CenterMean: sum → block_reduce_sum_256 → mean/cols; (2) ss = Σ (x − mean)², local_max = max|x|; total_ss = block_reduce_sum_256; если total_ss конечен (и mean конечен при CenterMean): inv = safe_inv_rms(total_ss/cols, eps); иначе fallback: amax = block_reduce_max_256(local_max); amax > 0 и конечен → inv_m = 1/amax; CenterMean → mean_scaled из масштабированных значений; sss = Σ (x·inv_m − mean_scaled)²; inv = safe_inv_rms(total_sss/cols, (eps·inv_m)²); (3) вывод: CenterMean → yr[c] = from_f32(fmaf((x·inv_m − mean_scaled)·inv, w, b)); иначе yr[c] = from_f32(x·inv_m·inv·w) (w = weight[c] или 1.0).
+- **`add_inplace_bf16_kernel`** — dst[i] = bf16(f32(dst) + f32(src)).
+- **`add_inplace_bf16_vec2_kernel`** — bf162-путь: __bfloat1622float2 → сложение → __floats2bfloat162_rn.
+- **`add_f32_to_bf16_kernel`** — dst[i] = bf16(f32(dst) + src[i]).
+- **`f32_to_bf16_kernel`** / **`bf16_to_f32_kernel`** — конверсии.
+- **`add_bias_bf16_kernel`** — grid (rows, gridDim.y); yr[c] = bf16(f32(yr[c]) + f32(bias[c])) с grid-stride по c.
+- **`eval_act<Kind>(x)`** — gelu_tanh → gelu_tanh_f32; gelu_exact → gelu_exact_f32; иначе silu_f32.
+- **`act_inplace_kernel<T, Kind>`** — x[i] = from_f32(eval_act(to_f32(x[i]))).
+- **`swiglu_kernel<T>`** — i → r = i/cols, c = i%cols; row_ptr = x + r·2cols; out[i] = silu(gate)·up.
+- **`swiglu_split_kernel<T>`** — out[i] = silu(gate[i])·up[i].
+- **`squared_relu_tanh_kernel<T>`** — v ≤ 0 → 0; t = clamp > 0 ? clamp·tanhf(v/clamp) : v; r = max(t, 0); x[i] = isnan(v) ? v : r².
+- **`squared_relu_tanh_to_q8_1_kernel<NeedsSum>`** — `__launch_bounds__(128)`; warp на 32-элементный блок (blk = blockIdx·4 + warp); out_v по squared_relu_tanh; bf = bf16(out_v); x[off] = bf; q8::quantize_f32_warp32<NeedsSum>(qv, q8_qs + blk·8, d, &s, lane); lane 0 → q8_ds[blk] = (d, s) как float2.
+
+### Launch-хелперы (анонимный неймспейс)
+- **`launch_row_norm<CenterMean>(...)`** — проверки (rows/cols ≥ 0; x/out); row_norm_kernel<<<rows, 256>>>.
+- **`launch_act<T, Kind>(x, count, stream)`** — act_inplace_kernel<<<blocks_for(count, 256), 256>>>.
+- **`launch_swiglu<T>(x, out, rows, cols, stream)`** — swiglu_kernel<<<blocks_for(rows·cols, 256), 256>>>.
+- **`launch_swiglu_split<T>(gate, up, out, count, stream)`** — swiglu_split_kernel.
+
+### Публичные API
+- **`rms_norm`** — макрос SEPPIA_DEFINE_RMS_NORM(ActT, WeightT): launch_row_norm<false> с bias = null; инстанцировано для (bf16, bf16), (half, half), (bf16, float), (half, float); отдельно rms_norm(const float* x, const float* weight, …, bf16* out).
+- **`layer_norm`** — SEPPIA_DEFINE_LAYER_NORM(ActT, WeightT): launch_row_norm<true>; 9 инстанциаций (bf16/half/float вход × bf16/half/float веса).
+- **`add_inplace(dst, src, count, stream)`** — 4-байт-выравнены и чётный count → vec2-путь; иначе скалярный.
+- **`add_f32_to_bf16`**, **`f32_to_bf16`**, **`bf16_to_f32`** — тривиальные поэлементные.
+- **`add_bias(y, bias, rows, cols, stream)`** — grid (rows, blocks_for(cols)); проверка grid.y ≤ 65535.
+- **`gelu_tanh`/`gelu_exact`/`silu`** (bf16 и float) — SEPPIA_DEFINE_ACT.
+- **`squared_relu_tanh`** (bf16/float, clamp).
+- **`squared_relu_tanh_to_q8_1(x, rows, cols, clamp, q8_qs, q8_ds, needs_sum, stream)`** — cols % 32 == 0; total_blocks = rows·(cols >> 5); grid = ceil(total_blocks/4); kernel<true/false><<<grid, 128>>>.
+- **`swiglu`/`swiglu_split`** (bf16/float).
+
+## src/kernels/norm/norm.h (62 строки)
+
+Заголовочные объявления: rms_norm (5 перегрузок), layer_norm (9), add_inplace, add_f32_to_bf16, f32_to_bf16, bf16_to_f32, add_bias, gelu_tanh/gelu_exact/silu (bf16+float), squared_relu_tanh (bf16+float, с clamp), squared_relu_tanh_to_q8_1, swiglu/swiglu_split (bf16+float). Пространство `seppia::kernels::norm`; зависит от cuda_bf16/cuda_fp16/cuda_runtime.
+

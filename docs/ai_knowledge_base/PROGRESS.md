@@ -328,10 +328,10 @@
 - [x] src/kernels/moe/wgemm_mxfp8_120a.cu
 - [x] src/kernels/moe/wgemm_q8.cu
 - [x] src/kernels/moe/wgemm_q8_formats.cuh
-- [ ] src/kernels/norm/mhc.cu
-- [ ] src/kernels/norm/mhc.h
-- [ ] src/kernels/norm/norm.cu
-- [ ] src/kernels/norm/norm.h
+- [x] src/kernels/norm/mhc.cu
+- [x] src/kernels/norm/mhc.h
+- [x] src/kernels/norm/norm.cu
+- [x] src/kernels/norm/norm.h
 - [ ] src/kernels/rope/rope.cu
 - [ ] src/kernels/rope/rope.h
 - [x] src/lora/fold.cu
