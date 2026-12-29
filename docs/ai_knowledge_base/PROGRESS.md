@@ -414,10 +414,10 @@
 - [x] src/models/common/spec/draft_io.h
 - [x] src/models/common/spec/make.cpp
 - [x] src/models/common/spec/mtp.cpp
-- [ ] src/models/common/spec/mtp.h
-- [ ] src/models/common/spec/mtp_ops.h
-- [ ] src/models/common/spec/mtp_pool.cpp
-- [ ] src/models/common/spec/mtp_pool.h
+- [x] src/models/common/spec/mtp.h
+- [x] src/models/common/spec/mtp_ops.h
+- [x] src/models/common/spec/mtp_pool.cpp
+- [x] src/models/common/spec/mtp_pool.h
 - [ ] src/models/common/spec/pending_commits.cpp
 - [ ] src/models/common/spec/pending_commits.h
 - [ ] src/models/common/spec/pending_commits_host.cpp
