@@ -2710,3 +2710,28 @@ n_workers = clamp(worker_count, 1, k_max_pool_workers); DRAM-проба: Aligned
 - ctor(plan, max_hidden, max_inter, max_decode_rows = 32, max_top_k = 16, forced_isa = nullopt); dtor; copy/move deleted.
 - **run_layer** ×2 (plane_strides-версия и w13/w2-stride-версия); **worker_count()**; **active_isa(rows = 1)**. Приватно: struct Impl; unique_ptr<Impl>.
 
+## src/models/common/spill_moe.h (334 строки)
+
+Публичный интерфейс SpillMoe. `seppia::models`. Зависит от seppia/{weights,engine,gpu_facts,memory_plan,types}.h, models/common/spill/host.h.
+
+### Структуры и хелперы
+- **`PrefillSpanPlan`** (trivially copyable) — {span_tokens, chunk_tokens, chunks_per_span (int); state_bytes (size_t)}.
+- **`ContiguousRun`** (trivially copyable) — {dst_offset, src_offset, count (size_t)}.
+- **`plan_prefill_span(prompt_tokens, chunk_tokens, per_token_state_bytes, available_span_bytes) → PrefillSpanPlan`** (constexpr) — prompt/chunk ≤ 0 → {}; base_chunk = min(prompt, chunk); prompt ≤ base_chunk || state == 0 || available == 0 → {base_chunk, base_chunk, 1, 0}; fit_raw = available/state; fit_tokens = min(fit_raw, prompt); fit ≤ base_chunk → {base_chunk, base_chunk, 1, 0}; passes = ⌈prompt/fit⌉; balanced = ⌈prompt/passes⌉; aligned_up = ⌈balanced/base_chunk⌉·base_chunk; chosen = aligned_up ≤ fit ? min(prompt, aligned_up) : balanced; span = clamp(chosen, base_chunk, prompt); chunks_per_span = ⌈span/base_chunk⌉; state_bytes = chunks ≥ 2 ? span·state : 0.
+- **`PrefillBorrowInput`** (trivially copyable) — {prompt_tokens, chunk_tokens, per_token_state_bytes, free_span_bytes, net_borrowable_vmm_bytes, off_gpu_pass_bytes, layer_count}.
+- **`plan_prefill_span_with_vmm_borrow(in) → PrefillSpanPlan`** (constexpr) — base = plan_prefill_span(...); span ≤ 0 || prompt ≤ chunk || state == 0 || borrow == 0 || layer_count ≤ 2 → base; base_passes = ⌈prompt/base.span⌉ ≤ 1 → base; max_budget = free + borrow (с проверкой overflow → SIZE_MAX); max_fit = min(max_budget/state, prompt); ≤ base.span → base; best = base, best_cost = base_passes·off_gpu_pass; по passes от base_passes − 1 до 1: balanced = ⌈prompt/passes⌉ > max_fit → break; aligned_up/chosen/span/chunks/state как выше; net_borrow = state > free ? state − free : 0; gross_borrow = net_borrow·layer_count/(layer_count − 2); cost = passes·(off_gpu_pass + gross) + gross; cost < best_cost → best = {...}; return best.
+- **`compute_spilled_prefill_split_tokens(off_gpu_expert_bytes, pcie_gbps) → int`** (constexpr) — bytes == 0 → 0; bw = pcie ∈ (0.5, 1e6) ? pcie : 12; stream_ms = bytes/(bw·1e6); k_tokens_per_stream_ms = 24; min 4096, max 65536; raw = stream_ms·24; raw ≤ 4096 → 4096; stride = 4096; пока stride < 65536 && stride < raw: stride <<= 1; return stride.
+- **`prefill_span_borrow_cap_bytes(lendable_vmm_bytes, current_mapped_bytes, off_gpu_bytes) → size_t`** (constexpr) — lendable == 0 → 0; divisor = off_gpu > current ? 4 : 8; return lendable/divisor.
+- **`for_each_contiguous_run(ids, fn)`** (template) — по спану id: поиск длин арифметических прогрессий (ids[i + run] == start + run); fn(ContiguousRun{dst_offset = i, src_offset = start_id, count = run}); i += run.
+- **`SpillLayerSpec`** — {layer, vram_slots, slot_weight = 1.0f, w13_stride_bytes, w2_stride_bytes, array<size_t, 8> plane_strides, weights::Expert host_experts, MoeShape shape, const MappedFile* w13_file/w2_file, array<const MappedFile*, 8> plane_files, bool is_host_unpinned/is_drafter_layer, int initial_slots}.
+- **`resolve_pinned_host_experts(pinned, dev_expert, shape, host_expert_out, plane_strides_out)`** — объявление (реализация в forward.cpp).
+- **`PinnedSpillLayerBinding`** (trivially copyable) — {layer_id, weights::Expert* experts, int* spill_index}.
+- **`try_create_pinned_hybrid_spill(plan, shape, moe_pinned, layers, use_vmm, facts, stream, log_prefix) → unique_ptr<SpillMoe>`** — объявление.
+- **`SpillMoeConfig`** — {device_id = 0, max_decode_rows = 32, use_l2_prefetch = true, use_vmm = true, require_profitable = false, LruConfig policy, vector<SpillLayerSpec> layers, vector<shared_ptr<const void>> host_owners}.
+
+### SpillMoe (не polymorphic)
+- **PrefillGuard** (вложенный) — default ctor; dtor (end_prefill); move ctor/assign; copy deleted; is_staged(); span_plan(); stage_layer(layer_index, compute_stream) → weights::PrefillMissStage; prefetch_pass_start(compute_stream); record_pe128(layer_index, tokens, ids_dev, compute_stream). Приватно: ctor(owner, stream, is_staged, span_plan); friend SpillMoe; поля owner_/stream_/is_staged_/span_plan_.
+- SpillMoe() noexcept; ~SpillMoe(); copy deleted.
+- **`static create(cfg, facts, setup_stream, reservoir = null)`**; **layer_gpu_view(layer_index)**; **begin_window(compute_stream)**; **record_layer_ring(layer_index, rows, ids_dev, remapped_ids_dev, x_bf16_dev, moe_stream, enable_pdl, record_log = true)**; **record_layer_merge(layer_index, rows, ids_dev, wts_dev, out_f32_dev, is_per_slot_output, next_dense_weight, next_dense_bytes, moe_stream, enable_pdl, record_done_event = true)**; **after_graph_launch(compute_stream)**; **settle_accepted(accepted_rows)**; **begin_prefill(prompt_tokens, need_scratch_bytes, compute_stream, chunk_tokens = 0, per_token_state_bytes = 0) → PrefillGuard**; **abort()**; **recover(compute_stream)**; **set_kv_lend_bytes(target_lent_bytes, compute_stream)**; **cache_view(startup = false)**; **fill(stream)**; **finalize_floor_slots()**; **fence_lending(stream = null)**; **commit_slots(counts, stream)**; **set_reservoir(reservoir)**; **stats()**.
+- Приватно: restore_slots(counts, stream, reservoir); lend_slots(view, counts, stream, reservoir); struct Impl; unique_ptr<Impl>.
+
