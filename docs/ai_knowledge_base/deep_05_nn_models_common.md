@@ -250,3 +250,35 @@ Linear-примитив. `seppia::nn`. Зависит от kernels/{blas, dense}
 - **`Linear::forward(c, norm, x, y)`** — run_linear с fused RmsNorm.
 - **`Linear::add_to(c, x, h, prefill_act)`** / **`add_to(c, norm, x, h)`** — run_linear(add_h).
 
+## src/nn/mla.h (115 строк)
+
+Dual-latent attention (MLA) примитив. `seppia::nn`. Зависит от kernels/attn/{mla.h, sparse_indexer.h}, kernels/{blas, dense/grouped_proj}, nn/{ctx,tensor}.h, seppia/{gpu_facts,weights}.h.
+
+- **`MlaResidentHooks`** (polymorphic) — virtual: on_compressed_ready(comp_bf16, count, prev_comp_row, stream) → bool; on_before_attn(selected_indices, tokens, top_k, view, stream); on_run_prefill(DualBranchArgs, Ctx) → bool.
+- **`DualLatentCacheView`** (trivially copyable) — {void* window_ring; void* compressed_kv; void* indexer_k; const int32* block_table; const int32* res_table; int res_table_pages; KvResidentWrite resident_write; CompressState compress_state; int ring_slots; page_tokens = k_default_page_tokens; int compress_len; max_compress_len; const int32* compress_len_dev; const int32* post_compress_len_dev; int32* post_compress_len_mut_dev; const int64* comp_pos_i64_dev; const int32* batch_slot_ids; size_t window_slot_stride_bytes; int block_table_stride; size_t state_kv_slot_stride_elems; state_score_slot_stride_elems; int compress_ratio = 2; LatentKvFormat kv_format = fp8_fp4; MlaResidentHooks* resident_hooks}.
+- **`MlaForwardArgs`** (trivially copyable) — {int pos_base; const int32* pos_dev; const int64* pos_i64_dev; const int32* external_selected_indices; int32* out_selected_indices; bool update_cache = true; const uint8* candidate_block_mask; uint8* out_candidate_block_mask; int candidate_mask_stride}.
+- **`DualLatentAttention`** (trivially copyable) — веса {wq_a, wq_b, wkv_a, wo_a, wo_b, compress_kv_w, compress_gate_w_mat (Dense)}; norm-векторы {q_norm_w, kv_norm_w, compress_gate_w, compress_norm_w, attn_sink (float*)}; indexer {indexer_wq, indexer_wk, indexer_w_proj (Dense), indexer_k_norm_w, indexer_k_norm_b}; {facts, paths}; RopeSpec rope; dims {hidden, q_heads, head_dim, rope_dim, q_lora_rank, o_lora_rank, o_groups, window_size, indexer_heads, indexer_head_dim, indexer_topk, candidate_block_size, candidate_topk_blocks}; float rms_eps = 1e-6f; bool is_kv_source = true; is_index_source = true; is_bidirectional_block = false; blas_workspace_bytes; **forward(c, x, cache, out, args = {})**.
+
+## src/nn/mla.cpp (617 строк)
+
+Реализация DualLatentAttention::forward.
+
+### Хелперы
+- **`supports_fused_grouped_proj(fmt)`** — has_cap(grouped_proj).
+- **`to_rope_params(rope_spec, head_dim)`** — kernels::rope::Params из RopeSpec.
+
+### forward — поток вычислений
+1. Shape-проверка (invalid_argument); x.rows ≤ 0 → return; scope; facts/paths.
+2. Аллокации: q_low (tokens × q_lora_rank), q_buf (tokens × q_heads·head_dim), o_attn (то же), o_grouped (tokens × o_groups·o_lora_rank).
+3. update_cache → kv_lat (tokens × head_dim); is_kv_source → comp_lat, idx_k_unrot (indexer_head_dim); use_mat_comp (is_kv_source && compress_kv_w) → comp_kv_in (+ comp_sc_in при compress_gate_w_mat); multi_slot или measuring → slot_dst_rows/slot_comp_pos.
+4. ratio = max(1, compress_ratio); new_comp_est = (update_cache && is_kv_source && (measuring || compressed_kv || resident_write.active() || hooks)) ? (pos_base + tokens)/ratio − pos_base/ratio : 0; post_compress_len = compress_len + max(0, new_comp_est).
+5. run_indexer = is_index_source && !external_selected_indices && (measuring || (indexer_k && (post_compress_len > 0 || compress_len_dev))). При run_indexer: local_sel (tokens × indexer_topk), iq_buf (indexer_heads·indexer_head_dim), iw_buf (indexer_heads float); score_scratch при measuring || post_compress_len > indexer_topk || compress_len_dev: cap_len = max(bound_len, indexer_topk); score_tile_tokens = min(tokens, 64 MiB / (cap_len·4)); score_scratch (tile × cap_len).
+6. Q-путь: lin_qa.forward(x → q_low); RmsNorm(q_norm_w) in-place; lin_qb.forward(q_low → q_buf).
+7. KV-путь (update_cache && wkv_a): lin_kv.forward(x → kv_lat); RmsNorm(kv_norm_w) in-place.
+8. Компрессия (update_cache && is_kv_source && kv_lat && (measuring || has_comp_target)): use_mat_comp → lin_ckv.forward(x → comp_kv_in); ratio == 2 && compress_gate_w_mat → lin_cg.forward(x → comp_sc_in). Не measuring: multi_slot → CompressSlotsArgs + compress_pool_slots (slot-aware); затем indexer_wk → idx_k_unrot + layer_norm/rms_norm(indexer_k_norm) + pack_k_mxfp4 (slot-aware); затем rope::apply_interleaved на comp_lat (positions = slot_comp_pos); затем pack_compressed_fp16/fp4. Одно-slot: compress_pool_scored (use_mat_comp) или compress_pool; new_comp > 0 → indexer pack (dst_offset = prev_comp / compress_len_dev) + rope (pos_offset = prev_comp·ratio или comp_pos_i64_dev) + hooks.on_compressed_ready (true → пропуск pack) иначе pack_compressed_fp16/fp4; cache.compress_len += new_comp. Без has_comp_target, но indexer_wk → lin_ik.forward(comp_lat → idx_k_unrot).
+9. Indexer query (run_indexer && indexer_wq && indexer_w_proj): lin_iq.forward(q_low → iq_buf); weights (indexer_w_proj.format == bf16): supports_gemv → dense::gemv(x → iw_buf) иначе bf16_gemm; не bf16 → Linear lin_iw.forward(x → iw_bf16) + bf16_to_f32.
+10. Не measuring: rope::apply_interleaved на q_buf (+ kv_lat как k, kv_heads = 1); pack_window_fp16/fp8 (update_cache && kv_lat && window_ring); run_indexer → rope на iq_buf (rope_offset = indexer_head_dim − rope_dim) + score_and_select по тайлам score_tile_tokens (SelectArgs: iq/iw/ik_cache/block_table/masks/compress_len(dev)/mode). sel_mode: compress_len > candidate_topk_blocks·candidate_block_size → level2; > indexer_topk → level1; иначе full. active_sel = sel_dst. hooks.on_before_attn.
+11. DualBranchArgs (q/window/compressed/selected/block_table/res_table/attn_sink/out/batch/heads/rope_dim/window_size/ring_slots/max_selected/page_tokens/compress_ratio/pos/compress_len(dev)/batch_slot_ids/strides/is_bidirectional_block/apply_inverse_rope = true/rope/kv_format): hooks.on_run_prefill (tokens > 1, !multi_slot) → иначе tokens == 1 || multi_slot → dual_branch_decode; иначе dual_branch_prefill.
+12. O-путь: group_in = q_heads·head_dim / o_groups; supports_fused_grouped_proj(wo_a.format) → dense::grouped_proj (один вызов); иначе по группам g: slice_rows(wo_a, g·o_lora_rank, o_lora_rank); tokens == 1 → прямой Linear на срезе; иначе cudaMemcpy2DAsync grp_in (pitch = o_groups·row_in) → lin_g.forward → cudaMemcpy2DAsync обратно.
+13. lin_ob.forward(o_grouped → out).
+
