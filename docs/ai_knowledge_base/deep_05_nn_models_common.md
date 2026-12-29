@@ -1665,3 +1665,106 @@ Device-хелперы hybrid-операций. `seppia::models::hybrid_ops::deta
 
 `seppia::models`: объявление **`TokenLogprob compute_token_logprob(const float* row, int vocab, span<const int32_t> tokens, int k)`**. Зависит от seppia/engine.h (тип TokenLogprob).
 
+## src/models/common/model.h (477 строк)
+
+Базовый интерфейс модели + рантайм-конфигурация. `seppia::models`. Зависит от cuda/dma.h, core/perf.h, lora/lora.h, models/common/{batch,vision/layout}.h, seppia/{draft,edit,engine,gpu,kv,types,model_config,weights_policy}.h, mem/layout.h. Forward: seppia::model::MoeCache, seppia::draft::SpecGate.
+
+### ArchFamily и маски
+- **`enum class ArchFamily : uint8`** — unknown = 0; inkling2; qwen3; qwen35; qwen4; llama; gemma; deepseek; nemochonk; muse_glimmer.
+- **`k_arch_family_names`** — to_array<pair<string_view, ArchFamily>>; **`name_of(family)`** = lookup_name.
+- static_assert kv::k_format_count < 64; draft::k_kind_names.size() < 64.
+- **`kv_mask_bit(fmt) → uint64`** — idx < 64 ? 1 << idx : 0; **`drafter_mask_bit(kind)`** — аналогично.
+- **`kv_mask<Formats...>(...)` / `drafter_mask<Kinds...>(...)`** — fold-or по битам.
+- **`k_all_kv_mask`** = (1 << k_format_count) − 1; **`k_gqa_kv_mask`** = kv_mask(bf16, fp8, int8, seal4, seal42, seal3, seal2); **`k_sealkv_mask`** = kv_mask(seal4, seal42, seal3, seal2).
+
+### FamilyCaps / DetectedModel / RuntimeConfig
+- **`FamilyCaps`** (trivially copyable, не polymorphic) — {has_runtime = false; supports_lora = false; supports_logprobs = false; default_drafter = none; default_drafter_requires_mtp = false; supported_kv_mask = 0; supported_drafter_mask = 0; supports_native_hybrid = false; supports_peer_vram_experts = false; supports_ablation = false; supports_vision_resident = false; supports_tier_parking = true; supports_per_layer_policy = false; supports_embed_policy = false; supports_quant_override_dir = false; max_verify_nodes = 16; max_dflash2_cascade_passes = 1; BatchSpec batch}; constexpr supports_kv(fmt)/supports_drafter(kind)/supports_sealkv().
+- **`DetectedModel`** — {ArchFamily family = unknown; string arch_name; ModelConfig config}.
+- **`RuntimeConfig`** — {path model_path; optional paths vision_path/ple_path/drafter_path; PleIoPreference ple_io = auto_pick; optional ple_cache_bytes; vector<lora::File> loras; gpu::VisionMode vision_mode = resident; bool is_vision_explicit; optional<vision_host::Layout> vision_layout; ModelConfig model = ModelConfig::inkling2_mini(); gpu::Facts facts; gpu::Profile profile; weights::Policy policy; gpu::MemoryPlan memory_plan; size_t vram_floor_bytes/steady_vram_floor_bytes; bool has_user_vram_limit/has_explicit_vram_reserve; int max_ctx_tokens = 65536; cap_ctx_tokens = 65536; bool use_cuda_graphs = true; use_pruned_unembed = true; kv_grow = true; allow_prompt_skip = true; enable_spec = false; vector<path> extra_weights; bool verify_pack = false}. constexpr: inference_vram_floor_bytes() = has_explicit_vram_reserve ? vram_floor : (steady > 0 ? steady : vram_floor); required_vram_floor() = has_user_vram_limit ? vram_floor : nullopt; inference_required_floor() = has_user_vram_limit ? inference_vram_floor : nullopt.
+
+### Запросы/статистика
+- **`PrefillRequest`** — {span<const int32> tokens; span<const PromptImage> images; int start_pos = 0; bool record_taps = false; CancelToken cancel; int slot_id = 0; span<const int32> page_ids; int total_seq_tokens = 0; bool wants_logits = true}.
+- **`SpecRoundHook`** — {function<bool(int pos_tokens, int max_verify_tokens)> before_round; function<bool(int new_pos_tokens, span<const int32> committed_tokens)> after_round; draft::SpecGate* spec_policy; function<steady_clock::time_point()> clock}.
+- **`PrefillResult`** — {const float* last_logits_dev; int processed_tokens = 0; bool cancelled = false}.
+- **`KvResidentRuntimeStats`** (trivially copyable) — {bool is_active; int resident_pages; uint64 hits/misses; double hit_pct}.
+- **`KvMemoryStats`** (trivially copyable) — {size_t committed_bytes; reserved_bytes}.
+- **`StateBundle`** (не polymorphic) — {cuda::PackPlan vram_segments; size_t host_mirror_bytes; bool requires_host_visible_sync; uint32 family_magic; uint32 schema_version = 1; vector<int32> slot_metadata}; total_bytes() = vram_segments.total_bytes + host_mirror_bytes; empty().
+- **`ElasticCacheState`** (не polymorphic) — {int live_slots; max_slots; size_t spill_lent_bytes; bool partial; vector<LayerResidency> layer_residency; int direct_experts}; is_degraded() = partial || (max_slots > 0 && live < max) || spill_lent > 0.
+- **`SpecStats`** — {int generated_tokens; rounds; draft_tokens; accepted_tokens; FinishReason finish = stop; bool drafter_synced = true}.
+- **`finish_reason_of(cancel, stop, len, ctx = false) → FinishReason`** — stop → stop; len → length; ctx → ctx_limit; cancel → cancelled; иначе ctx_limit.
+
+### Perf-гейты и арены
+- **`init_perf_gates(facts, paths, graphs_enabled, has_s8tc_moe, is_moe = true)`** (inline) — ps = perf::state(); decode_graph.hit(graphs_enabled, "disabled by config", false); l2_on = paths.l2_evict_first && facts.has_l2_evict_first && facts.has_l2_hints_compiled; l2_hints.hit(l2_on, ..., l2_mode = "cache_hint"); prefill_gemm == pinned_algo → hit(true); иначе prefers_pinned_prefill_gemm → hit(false, "heuristic cuBLASLt", false); is_moe → moe_mma.hit(paths.moe_mma == block_scaled_120a || has_s8tc_moe, "bf16 dequant MMA", false); иначе hit(false, "dense model", false).
+- **`arena_backings(arenas...) → vector<gpu::Backing>`** (inline variadic) — {{data, capacity_bytes}...}.
+
+### class Model (абстрактный)
+- virtual dtor; pure virtual: config/facts/paths/stream/edit_plan/resolved_policy/model_hash/family_name/default_model_id/vocab_size/max_ctx_tokens/clamp_max_ctx_tokens/kv_format/has_vision/has_drafter/has_width(int m)/verify_widths/shared_drafter_weights/bind_drafter/batch_spec/init_batch_pool/warm_batch_graphs/reset_state/reset_slot/set_slot_modifiers/copy_slot/set_inputs/run_step(int m)/run_step_eager/run_greedy_step1/decode_logits/prefill/run_spec_decode/copy_logits_to_host/clear_caches/kv_memory_stats.
+- с дефолтами: sync_pending_draft_prompt; recover; family_caps() = {}; **default_drafter_kind()** (caps.default_drafter == none → none; requires_mtp && !has_native_mtp → none; иначе caps.default_drafter); logits_row_stride() = vocab_size; kv_bytes_for(ctx) = kv::total_bytes(kv_format, ctx, config); vision_grid() = {}; supports_sliced_vision() = false; vision_tile_px() = grid.tile_px; vision_encode_scratch_bytes(images) (пусто/нет vision → 0; иначе logic_error); recurrent_state_dtype() = fp32; has_native_mtp() = false; pruned_unembed_active() = false; make_native_drafter → nullptr; working_arenas() = {}; grow_kv_pages/shrink_kv_pages → batch_spec().mapped_kv_pages; set_slot_pages/copy_kv_pages/invalidate_kv_pages/host_kv_pages_bytes (0)/pack_host_kv_pages/unpack_host_kv_pages — no-op; kv_resident_stats() = {}; sample_logits_row → {}; prefill_batch — цикл prefill; supports_logprobs() = family_caps().supports_logprobs; supports_paged_solo_spec() = false; prepare_transfer/describe_state_bundle (false)/finalize_unpack/apply_slot_metadata (metadata.empty()); can_sleep_to_ram() = false; sleep_to_ram/wake_from_ram → false; invalidate_graphs() {}; spill_stats() = {}; expert_cache() → nullptr; bind_expert_dispatch → logic_error("no expert cache"); elastic_cache_state() = {}; effective_prefill_chunk_tokens() → 0.
+- **`resolve_seed(optional<uint64> seed) → uint64`** (inline) — seed ?: thread_local mt19937_64 (random_device seed_seq)().
+
+## src/models/common/moe_lora.h (39 строк)
+
+`seppia::model`. Зависит от core/check.h, kernels/moe/moe.h, lora/lora.h.
+
+- **`load_expert_lora_proj<AllocFn, RecordFn>(stack, key, expected_rows, dst LoraProj*, dst_n int&, alloc_dev, stream, uploader, on_applied, tag) → void`** (template) — key пустой || lora::active_linear(stack, key) == null → return; bytes = lora::moe_factor_bytes(stack, key); 0 → return; mem = alloc_dev(bytes); items = lora::read_moe_factors(stack, key, mem, stream, uploader); CHECK dst != null, dst_n ≥ 0, dst_n + items.size() ≤ ExpertLora::k_max_adapters; по mf: CHECK mf.row_offset == 0 && mf.out_rows == expected_rows; dst[dst_n++] = LoraProj{mf.a, mf.b, mf.a_experts, mf.b_experts, mf.rank, mf.scale}; on_applied(key, bytes).
+
+## src/models/common/probe.h (131 строк)
+
+JSON/GGUF-зонды конфигурации моделей. `seppia::models`. Зависит от weights/io/gguf.h, models/common/registry.h, weights/layout.h, nlohmann/json.
+
+- **`JsonProbeView`** — {const json& root; const json& text}.
+- **`json_int(j, key, fallback) → int`** — find; не integer → fallback; get<int>.
+- **`json_float(j, key, fallback) → float`** — не number → fallback; get<float>.
+- **`gguf_int(file, prefix, suffix, fallback) → int`** — prefix пустой → fallback; key = prefix + suffix; kv_u64 → kv_i64 → fallback.
+- **`gguf_float(file, prefix, suffix, fallback) → float`** — kv_f64 → fallback.
+- **`gguf_u64_arr(file, prefix, suffix) → vector<uint64>`** — gguf_u64_array(prefix + suffix).
+- **`parse_common_json(view, cfg)`** — hidden = hidden_size; num_layers = num_hidden_layers; q_heads = num_attention_heads; kv_heads = num_key_value_heads (fallback kv_heads > 0 ?: q_heads); derived_hd = hidden/q_heads; head_dim = head_dim (fallback head_dim > 0 ?: derived_hd); inter_size = moe_intermediate_size → intermediate_size; experts = num_experts → num_local_experts → n_routed_experts; top_k = num_experts_per_tok; vocab_size; max_position_embeddings; sliding_window; rope_theta = rope_theta; partial_rotary = partial_rotary_factor; rope_parameters-объект → rope_theta/partial_rotary_factor; partial_rotary > 0 && head_dim > 0 → rotary_dim = int(partial·head_dim + 0.5); rms_norm_eps; root.vision_config-объект → has_vision = true.
+- **`parse_common_gguf(file, pfx, cfg)`** — hidden = embedding_length; num_layers = block_count; q_heads = attention.head_count; kv_heads = attention.head_count_kv; head_dim = attention.key_length (fallback derived); inter_size = expert_feed_forward_length → feed_forward_length; experts = expert_count; top_k = expert_used_count; rope_theta = rope.freq_base; rms_norm_eps = attention.layer_norm_rms_epsilon; sliding_window = attention.sliding_window; max_position_embeddings = context_length; tokenizer.ggml.tokens (vocab_size == 0) → size; vocab_size key > 0 → override; rotary_dim = rope.dimension_count.
+- **`finalize_standard_transformer(view, cfg)`** — vocab_padded == 0 → vocab_size; num_visits = num_layers; full_cnt = num_layers; view: layer_types-массив → full_cnt = count "full_attention"; иначе full_attn_interval > 0 → num_layers/interval; без view: interval → num_layers/interval; full_visits = full_cnt; sliding_visits = 0; rope_kind = neox.
+
+## src/models/common/pruned_head.h (154 строки)
+
+Pruned-unembed head. `seppia::model::PrunedHead`. Зависит от cuda/{probe,buffer}.h, core/{log,perf}.h, kernels/head/pruned_unembed.h, seppia/{gpu_facts,vram}.h.
+
+- Поля: DeviceBuffer index_buf/ws_buf; pruned::Index index; pruned::Workspace ws; weights::Dense weights; bool ready. Copy/move deleted.
+- **`reset()`** — ready = false; index/ws/weights = {}; reset буферов.
+- **`handle() → pruned::Handle`** — {index, ws, weights, ready}.
+- **`argmax_rows(x_bf16, rows, out_ids, stream, stats_dev = null, softcap = 30.0f, max_prob_out = null, vocab_limit = 0)`** — чанками по pruned::k_max_rows: pruned::argmax(x + r0·weights.cols, cur, weights, index, out_ids + r0, ws, stream, stats_dev, softcap, max_prob_out + r0, vocab_limit).
+- **`topk_rows(x_bf16, rows, top_k, ids_out, vals_out, stream, stats_dev = null, round_bf16_out = true, active_k_dev = null)`** — чанками по k_max_rows: pruned::topk(x + r0·cols, cur, top_k, weights, index, ids + r0·top_k, vals + r0·top_k, ws, stream, stats_dev, round_bf16_out, active_k_dev).
+- **`supports(w) → bool`** (static constexpr) — pruned::supports_weights(w).
+- **`can_use(enabled, w)`** — enabled && supports(w).
+- **`reserve_bytes(w, vocab_rows) → size_t`** — ready || !supports → 0; иначе pruned::reserve_bytes(w, vocab_rows).
+- **`try_init(enabled, w, vocab_rows, facts, stream, vram_floor_bytes = 0, oom_msg = "insufficient free VRAM for pruned unembed index", headroom_bytes = 0) → bool`** — !can_use → false; init(...).
+- **`guard_floor_bytes(vram_floor, headroom)`** — max.
+- **`fits_usable_vram(usable, idx_bytes, ws_bytes)`** — idx > 0 && ws > 0 && usable ≥ sat_add(idx, ws).
+- **`fits_vram(cuda_free, nvml_free, has_nvml_free, vram_floor, headroom, idx_bytes, ws_bytes)`** — usable = vram::usable_above_floor(..., guard_floor); fits_usable_vram.
+- **`report_oom(oom_msg)`** (static) — msg непустой → log::warn; perf::state().note_engine("pruned_unembed_oom", oom_msg).
+- **`init(w, vocab_rows, facts, stream, headroom_bytes, oom_msg, vram_floor_bytes = 0) → bool`** — ready || !supports → ready; (rows, idx_bytes, ws_bytes) = pruned::allocation(w, vocab_rows); rows ≤ 0 → false; usable_vram = cuda::available_vram_above_floor(-1, guard_floor); !fits → report_oom + false; try: DeviceBuffer next_idx/next_ws; next_index = pruned::bind_index(next_idx.data(), idx_bytes, rows, w.cols, facts.sms, pruned::default_mma_mode(facts.cc_major)); next_workspace{next_ws.data(), ws_bytes}; sliced = w; sliced.rows = rows; pruned::build(sliced, next_index, stream); move в поля; ready = true; true; catch admission::Exhausted → report_oom + false.
+
+## src/models/common/reclaim.cpp (214 строк)
+
+Реализация reclaim-логики VRAM. `seppia::models`. Зависит от reclaim.h, core/perf.h, cuda/{arena,check,graph,probe,vmm}.h, models/common/{elastic,model,spill_moe}.h, seppia/draft.h.
+
+- **`drain_reclaim_teardown(stream)`** — cuda::drain_teardown.
+- **`~VramLoan`** — release.
+- **move-ctor / move-assign** — std::exchange всех полей (assign сначала release).
+- **`VramLoan::release()`** — !armed_ → did_reclaim_ = false, return; armed_ = false; did_reclaim_ = false; try: spill_moe_ → lent_bytes() > prev_lent → set_kv_lend_bytes(prev_lent, stream); иначе moe_bank_ → lent > prev → restore_vram(prev, stream); catch → cudaGetLastError; сброс полей.
+- **`reclaim_vram(targets, need_bytes) → VramLoan`** — need == 0 → пустой loan; spill = targets.spill_moe ?: (moe_bank ? moe_bank->spill : null); bank = (spill == null && moe_bank && has_planes) ? moe_bank : null; has_live_scratch = any arena capacity > 0; флаги reservoir_cleared/scratch_released/caches_cleared/moe_lent; цикл for(;;): free_above_floor = cuda::try_available_vram_above_floor(-1, floor); res_bytes = !reservoir_cleared && reservoir ? cached_bytes : 0; can_scratch = !scratch_released && has_live_scratch; can_caches = !caches_cleared && (model || drafter); can_moe = !moe_lent && ((spill && !is_fallback_vmm) || (bank && has_planes)); prev_lent = can_moe ? (spill ? lent_bytes : bank->lent_bytes) : 0; step = next_reclaim_step({free, need, res_bytes, can_scratch, can_caches, can_moe, prev_lent, mode, floor = 0}); switch: none → deficit > 0 → perf note "vram_reclaim_tight" → return loan; clear_reservoir → reservoir->clear(), флаг, loan.did_reclaim_ = true; release_scratch → sync_setup(stream); по аренам capacity > 0 → resize(0, stream); флаг; lend_moe → moe_lent = true; actual = prev_lent; spill: pending_spill_settle_rows > 0 → settle_accepted(rows), сброс; actual = spill->set_kv_lend_bytes(target_lent, stream); actual > prev →armed loan (spill_moe_, stream_, prev_lent, lent, armed, did_reclaim); bank: actual = bank->lend_vram(target_lent, stream, reservoir); actual > prev →armed loan; reservoir cached > 0 → clear + флаг; clear_caches → sync_setup; model->clear_caches(); drafter->clear_caches(); cuda::trim_device_mem_pools(stream); флаг.
+- **`grow_arena(arena, need_bytes, targets) → VramLoan`** — need ≤ capacity → пустой; delta = need − capacity; local_targets = targets; scratch == &arena → null; loan = reclaim_vram(local_targets, delta); arena.resize(need, targets.stream); return loan.
+
+## src/models/common/reclaim.h (172 строки)
+
+Объявления reclaim. `seppia::models`. Зависит от core/checked.h, seppia/{gpu_facts,memory_cost,types}.h. Forward: cuda::{Arena, VmmReservoir}, draft::Drafter, model::MoeCache, Model, SpillMoe.
+
+- **`enum class ReclaimMode : uint8`** — advisory = 0; strict_floor = 1.
+- **`enum class ReclaimAction : uint8`** — none = 0; clear_reservoir; release_scratch; lend_moe; clear_caches.
+- **`ReclaimStep`** (trivially copyable) — {action = none; size_t deficit_bytes; target_lent_bytes}.
+- **`ReclaimState`** (trivially copyable) — {optional<size_t> free_vram_bytes; size_t need_bytes; reservoir_bytes; bool can_release_scratch; can_clear_caches; can_lend_moe; size_t prev_lent_bytes; ReclaimMode mode = advisory; size_t floor_bytes}.
+- **`next_reclaim_step(state) → ReclaimStep`** (constexpr) — need == 0 → {}; !free_vram → strict_floor → runtime_error("reclaim: cannot verify configured VRAM limit"), иначе {}; required = sat_add(need, floor); deficit = vram::vram_reclaim_deficit_bytes(required, free); deficit == 0 → {}; reservoir > 0 → {clear_reservoir, deficit, 0}; can_release_scratch → {release_scratch, ...}; can_lend_moe → {lend_moe, deficit, sat_add(prev_lent, deficit)}; can_clear_caches → {clear_caches, ...}; strict_floor → runtime_error("reclaim: request exceeds configured VRAM limit"); иначе {none, deficit, 0}.
+- **`should_release_vision_scratch(mode, loan_armed, did_reclaim) → bool`** — dynamic || loan_armed || did_reclaim.
+- **`ReclaimTargets`** — {Stream stream; size_t vram_floor_bytes; ReclaimMode mode = advisory; cuda::VmmReservoir* reservoir; array<cuda::Arena*, 4> scratch_arenas; model::MoeCache* moe_bank; SpillMoe* spill_moe; int* pending_spill_settle_rows; Model* model; draft::Drafter* drafter}.
+- **`class VramLoan`** ([[nodiscard]]) — default ctor; dtor; copy deleted; move noexcept; is_armed/did_reclaim/borrowed_bytes (armed && lent > prev ? lent − prev : 0; test-hook); release; friend reclaim_vram. Приватно: moe_bank_, spill_moe_, stream_, prev_lent_bytes_, lent_bytes_, armed_, did_reclaim_.
+- **`reclaim_vram(targets, need_bytes) → VramLoan`**; **`grow_arena(arena, need_bytes, targets) → VramLoan`** ([[nodiscard]]).
+- **`template <Encoder> class VisionScratchGuard`** — ctor(encoder, stream, release_on_exit = true); dtor → release; copy deleted; release: encoder null → return; stream → drain_reclaim_teardown; if constexpr (requires Encoder::release_scratch()) → encoder_->release_scratch(); encoder_ = null.
+- **`drain_reclaim_teardown(stream)`** (объявление).
+

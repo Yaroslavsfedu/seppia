@@ -399,12 +399,12 @@
 - [x] src/models/common/logprob_capture.h
 - [x] src/models/common/logprob_math.cpp
 - [x] src/models/common/logprob_math.h
-- [ ] src/models/common/model.h
-- [ ] src/models/common/moe_lora.h
-- [ ] src/models/common/probe.h
-- [ ] src/models/common/pruned_head.h
-- [ ] src/models/common/reclaim.cpp
-- [ ] src/models/common/reclaim.h
+- [x] src/models/common/model.h
+- [x] src/models/common/moe_lora.h
+- [x] src/models/common/probe.h
+- [x] src/models/common/pruned_head.h
+- [x] src/models/common/reclaim.cpp
+- [x] src/models/common/reclaim.h
 - [ ] src/models/common/registry.cpp
 - [ ] src/models/common/registry.h
 - [ ] src/models/common/sampler.cpp
