@@ -1089,3 +1089,59 @@ Host-хелперы expert-тиров. `seppia::models`. Зависит от cor
 - **`expert_plane_bytes(stride, slots, unit = 0) → size_t`** (inline) — mul(stride, slots); unit → align_up.
 - **`measure_expert_tier(layer, lru, ram, device_unit, page_bytes) → gpu::TierBytes`** (inline) — CHECK (resident_only || fetch > 0 || ram ∈ [0, experts] || (ram && page)); cost.device_bytes = cache::bytes(experts, lru, fetch); по plane_strides: slab += stride; device = expert_plane_bytes(stride, lru + fetch, device_unit); pinned = expert_plane_bytes(stride, ram, page); device/pinned += ; shared_stage = max(stride); CHECK slab == expert_slab_bytes; ram < experts && page && shared_stage → shared_pinned_stage = nvme_stage_slab_bytes(shared_stage, page).
 
+## src/models/common/expert_tier_plan.cpp (476 строк)
+
+Планировщик expert-тиров: EMA-профиль, swap-кандидаты, persistent profile. `seppia::models`. Зависит от expert_tier_plan.h, core/os.
+
+### Внутреннее (анонимный неймспейс)
+- **`k_profile_magic = {'S','E','P','E','U','P','0','1'}`**; **`k_profile_version = 1`**.
+- **`crc32_ieee(data) → uint32`** — побитовый CRC-32 (полином 0xEDB88320, init/final ~).
+- **`append_u32_le/append_u64_le/append_f32_le(out, v)`** — LE-сериализация в vector<byte>.
+- **`read_u32_le/read_u64_le/read_f32_le(buf, off, out) → bool`** — LE-десериализация с проверкой остатка.
+- **`FileWriteGuard`** — RAII: {tmp_path; FILE* fp; committed}; деструктор: fclose + (не committed → remove tmp); close_file() (fclose != 0 → runtime_error); mark_committed().
+
+### ExpertTierPlanner
+- **ctor(experts_per_layer, model_hash)** — reset.
+- **`reset(experts_per_layer, model_hash)`** — lock; сброс hash/tokens/swap/reclaim; по слоям: count ∈ (0, k_max_profile_experts] иначе invalid_argument; LayerEma{ema_short/ema_long[count] = 0}.
+- **`record_hits(layer, expert_ids, tokens = 1)`** — lock; невалидный layer → return; ds/dl = decay^(tokens == 1 ? 1 : tokens) (pow); ema *= f (весь массив); по id ∈ [0, size): ema_short[id] += 1 − decay_short; ema_long[id] += 1 − decay_long; layer == 0 → total_tokens_ += tokens.
+- **`combined_score(layer, expert) → float`** — lock; 0.65·ema_short + 0.35·ema_long (иначе 0).
+- **`total_tokens()`** — lock.
+- **`select_swaps(layer, is_resident, max_swaps, active_rows = 1) → vector<ExpertSwapCandidate>`** — lock; max ≤ 0/layer невалиден/размер не совпал → пусто; score по каждому expert; cold_res (resident, возраст.) и hot_off (non-resident, убыв.) сортировки (tie → меньший id); limit = min(max_swaps, размеры); по i: delta = hot − cold ≤ 0 → break; иначе candidate{layer, promote = hot, demote = cold, active_rows, score_delta}.
+- **`swap_state()`** — lock; swap_state_.
+- **`try_begin_swap() → bool`** — lock; reclaim активен || state != idle → false; state = usage_in_flight; true.
+- **`advance_swap(expected, next) → bool`** — lock; reclaim || state != expected → false; state = next; true.
+- **`unwind_swap()`** — lock; state = idle.
+- **`begin_vmm_reclaim() → bool`** — lock; уже активен → false; активен; state = idle; true.
+- **`end_vmm_reclaim()`** — lock; false.
+- **`is_vmm_reclaim_active()`** — lock.
+- **`snapshot_profile() → ExpertUsageProfile`** — lock; {model_hash, total_tokens, scores[l][e] = 0.65·short + 0.35·long}.
+- **`apply_profile(profile)`** — lock; hash/layer-count mismatch → invalid_argument; по слоям: размер experts mismatch → invalid_argument; не-finine/negative → invalid_argument; ema_short = ema_long = scores; total_tokens = profile.total_tokens.
+
+### Свободные функции
+- **`bus_by_rows(candidates) → vector<ExpertSwapCandidate>`** — stable_sort: active_rows убыв., score_delta убыв., layerвозр.
+- **`compute_size_class_floor(layers, budget_bytes) → vector<int>`** — slots = 0; classes (map size_class_id → member indices) для max_extra_slots > 0 && slab_bytes > 0; по классам (порядок map): cost = Σ slab_bytes (overflow-проверка); cost ≤ rem → slots = 1, rem −= cost.
+- **`save_usage_profile(path, profile) → bool`** — total_tokens < k_min_profile_tokens (256) → false; scores пусто/> k_max_profile_layers (512) → invalid_argument; payload: magic + version u32 + model_hash u64 + num_layers u32 + total_tokens u64; по строкам: (пусто/> 4096 → invalid_argument); u32 count + f32 LE (не-finine/negative → invalid_argument); crc32_ieee(payload) + u32; tmp = os::unique_temp_path(path); open_file_write (null → runtime_error); FileWriteGuard; fwrite/fflush/sync_file/close_file; atomic_replace(tmp, path); mark_committed; true.
+- **`load_usage_profile(path, expected_model_hash, expected_experts_per_layer) → ExpertUsageProfile`** — read_file; размер < header(8+4+8+4+8) + crc(4) → runtime_error("truncated"); magic mismatch → "bad magic"; stored_crc != crc32(body) → "CRC32 mismatch"; header: version/model_hash/num_layers/total_tokens (corrupt → "corrupt header"); version != 1 → "unsupported version"; model_hash mismatch → "model_hash mismatch"; num_layers ∈ [1, 512] иначе "num_layers out of bounds"; expected sizes mismatch → "layer count mismatch"; по слоям: num_experts u32 (truncated → "truncated layer header"; ∈ [1, 4096] иначе "expert count out of bounds"; expected mismatch → "expert count mismatch on layer N"); need_bytes = num_experts·4 (body остаток → "truncated layer payload"); по значениям: read_f32 + finite + ≥ 0 ("invalid score value"); off != body.size() → "trailing bytes after payload".
+
+## src/models/common/expert_tier_plan.h (102 строки)
+
+Объявления планировщика expert-тиров. `seppia::models`. Только стандартная библиотека.
+
+### Константы/типы
+- **`k_ema_decay_short = 0.9785720620877001`**; **`k_ema_decay_long = 0.9999653432599562`**; **`k_min_profile_tokens = 256`**; **`k_max_profile_layers = 512`**; **`k_max_profile_experts = 4096`**.
+- **`enum class SwapState : uint8`** — idle = 0; usage_in_flight = 1; demote_copy = 2; promote_copy = 3; finalize = 4.
+- **`ExpertSwapCandidate`** — {layer; promote_expert = −1; demote_expert = −1; active_rows; score_delta}.
+- **`SizeClassFloorInput`** — {layer; size_class_id uint16; slab_bytes; max_extra_slots}.
+- **`ExpertUsageProfile`** — {model_hash; total_tokens; vector<vector<float>> scores}.
+
+### ExpertTierPlanner (не копируемый)
+- ctor(); ctor(experts_per_layer, model_hash = 0); default.
+- reset(experts_per_layer, model_hash); record_hits(layer, expert_ids, tokens = 1); combined_score(layer, expert); total_tokens(); select_swaps(layer, is_resident, max_swaps, active_rows = 1); swap_state(); try_begin_swap(); advance_swap(expected, next); unwind_swap(); begin_vmm_reclaim(); end_vmm_reclaim(); is_vmm_reclaim_active(); snapshot_profile(); apply_profile(profile).
+- Приватное: **`LayerEma`** — {vector<float> ema_short; ema_long}; mutable mutex mu_; model_hash_; total_tokens_; vector<LayerEma> layers_; swap_state_; vmm_reclaim_active_.
+
+### Свободные функции
+- `bus_by_rows(candidates) → vector<ExpertSwapCandidate>`.
+- `compute_size_class_floor(layers, budget_bytes) → vector<int>`.
+- `save_usage_profile(path, profile) → bool`.
+- `load_usage_profile(path, expected_model_hash, expected_experts_per_layer = {}) → ExpertUsageProfile`.
+
