@@ -650,3 +650,49 @@ CUDA-ядра DFlash2: grouped conv, fused QKV/KV norm+RoPE, block-attention MMA
 - **`block_attention(q, k_blk, v_blk, k_ring, v_ring, out, block_size, q_heads, kv_heads, head_dim, prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal, stream, split_scratch, split_scratch_bytes)`** — solo-перегрузка → launch_block_attention_checked<false>(..., num_slots = 1).
 - **`block_attention(q, k_blk, v_blk, k_rings_dev, v_rings_dev, out, num_slots, block_size, q_heads, kv_heads, head_dim, prefix_lens_dev, ring_slots, sliding_window, is_causal, stream, split_scratch, split_scratch_bytes)`** — batched-перегрузка → launch_block_attention_checked<true>(..., prefix_len = 0).
 
+## src/models/common/dflash2/kernels/device.cuh (91 строк)
+
+Device-хелперы DFlash2-ядер. `seppia::dflash2::kernels::detail`. Зависит от kernels/common/{convert,pdl}.cuh.
+
+- **`load_dep_u4(const void*) → uint4`** — sm_90+: pdl_load_dep_u4; иначе обычное чтение uint4.
+- **`load_dep_u32(const void*) → uint32`** — sm_90+: asm volatile "ld.global.u32"; иначе cast.
+- **`load_dep_u2(const void*) → uint2`** — sm_90+: asm "ld.global.v2.u32"; иначе cast.
+- **`load_dep_i64(const int64_t*) → int64`** — sm_90+: pdl_load_dep_i64; иначе cast.
+- **`dot_wf8_bf16x8(wf[8], xv uint4, acc float) → float`** — 8 fmaf: bf16_lo/hi_to_f32 по словам xv.x..x.w, умножение на wf[0..7].
+- **`dot_wf4_bf16x4(wf[4], xv uint2, acc float) → float`** — 4 fmaf аналогично.
+- **`i4_byte_to_bf16x2(byte_pair uint32) → uint32`** — упаковка int4-пары в bf16x2: packed = (bp & 0xF) | ((bp & 0xF0) << 12) | 0x43004300; вычитание bias 0x43084308 через __hsub2 → точные bf16 (q − 8) для q ∈ [0, 15].
+- **`apply_neox_rope_pair(x0, x1, pair, pos, neg_2_log_theta_over_d, out0, out1)`** — inv_freq = expf(pair · neg_2_log_theta_over_d); sincos_cody_waite(pos · inv_freq) → s, c; out0 = fmaf(x0, c, −x1·s); out1 = fmaf(x0, s, x1·c) (NEO/X-style RoPE-поворот пары).
+
+## src/models/common/dflash2/kernels/gemv.cu (809 строк)
+
+int4 GEMV/GEMV-SwiGLU ядра DFlash2 + params-ядра. `seppia::dflash2::kernels`. Зависит от dflash2.h, device.cuh, kernels/common/{convert,l2,mma,numerics,pdl}.cuh.
+
+### Внутреннее
+- **`DraftTokenPack`** — {int32 tokens[k_max_block_size]} (передача override-токенов по значению).
+- **`set_params_kernel`** (32 потока) — block_ids[tid] (tid < block_size): a = anchor_dev ? *anchor_dev : anchor_token; вне [0, vocab) → mask_token_id; block_ids[0] = a, остальные = mask. tid == 0: commit_start_pos (если write_commit_pos), prefix_len, rope_pos_offset, temperature, top_k, top_p, seed, draft_count = block_size − 1, tree_temp/depth_decay/max_width/target_nodes/evict_nodes, tree_exhausted = 0, suffix_hint.
+- **`set_commit_pos_kernel`** — tid 0 пишет commit_start_pos.
+- **`override_draft_tokens_kernel`** — draft_tokens[tid] = pack.tokens[tid], confidences = 1.0f (tid < count); draft_count = count.
+- **`quantize_int4_g128_kernel`** (128 потоков, 4 варпа) — warp = группа 128 элементов; amax = warp_reduce_max(|f|); valid = valid_quant_amax(amax); scale f16 = amax/7 (clamp); q = clamp(round(f/s) + 8, 0, 15) (invalid → 8); lo16 = q0 | q1<<4 | q2<<8 | q3<<12; hi16 = shfl_down(lo16, 1); чётные lanes пишут u32 (row·cols/8 + grp·16 + lane/2); lane 0 → scale f16.
+- **`quantize_int4_g32_kernel`** — та же квантизация, но sub-группы по 32: s = lane >> 3, sub = lane & 7; amax по xor-shuffle (4, 2, 1) внутри 8-лейн-подгруппы; вывод: out_qwords[row·cols/8 + sg·16 + t·4 + s]; scales[sg_idx·4 + s].
+- **`int4_g32_mma_accum<SplitK, MBlocks, Evict>`** (device) — для g32-весов (4 scales на 128-группу): load_sg читает uint4 квантов + uint2 scales (ld_stream с L2-политикой; invalid → 0x88888888 = q = 8); конвейер (k_pipe = MBlocks == 1 || SplitK ≤ 4): prefetch следующей группы; по 4 под-группам s: af0/af1 = i4_byte_to_bf16x2 (low/high байты); mma_m16n8k16_bf16(gacc, af0, xv.x, xv.y) и (af1, xv.z, xv.w); acc += gacc · scale (valid_a → acc[0..1], valid_b → acc[2..3]).
+- **`int4_g128_mma_accum<SplitK, MBlocks, Evict>`** (device) — g128-веса: 1 scale на группу; load_grp; k_pipe = MBlocks == 1 || (MBlocks ≤ 3 && SplitK ≤ 4); gacc по MBlocks; acc += gacc · {sa, sb}.
+- **`int4_g32_gemv_bf16_kernel<SplitK, AddToOut, MBlocks, Evict>`** (SplitK·32 потоков) — grid (ceil(rows/16), ceil(m/(MBlocks·8))); r0 = blockIdx.x·16; ra/rb = r0 + g / r0 + g + 8 (valid_a/valid_b < rows); accum → cs[SplitK][8][16] shared; редукция по SplitK; вывод bf16 (AddToOut → read-modify-write).
+- **`int4_gemv_bf16_kernel<SplitK, AddToOut, MBlocks, Evict>`** (launch_bounds SplitK·32, minBlocks (SplitK == 4 && MBlocks == 1) ? 8 : 1) — то же с g128-аккумулятором.
+- **`int4_gemv_swiglu_bf16_kernel<SplitK, MBlocks, IsG32, Evict>`** (2·SplitK·32 потоков) — варпы [0, SplitK) = gate, [SplitK, 2·SplitK) = up (is_up); row_base = up ? inter + r0 : r0; valid по inter; cs[2][SplitK][8][16]; y = sigmoid(g_sum)·u_sum = (g/(1 + exp(−g)))·u; вывод bf16 в out[(m_base + mb·8 + mi)·inter + out_col].
+- **`launch_int4_gemv_split<SplitK, MBlocks, Evict>`** — выбор g32/g128 × AddToOut ядра.
+- **`dispatch_int4_gemv_mb<MBlocks, Evict>`** — grid ((rows + 15)/16, ceil(m/(MBlocks·8))); SplitK: rows ≤ 2560 && num_groups == 16 → 16; rows ≤ 2560 && num_groups ≥ 8 → 8; иначе 4.
+- **`launch_int4_swiglu_split` / `dispatch_int4_swiglu_mb`** — inter = rows/2; grid ((inter + 15)/16, ...); SplitK: inter ≤ 2560 && num_groups ≥ 8 → 8; иначе 4.
+- **`dispatch_int4_gemv/swiglu<Evict>`** — MBlocks по m: ≤ 8 → 1; ≤ 16 → 2; ≤ 24 → 3; иначе 4.
+
+### Публичные функции
+- **`set_params(params_dev, anchor_token, anchor_dev, mask_token_id, block_size, prefix_len, temperature, stream, top_k, top_p, seed, tree_temp, tree_depth_decay, tree_max_width, suffix_hint, rope_pos_offset, vocab_size, tree_target_nodes, tree_evict_nodes)`** — CHECK (params_dev, block_size ∈ [2, k_max_block_size]); set_params_kernel<<<1, 32>>> (write_commit_pos = false); cudaGetLastError.
+- **`set_commit_pos(params_dev, commit_start_pos, stream)`** — CHECK ≥ 0; kernel<<<1, 32>>>.
+- **`set_advance_params(params_dev, anchor_token, anchor_dev, mask_token_id, block_size, commit_start_pos, prefix_len, temperature, stream, top_k, top_p, seed, tree_temp, tree_depth_decay, tree_max_width, suffix_hint, rope_pos_offset, vocab_size, tree_target_nodes, tree_evict_nodes)`** — CHECK commit_start_pos ≥ 0; тот же kernel с write_commit_pos = true.
+- **`supports_int4_gemv(w, m) → bool`** — m ∈ [1, k_max_batch_draft_rows]; формат int4; group_elems ∈ {128, 32}; zeros/row_map null; rows/cols > 0; cols % 128 == 0.
+- **`supports_int4_gemv_swiglu(w, m)`** — supports_int4_gemv && rows % 2 == 0.
+- **`quantize_int4_g128(w_bf16, rows, cols, out_qwords, out_scales_f16, stream)`** — CHECK cols % 128 == 0; grid = ceil(rows·cols/128 / 4); kernel<<<128>>>.
+- **`quantize_int4_g32(...)`** — аналогично.
+- **`int4_gemv_bf16(x, m, w, out, add_to_out, facts, paths, stream)`** — m ≤ 0 → return; CHECK non-null + supports; use_l2 = paths.l2_evict_first && facts.has_l2_evict_first; dispatch_int4_gemv<Evict::first | none>.
+- **`int4_gemv_swiglu_bf16(x, m, w, out, facts, paths, stream)`** — аналогично, dispatch_int4_swiglu.
+- **`override_draft_tokens(params_dev, host_tokens, count, stream)`** — CHECK count ∈ [0, k_max_block_size]; DraftTokenPack по значению; kernel<<<1, 32>>>.
+
