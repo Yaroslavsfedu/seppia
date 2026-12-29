@@ -4627,3 +4627,108 @@ Chat-константы семейства. Зависит от text/chat.h.
 - **copy_logits_to_host(logits_dev, out_host)** — model::copy_logits_to_host(logits_dev, out_host, vocab, stream_).
 - **clear_caches()** — model::clear_runtime_caches(clear_all_graphs, vision_->release_scratch, drafter_, сброс prefill_scratch_hwm_/prefill_measured_kv_len_).
 
+## src/models/qwen35/state.cpp (882 строки)
+
+Состояние модели: batch-пул, KV-страницы, GDN-состояния, слоты, sleep/wake, state-bundle. Зависит от internal.h, core/{bump,check,math,os,perf}.h, cuda/check.h, kernels/attn/gqa_qsa.h, kernels/dense/dense.h, kernels/gdn/gdn.h, kernels/moe/nvfp4_decode.h, models/common/{footprint,vision/layout,reclaim}.h, weights/layout.h, nn/moe.h, seppia/vram.h.
+
+### Анонимный неймспейс
+- k_align = weights::k_align_bytes; k_qwen35_state_magic = 0x51573335; k_qwen35_state_schema_version = 1; k_qwen35_slot_meta_words = 4.
+- **try_resolve_phys_slot(slots, ref)** — active → ref.id ∈ [0, max_slots) ? ref.id : −1. Иначе ref.id ∈ [0, checkpoint_slots); phys = max_slots + ref.id; phys < k_max_total_slots ? phys : −1.
+
+### elastic_kv_args(invalidate_graphs) → ElasticKvArgs
+- is_wddm = facts.is_wddm. retry_floor = has_user_vram_limit ? nullopt : steady_floor_bytes(is_wddm, facts.vram_bytes).
+- ElasticKvArgs{moe_cache, spill_moe, model = invalidate_graphs ? this : null, drafter_, stream, aux_sync_streams, vram_floor_bytes, retry_vram_floor_bytes, is_wddm, log_prefix = "qwen35"}.
+
+### drain_prefill_tok_ring()
+- По i: in_flight[i] && ev → cuda::sync_stage(ev); in_flight = false. prefill_embed_in_flight_ → sync_stage; false. prefill_tok_ring_slot_ = 0.
+
+### kv_page_bytes_total() / measure_slot_state_bytes() / measure_spec_verify_row_bytes()
+- kv_page_bytes_total = num_full_ · layer_kv_bytes(kv_.format, k_kv_page_tokens, model_).total().
+- measure_slot_state_bytes = estimate_slot_state_bytes(model_, kv_.format, slots_.max_pages_per_slot) + Sampler::per_slot_state_bytes(vocab).
+- measure_spec_verify_row_bytes = estimate_spec_verify_row_bytes(model_, kv_.format, num_taps_) + Sampler::per_verify_row_bytes(vocab).
+
+### batch_spec() → BatchSpec
+- has_rec = num_gdn_ > 0 || is_sealed(kv_.format). branch_mode = has_rec ? checkpointed : any_page. page_tokens/min_prefix_align_tokens = k_kv_page_tokens. max_slots = batch_pool_initialized_ ? slots_.max_slots : k_max_active_slots. recommended_max_slots = 32. max_kv_pages/mapped_kv_pages = kv_.*. checkpoint_slots = initialized ? slots_.checkpoint_slots : (has_rec ? k_max_checkpoint_slots : 0). kv_page_bytes = kv_page_bytes_total(). slot_state_bytes = measure_slot_state_bytes().
+- checkpoint_bytes = slot_state_bytes > (sampler_b + bt_b) ? slot_state_bytes − sampler_b − bt_b : 0, где bt_b = max(1, max_pages_per_slot)·4.
+- max_neural_spec_slots = drafter_ ? min(max_slots, drafter_->slot_caps().max_neural_slots) : 0. max_suffix_spec_slots = k_max_active_slots. max_spec_verify_rows = initialized ? fitted_spec_verify_rows_ : k_max_spec_verify_rows. spill_moe → max_neural_spec_slots = min(..., max_slots). spec_verify_row_bytes = measure_spec_verify_row_bytes().
+- initialized && max_slots ≥ 2 && dev_block_tables_ && dev_batch_logits_ && host_prefill_tokens_[0/1] → packed_prefill_cap_tokens = min(prefill_chunk_cap(), prefill_tok_cap_).
+- has_offloaded_experts = memory_plan.has_spilled_experts || moe_cache.is_degraded() || (spill_moe && lent_bytes() > 0). supports_device_drafts = !embed_on_host. supports_batch_trees = device_drafts && (num_gdn_ == 0 || (gdn_hd == 128 && gdn_ck == 4)).
+
+### pruned_unembed_reserve_bytes()
+- !use_pruned_unembed || pruned_head_.ready || !weights_ || !lm_head_.supports_pruned() → 0. return pruned_head_.reserve_bytes(lm_head, vocab).
+
+### measure_fixed_overhead_bytes()
+- base_rows = enable_spec ? k_max_decode_m : 1. layout = plan_fixed_arena(model_, facts, paths, embed_on_host, base_rows, 0, 0, false, sizeof(StepInDev), sizeof(StepOutDev)). sampler_single_logits = align_up(vocab·4, k_align). return sat_add(layout.total_bytes, sampler_single_logits).
+
+### allocate_gdn_stash(max_rows)
+- max_rows = max(max_rows, k_max_decode_m). qkv_dim = (2·k_heads + v_heads)·gdn_hd. sealed = is_sealed(kv_.format).
+- Bump sb. qkv_b = max_rows·qkv_dim·2; ab_b = max_rows·v_heads·2. По bank ∈ {0, 1}, по g < num_gdn_: qkv_off/cin_off = bump_offset(sb, qkv_b); a_off/b_off = bump_offset(sb, ab_b).
+- desc_b = max(1, num_gdn_)·sizeof(CommitLayerArgs); desc_off0/1.
+- gdn_stash_arena_.resize(used_bytes(k_align)). Указатели: gdn_qkv_conv_stash_[bank][g], gdn_conv_in_stash_, gdn_a_stash_, gdn_b_stash_. dev_gdn_commit_descs_[0/1]. gdn_stash_max_rows_ = max_rows.
+- seal_kv_stash_.assign(num_full_, null). sealed && num_full_ > 0 → row_b = 2·kv_heads·head_dim·2; layer_b = align_up(max_rows·row_b); seal_stash_arena_.resize(num_full_·layer_b); указатели по слоям. Иначе seal_stash_arena_ = {}.
+- upload_gdn_commit_descs(stream_).
+
+### upload_gdn_commit_descs(stream)
+- num_gdn_ ≤ 0 || descs null → return. qkv_dim; full_iv.
+- По bank: descs(num_gdn_). По il < num_layers: is_full_layer → continue. g = gdn_layer_slot(il, full_iv). descs[gi] = CommitLayerArgs{qkv_conv = stash[bank][g], conv_in, a, b, a_log = gw.a_log, dt_bias, conv_state = gdn_conv_[bank][gi], rec_state = gdn_rec_[gi], qkv_stride = qkv_dim, ba_stride = v_heads, a_is_neg_exp, conv_slot_stride_elems, rec_slot_stride_elems}. gdn_head_map_ = gw.head_map.
+- cudaMemcpyAsync(descs[bank] ← descs.data(), H2D). sync_setup.
+
+### gqa_commit_target() → spec::GqaCommitTarget
+- {format = kv_.format, num_full_layers, shape{q_heads, kv_heads, head_dim}, kv_k/v/aux = ptrs.data(), k/v_sink/k_win/v_win = sink/win ptrs, seal_kv_stash = sealed ? data() : null, {k,v,aux}_page_stride_bytes, sink/win_slot_stride_bytes}.
+
+### flush_pending_gdn_if_needed(stream)
+- !has_pending() || num_gdn_ ≤ 0 → pending_gdn_.reset(); return.
+- l2_persist_on = paths.l2_persist_state. conv_b = gdn_conv_elems·4.
+- pending_gdn_.flush(stream, solo-lambda, batch-lambda):
+  - **solo**: bu = up.bank & 1; descs null → return. shape = make_gdn_shape(model_, num_gdn_, l2_bytes, gdn_head_map_, 1, l2_persist_on). kernels::gdn::commit_all_layers(shape, descs[bu], num_gdn_, up.commit_dev, 0, stream). (bank & 1) == 1 → по g: D2D gdn_conv_[0][g] ← gdn_conv_[1][g] (conv_b).
+  - **batch**: shape с active_slots = max(1, up.active_count). commit_all_layers_slots(shape, descs[bu], num_gdn_, up.slots_dev, up.accepted_dev, up.bucket_slots, stream, up.commits_dev). (bank & 1) == 1 → по b < bucket_slots: slot_id = up.host_slots[b].slot_id; < 0 → continue; off = slot_id·conv_slot_stride; по g: D2D gdn_conv_[0][g] + off ← gdn_conv_[1][g] + off.
+- dev_step_in_ → cudaMemsetAsync(prev_slot_accepted, prev_slot_commits, &prev_tree_commit, &cur_gdn_bank → 0).
+
+### reset_gdn_slot(slot_id, stream)
+- num_gdn_ ≤ 0 → return. По g: по bank: cudaMemsetAsync(gdn_conv_[bank][g] + slot_id·conv_stride, 0, conv_b). cudaMemsetAsync(gdn_rec_[g] + slot_id·rec_slot_stride, 0, rec_b).
+
+### init_batch_pool(cfg)
+- SEPPIA_CHECK(max_slots ∈ [1, k_max_active_slots]); SEPPIA_CHECK(reserved_kv_pages ≥ 1).
+- clear_all_graphs(). pending_gdn_.init(cfg.max_slots, stream); reset(). pruned_head_.try_init(use_pruned_unembed, lm_head, vocab, facts, stream, vram_floor, "qwen35: pruned unembed skipped (VRAM headroom)").
+- page_tokens = k_kv_page_tokens. bounds = resolve_elastic_ctx_bounds(cfg, page_tokens). reserved_pages/initial_pages = bounds.*. max_ctx = bounds.reserved_ctx_tokens. checkpoint_slots = clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots). total_slots_ = max_slots + checkpoint_slots. kv_vmm_ = cfg.kv_grow && vmm_supported().
+- kv_: page_tokens, num_layers = num_full_, max_ctx, init_mapped_pages = max(1, initial_pages), init_mapped_ctx = min(max_ctx, init_mapped_pages·page_tokens), max_pages = reserved_pages, mapped_pages/ctx = 0, ++generation, k/v/aux_page_bytes = page_b.*.
+- res_k/v/a = reserved_pages · page_b.{k,v,aux}. k/v/aux_ptrs.assign(nf, null); heaps clear; kv_arena_.resize(0).
+- **kv_vmm_ && nf > 0** → k/v_heaps (+ aux при res_a > 0).resize(nf); reserve(res_*); ptrs = base(). kv_.grow_pages(initial_pages, 0, elastic_kv_args(false)).
+- **Иначе nf > 0** → Bump: k_off/v_off/a_off по слоям (res_k/res_v/res_a). kv_arena_.resize(used); memset 0. ptrs = base + offsets. mapped_pages = reserved_pages; mapped_ctx = max_ctx.
+- Иначе → mapped_pages = initial_pages; mapped_ctx = min(max_ctx, initial_pages·page_tokens).
+- sealed → k/v_sink_ptrs/win_ptrs.assign(nf, null). sealed && nf > 0 → sink_b/win_b = align_up(seal_{sink,win}_visit_bytes). sink/win_slot_stride_bytes. Bump по слоям: slots_u·sink_b (k-sink, v-sink), slots_u·win_b (k-win, v-win). seal_arena_.resize; memset 0; ptrs. Иначе seal_arena_ = {}; strides = 0.
+- conv_stride = align_up(gdn_conv_elems, 64); rec_layer_stride = align_up(gdn_rec_elems, 64). gdn_conv_slot_stride_elems_ = conv_stride; gdn_rec_layer_stride_elems_ = rec_layer_stride; gdn_rec_slot_stride_elems_ = ng·rec_layer_stride. gdn_rec_base_ = null. clear_l2_access_window(stream + aux). l2_persist_.reset().
+- ng > 0 → Bump: по bank/g: c_off = bump_offset(gb, slots_u·conv_stride·4). rec_total_b = slots_u·rec_slot_stride·4; rec_base_off. gdn_arena_.resize; memset 0. gdn_conv_[bank][g] = base + c_off. gdn_rec_base_; gdn_rec_[g] = base + g·rec_layer_stride.
+  - per_slot_rec_bytes = rec_slot_stride·4; per_slot_gdn_bytes = per_slot_rec_bytes + ng·conv_stride·4. l2_persist_.configure(PersistBudget{enabled = paths.l2_persist_state, l2_bytes, persisting_l2_max_bytes, access_policy_max_window_bytes}, gdn_rec_base_, per_slot_rec_bytes, per_slot_gdn_bytes, stream, aux_stream_).
+- max_verify_rows = clamp(max({cfg.max_spec_verify_rows, cfg.max_slots, k_max_decode_m}), k_max_decode_m, k_max_step_rows). fitted_spec_verify_rows_ = max_verify_rows. batch_logits_rows_ = step_row_bucket_for(max_verify_rows).
+- fl = plan_fixed_arena(model_, facts, paths, embed_on_host, batch_logits_rows_, cfg.max_slots, reserved_pages, true, sizeof(StepInDev), sizeof(StepOutDev)).
+- fixed_arena_.resize(fl.total_bytes); memset 0. Указатели: dev_step_in_ (off_in), dev_step_out_ (off_out), dev_batch_logits_ (off_logits), dev_final_h_ (off_final_h), dev_embed_stage_ (emb_stage_bytes > 0 ? off_emb_stage : null), dev_block_tables_ (off_bt), dev_batch_slots_ (off_slots), dev_batch_trees_ (off_trees), dev_tree_spec_ (off_tree_spec), dev_gdn_head_counters_ (off_gdn_cnt), router_scratch_/counters (off_r_ws/off_r_cnt), moe_scratch_/counters (off_m_ws/off_m_cnt), dev_topk_ids_ (off_topk_ids), dev_topk_vals_ (off_topk_vals).
+- step_io_.allocate(false, "qwen35: StepIn/StepOut fell back to pageable host memory").
+- drain_prefill_tok_ring(). host_prefill_tokens_ = {null, null}. prefill_tok_cap_ = 0. rope_pos_delta_.fill(0).
+- tok_cap = max(64, max_ctx > 0 ? min(profile.prefill_chunk_tokens, max_ctx) : profile.prefill_chunk_tokens). slot_bytes = align_up(tok_cap·4). try_pin(2·slot_bytes) → prefill_tok_pinned_; host_prefill_tokens_[0/1] = base/base + slot_bytes; prefill_tok_cap_ = tok_cap. Иначе reset + perf::note("unpinned_host", "qwen35: prefill token staging fell back to pageable").
+- sp_draft_b = align_up(4·(1 + k_max_step_rows)); sp_trees_b = align_up(k_max_active_slots·sizeof(TreeSpec)); sp_tmeta_b = align_up(sizeof(TreeDraftMeta)); sp_page_upd_b = align_up(k_max_active_slots·4). spec_io_bytes = сумма. try_pin → spec_io_pinned_; иначе note + PinnedHost::unpinned. host_draft_count_ = base; host_draft_tokens_ = +1; host_batch_trees_ = +sp_draft_b; host_tree_meta_ = +sp_draft_b+sp_trees_b; host_page_updates_ = +...+sp_tmeta_b.
+- slots_.init(max_slots, checkpoint_slots, reserved_pages, dev_block_tables_). identity_pages = iota(0..reserved_pages). По s < max_slots: slots_.set_slot_pages(s, identity_pages, stream).
+- allocate_gdn_stash(batch_logits_rows_). sampler_.init(vocab, slots_.max_slots, batch_logits_rows_, stream, 0.0f, pruned::k_max_batch_rows, k_graph_top_k).
+- num_taps_ > 0 → ensure_taps_capacity(batch_logits_rows_, num_taps_). allocate_scratch(). batch_pool_initialized_ = true. sync_setup.
+
+### Прочее
+- **grow_kv_pages(target, min_target)** — !initialized || !kv_vmm_ → kv_.mapped_pages. return kv_.grow_pages(target, min_target, elastic_kv_args(true)).mapped_pages.
+- **ensure_unpaged_kv_pages(needed_tokens)** — need_pages = ceil_div(max(1, needed), k_kv_page_tokens). ≤ mapped → return. mapped = grow_kv_pages(need_pages). SEPPIA_CHECK(mapped ≥ need_pages) "failed to grow VMM KV pages for unpaged execution".
+- **recover()** — spill_moe → recover(stream_).
+- **shrink_kv_pages(target, release_to_driver)** — аналогично grow, kv_.shrink_pages.
+- **clamp_max_ctx_tokens(n)** — kv_.clamp_max_ctx(n).
+- **reset_state()** — flush_pending_gdn. spill_moe: pending_spill_settle_rows_ > 0 → settle_accepted + сброс; recover(stream). gdn_arena_/seal_arena_ capacity > 0 → memset 0. drain_prefill_tok_ring(). rope_pos_delta_.fill(0). pending_gdn_.reset(). По s < max_slots: sampler_.reset_slot(s, stream).
+- **reset_slot(slot_id)** — !initialized → reset_state(); return. SEPPIA_CHECK(slot_id ∈ [0, max_slots)). model::reset_slot_lifecycle(kv_, slots_, sampler_, slot_id, stream_, flush-lambda, gdn-lambda{reset_gdn_slot(sid, s); rope_pos_delta_[sid] = 0}).
+- **set_slot_pages(slot_id, page_ids)** — SEPPIA_CHECK initialized. slots_.set_slot_pages(slot_id, page_ids, stream_).
+- **set_slot_modifiers(slot_id, sampling, history_tokens)** — !initialized → return. model::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_).
+- **copy_slot(dst, src)** — SEPPIA_CHECK initialized. d_phys/s_phys = slots_.resolve_phys_slot. Равны → return. flush_pending_gdn. bu = cur_bank & 1. ops (reserve num_gdn_·3): по g: по b ∈ {0, 1}: DmaCopy{gdn_conv_[b][g] + d_phys·conv_stride ← gdn_conv_[bu][g] + s_phys·conv_stride, conv_b}; DmaCopy{gdn_rec_[g] + d_phys·rec_stride ← gdn_rec_[g] + s_phys·rec_stride, rec_b}. !ops.empty() → dma_batch_.copy_async(ops, stream). kv_.copy_seal_slot(d_phys, s_phys, stream). rope_pos_delta_[d_phys] = rope_pos_delta_[s_phys].
+- **copy_kv_pages(dst_pages, src_pages)** — SEPPIA_CHECK initialized. kv_.copy_kv_pages(dst_pages, src_pages, stream_).
+- **prepare_transfer(stream, _)** — flush_pending_gdn_if_needed(stream).
+- **describe_state_bundle(page_ids, state_slot, out_bundle) → bool** — out_bundle = {}. SEPPIA_CHECK initialized. phys_slot = state_slot ? resolve_phys_slot : nullopt. plan.segments.reserve(num_full_·3 + num_gdn_·2 + 32). kv_.describe_kv_segments(page_ids, phys_slot, plan). host_mirror_bytes = host_kv_pages_bytes(page_ids). requires_host_visible_sync = host_mirror_bytes > 0. family_magic/schema_version. phys_slot → bank = cur_bank & 1; по g: plan.push(gdn_conv_[bank][g] + phys·conv_stride, conv_b); plan.push(gdn_rec_[g] + phys·rec_stride, rec_b). delta_bits = (uint64)rope_pos_delta_[phys]. slot_metadata = {magic, schema_version, delta lo32, delta hi32}. return !out_bundle.empty().
+- **finalize_unpack(stream, state_slot)** — !state_slot || num_gdn_ ≤ 0 → return. phys = resolve_phys_slot. src_bank = cur_bank & 1; dst_bank = src ^ 1. slot_off = phys·conv_stride. ops по g: DmaCopy{gdn_conv_[dst][g] + slot_off ← gdn_conv_[src][g] + slot_off, conv_b}. dma_batch_.copy_async(ops, stream).
+- **apply_slot_metadata(state_slot, metadata) → bool** — !initialized → false. phys = try_resolve_phys_slot; < 0 → false. has_slot_state = num_gdn_ > 0 || sealed. metadata.empty() → return !has_slot_state. size != 4 → false. metadata[0] != magic || metadata[1] != schema_version → false. delta = lo | (hi << 32). max_ctx = max({cfg_.max_ctx_tokens, cfg_.cap_ctx_tokens, model_.max_position_embeddings, 1}). delta > 0 || delta < −max_ctx → false. rope_pos_delta_[phys] = delta. return true.
+- **sleep_to_ram(ram_floor_bytes)** — !weights_ → false. model::sleep_heap_to_ram(weights_->heap, ram_floor, stream_, flush-lambda, clear_caches-lambda).
+- **wake_from_ram()** — !weights_ → false. model::wake_heap_from_ram(heap, stream_).
+- **kv_memory_stats()** — !initialized → {}. arena_b = kv_vmm_ ? 0 : kv_arena_.capacity. kv_.kv_memory_stats(arena_b, arena_b).
+- **vision_encode_scratch_bytes(images)** — measure_vision_request(images, vision_.get()).
+
