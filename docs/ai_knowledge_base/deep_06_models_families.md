@@ -4483,3 +4483,46 @@ MTP-drafter: генерация draft-токенов (emit_step → input_proj �
 - **kind == hybrid** → steps = resolve_mtp_steps(settings). placeholder_id = ple_image_token_id > 0 ? он : k_image_placeholder_token_id. hcfg = HybridConfig{allow_stochastic_suffix = true, min_t1_suffix_len = k_mtp_suffix_t1_min_len, suffix_max_tokens = max_tokens_explicit ? min(steps, k_suffix_max_tokens) : k_suffix_max_tokens, kind}. hybrid = make_unique<SuffixHybridDrafter<MtpHost>>("Qwen3.5 MTP + Suffix drafter", "seppia.qwen35.hybrid_mtp.v1", hcfg, settings, eff_ctx, placeholder_id, ops, eff_ctx, rt.stream()). hybrid->inner().ops().destroy_self = destroy_fn. backend.release(). raw->bind_host(&hybrid->inner()). return hybrid.
 - Иначе → host = make_unique<MtpHost>(ops, eff_ctx, rt.stream()). host->ops().destroy_self = destroy_fn. backend.release(). raw->bind_host(host.get()). return host.
 
+## src/models/qwen35/probe.h (10 строк)
+
+Объявления семейства: **family() → const Family&** (noexcept); **native_drafter(bundle, model) → draft::Kind**. Зависит от models/common/registry.h.
+
+## src/models/qwen35/probe.cpp (329 строк)
+
+Probe/footprint семейства qwen35. Зависит от probe.h, models/common/vision/probe.h, kernels/dense/dense.h, models/common/{dflash2_config,footprint,probe}.h, models/common/spec/window.h, models/qwen35/{adapters,arch,prompt}.h, seppia/vram.h.
+
+### native_drafter(bundle, cfg) → draft::Kind
+- bundle.gguf() → prefix = "blk.<num_layers>.nextn."; contains(prefix + "eh_proj.weight") && contains(prefix + "enorm.weight") ? mtp : none.
+- Иначе: (contains("mtp.fc.weight") || probe_ct_nvfp4(bundle, "mtp.fc")) && contains("mtp.pre_fc_norm_embedding.weight") && contains("mtp.layers.0.input_layernorm.weight") ? mtp : none.
+
+### Анонимный неймспейс
+- **matches_arch(lower_arch)** — "qwen35" или подстроки: "qwen3_5_moe", "qwen3_5moe", "qwen35moe", "qwen35_moe", "qwen3.5_moe", "qwen3_6_moe", "qwen3_6moe", "qwen36moe".
+- **default_config()** → ModelConfig::qwen35_35b_a3b().
+- **parse_json(view, cfg)** — из text: shared_expert_intermediate_size, full_attention_interval, linear_num_key_heads, linear_num_value_heads, linear_key_head_dim, linear_conv_kernel_dim. hc_count = 1; hc_lowrank = 0; ple_layer_idx = −1; indexer_* = 0. eos_token_id: integer или массив[0] → ple_eos_token_id. ple_image_token_id = json_int(root, "image_token_id", json_int(text, ...)). mtp_layers = json_int(text, "mtp_num_hidden_layers", json_int(text, "num_nextn_predict_layers", cfg.num_nextn_predict_layers)). mtp_layers > 0 || text["mtp"] object → has_mtp = true, max_mtp_depth = max(3, mtp_layers). Иначе mtp_num_hidden_layers && mtp_layers == 0 → has_mtp = false, max_mtp_depth = 0. vocab_padded = vocab_size. has_vision = root["vision_config"] object. finalize_standard_transformer(&view, cfg).
+- **parse_gguf(file, pfx, cfg)** — nextn = gguf_int(file, pfx, "nextn_predict_layers", 0). > 0 → num_layers > nextn → num_layers −= nextn; num_nextn_predict_layers = nextn; has_mtp = true; max_mtp_depth = max(3, nextn). Иначе всё 0/false. shared_inter_size = expert_shared_feed_forward_length; full_attn_interval; gdn_k_heads = ssm.group_count; gdn_v_heads = ssm.time_step_rank; gdn_head_dim = ssm.state_size; gdn_conv_k = ssm.conv_kernel. hc/indexer обнулены. vocab_padded = vocab_size. has_vision = kv_bool("clip.has_vision_encoder") || find("v.patch_embd.weight") != null. finalize_standard_transformer(null, cfg).
+- **estimate_prefill_scratch_bytes(chunk_tokens, hidden_dim)** (constexpr) — act = max(1, chunk)·max(1, hidden)·32. return vram::sat_add(64 MiB, act).
+- **estimate_checkpoint_state_bytes(cfg, kv_fmt)** — k_align = 256. gdn_b = gdn_layer_count·(2·align_up(gdn_conv_elems, 64) + align_up(gdn_rec_elems, 64))·4. full_layers = full_layer_count. seal_b = is_sealed(kv_fmt) ? full_layers·2·(align_up(seal_sink_visit_bytes, 256) + align_up(seal_win_visit_bytes, 256)) : 0. return gdn_b + seal_b.
+- k_qwen35_schema = standard_tensor_schema(native_drafter) (constexpr).
+- **drafter_for_path(path)** — dflash2::is_dflash2_checkpoint(path) ? dflash2 : none.
+- **probe_footprint(in) → ModelFootprint**:
+  - eff = in; eff.config.hidden == 0 → default_config(). eff.ple_path.reset().
+  - select lambda = stacked_projection_layout(tensor, input, bundle, {native_fp8 = true, fold_scratch = k_lora_fold_scratch_bytes}). adapters lambda = open_adapters(bundle, cfg, eff.loras, weight_policy->is_embed_host).
+  - fp = probe_standard_footprint(eff, k_qwen35_schema, null, select, {reload_tied_head = true, native_host_only = true, fold_policy = {...}}, adapters).
+  - eff_prefill_chunk = max_position_embeddings > 0 ? clamp(profile.prefill_chunk_tokens, 64, max(64, max_position_embeddings)) : max(64, profile.prefill_chunk_tokens). min_prefill_chunk = min(eff_prefill_chunk, 2048).
+  - full_prefill_bytes = estimate_prefill_scratch_bytes(eff_prefill_chunk, hidden). minimum = max(fp.prefill.minimum_bytes, estimate(min_prefill_chunk, hidden)). fp.prefill = {minimum, max(minimum, full_prefill_bytes)}.
+  - fp.kv_backing = vmm_when_growing. gdn_ckpt_bytes = gdn_layer_count·(2·align_up(conv, 64) + align_up(rec, 64))·4. seal_verify_extra = full_layers·2·kv_heads·head_dim·2.
+  - finalize_family_footprint(fp, FamilyFootprintSpec{kv_layout = gqa_qsa, supported_kv_mask = k_gqa_kv_mask, prefer_default_kv = true, full_layers, page_tokens = k_kv_page_tokens, family_checkpoint_bytes = gdn_ckpt_bytes, family_has_checkpoints = gdn_layer_count > 0, family_verify_row_bytes = estimate_spec_verify_row_bytes(cfg, bf16, fp.drafter.tap_count), seal_verify_row_extra_bytes, vmm_grow_chunk_bytes = 2 MiB, min_prefill_chunk_tokens}, eff).
+  - probe_kv_fmt = supports_kv_format(profile.precision.kv) ? он : fp.default_kv_format.
+  - cfg.has_mtp && in.has_drafter && fp.drafter.native == mtp → page_toks; mtp_pb = layer_kv_bytes(probe_kv_fmt, page_toks, cfg); mtp_page_bytes = k + v + aux; pending_h_bytes = max(1, hidden)·2. mtp_plan = plan_mtp_footprint(MtpFootprintSpec{fitted_ctx_tokens = max(16, max_position_embeddings), min_ctx_tokens = 16, page_tokens, bytes_per_page = mtp_page_bytes, fixed_extra_slot_bytes = pending_h_bytes, page_table_entry_bytes = 4, requested_slots = k_mtp_max_neural_slots, usable_vram_bytes = facts.vram_bytes / 4, total_vram_bytes}). fp.drafter.max_neural_slots/neural_slot_bytes = mtp_plan.*.
+  - embed_on_host = weight_policy && is_embed_host. fixed = plan_fixed_arena(cfg, facts, paths, embed_on_host, k_max_step_rows, 0, 0, false). sampler_single_logits = align_up(max(0, vocab)·4, k_align). decode_base = sat_add(max(128 MiB, max(1, hidden)·16384), dense::q8_workspace_bytes()). fp.decode_scratch_bytes = max(fp.decode_scratch_bytes, sat_add(decode_base, sat_add(fixed.total_bytes, sampler_single_logits))).
+  - return fp.
+
+### Публичные estimate-*
+- **estimate_slot_state_bytes(cfg, kv_fmt, max_pages_per_slot)** — bt_b = max(1, max_pages_per_slot)·4. return estimate_checkpoint_state_bytes + bt_b.
+- **estimate_spec_verify_row_bytes(cfg, kv_fmt, num_taps)** — k/v_heads/gdn_hd с fallback; qkv_dim = (2·k_heads + v_heads)·gdn_hd. gdn_row = 2·gdn_layers·(2·qkv_dim + 2·v_heads)·2. seal_row = is_sealed ? full_layers·2·kv_heads·head_dim·2 : 0. logits_row = max(0, vocab)·4. taps_row = num_taps > 0 ? num_taps·max(1, hidden)·2 : 0. return сумма.
+
+### family() → const Family& (static constexpr)
+- id = ArchFamily::qwen35; name = "qwen35"; matches_arch/default_config/parse_json/parse_gguf/chat_dialect/probe_footprint.
+- caps: has_runtime, supports_lora, supports_logprobs = true; default_drafter = hybrid; default_drafter_requires_mtp = true; supported_kv_mask = k_gqa_kv_mask; supported_drafter_mask = drafter_mask(none, mtp, dflash2, suffix, hybrid); supports_native_hybrid = true; supports_peer_vram_experts = false; supports_ablation = false; supports_vision_resident = true; max_verify_nodes = 16; batch = {max_slots = 64, recommended_max_slots = 32, checkpoint_slots = models::k_max_checkpoint_slots, max_spec_verify_rows = k_max_step_rows}.
+- drafter_for_path; probe_vision = vision::probe_merger.
+
