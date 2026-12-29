@@ -4142,3 +4142,65 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
 - **void close() noexcept** — thread to_join; bool is_closer = false. lock_guard(watchdog_mu_): !stop_watchdog_ → stop_watchdog_ = true; is_closer = true; to_join = move(watchdog_thread_). !is_closer → unique_lock(router_mu_); router_cv_->wait(lk, closed_); return. watchdog_cv_.notify_all(); to_join.joinable() → join. unique_lock(router_mu_): draining_ = true; closing_ = true; drain_abort_.store(true, release); wake_all_slot_drains_locked(); router_cv_->notify_all(); ops_cv_.wait(lk, in_flight_ops_ == 0). По i < catalog_.size(): slot = catalog_[i]; h = move(slot->handle); slot->parked_bytes = 0; slot->state = unloaded. slot → unique_lock(slot->mu); slot->drain_cv.wait(slk, read_refs == 0). h → sc = h->scheduler; sc → try sc->close() catch(...). h->engine && !h->engine->is_parked() → try flush_kv_to_disk() catch(...). sc.reset(); h.reset(). lock_guard(router_mu_): card_owner_.clear(); ram_park_reserved_bytes_ = 0; parked_total_bytes_.store(0, release); closed_ = true; wake_all_slot_drains_locked(). router_cv_->notify_all().
 - **size_t mem_avail_bytes() const noexcept** — opts_.mem_avail_fn → try return mem_avail_fn() catch → 0. Иначе os::host_mem_info().effective_available_bytes().
 - **void watchdog_loop()** — try: unique_lock(watchdog_mu_); interval = milliseconds(max(5, park_monitor_interval_ms)). Цикл while !stop_watchdog_: watchdog_cv_.wait_for(wlk, interval, stop_watchdog_); stop → break. wlk.unlock(). Цикл while parked_total_bytes_.load(acquire) > 0 && mem_avail_bytes() < ram_floor_bytes: lock_guard(watchdog_mu_): stop_watchdog_ → break. OpScope op_scope(*this, true); !op_scope → break. oldest; evicted_handle; pb = 0. lock_guard(router_mu_): по catalog_: state == parked → oldest = min last_used_tick. oldest → pb = parked_bytes; evicted_handle = move(handle); state = draining. !oldest → break. close_handle_outside_lock(evicted_handle). lock_guard(router_mu_): free_parked_bytes_locked(pb); parked_bytes = 0; state = unloaded. router_cv_->notify_all(). wlk.lock(). catch exception → log::error(\"ModelRouter watchdog error: \" + what). catch(...) → log::error(\"ModelRouter watchdog error: unknown exception\").
+
+## src/serve/router.h (336 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от core/os.h, core/string_map.h, engine/scheduler.h, seppia/engine.h, text/{chat,grammar}.h.
+
+### Константы и хелперы
+- **constexpr double k_max_router_timeout_s = 86400.0**.
+- **inline Clock::duration clamp_timeout_duration(double seconds)** — !isfinite || ≤ 0 → duration::zero(). clamped = min(seconds, k_max_router_timeout_s). us = int64(clamped * 1e6). return duration_cast<Clock::duration>(microseconds(us)).
+
+### enum class ModelPhase : uint8
+- {unloaded, loading, ready, draining, parked}.
+- **constexpr string_view name_of(ModelPhase)** — \"unloaded\"/\"loading\"/\"ready\"/\"draining\"/\"parked\"; default \"unknown\".
+
+### enum class RouterError : uint8
+- {none, unknown_model, queue_full, queue_timeout, server_draining, load_failed, busy, unsupported}.
+
+### struct RouterStatus
+- {RouterError error = none; string detail}. bool ok() → error == none.
+
+### struct ModelSpec
+- {string id; Options engine_options{}; vector<int> device_indices{0}; int max_model_len = 0; Sampling sampling_defaults{}; string chat_template_override}.
+
+### struct RouterOptions
+- {int max_loaded_models = 1; int max_queue_per_model = 64; double queue_timeout_s = 60.0; size_t ram_park_budget_bytes = 0; size_t ram_floor_bytes = 8 GiB; int park_monitor_interval_ms = 2000; function<size_t()> mem_avail_fn}.
+
+### struct LoadedModel / using ModelLoaderFn
+- LoadedModel {unique_ptr<Engine> engine; text::ChatFormat fmt}. ModelLoaderFn = function<LoadedModel(const ModelSpec&)>.
+
+### struct ModelHandle
+- ctor(model_id, devices, max_len, created, sampling, engine, fmt, max_queue, model_hash = 0, edit_hash = 0); ~ModelHandle(); copy deleted.
+- Поля: model_id; device_indices; max_model_len; created; sampling_defaults; model_hash; edit_hash; unique_ptr<Engine> engine; text::ChatFormat fmt; text::GrammarCache grammar; shared_ptr<Scheduler> scheduler.
+
+### class ModelPin
+- default ctor; ctor(shared_ptr<ModelSlot>, shared_ptr<ModelHandle>); ~ModelPin(); copy deleted; move ctor/assign.
+- operator bool → handle_ != null. get() → handle_.get(). operator*/-> . release().
+- Приватно: slot_; handle_.
+
+### class SlotPin
+- default ctor; ctor(slot, handle, scheduler); ~SlotPin(); copy deleted; move.
+- operator bool → handle_ != null. handle() → const ref shared_ptr<ModelHandle>. scheduler() → const ref shared_ptr<Scheduler>. release().
+- Приватно: friend class ModelRouter; static SlotPin pin_locked(slot, ready_only, router_closing) noexcept. Поля: slot_; handle_; scheduler_.
+
+### struct ModelAcquire
+- {ModelPin pin; RouterStatus status}.
+
+### struct ModelSnapshot
+- {string id; ModelPhase phase = unloaded; vector<int> device_indices; int max_model_len = 0; int64_t created = 0; Sampling sampling_defaults{}; bool has_vision = false; bool is_healthy = true; image::GridSpec vision_grid{}; int active_pins = 0; size_t parked_bytes = 0; SchedulerStats queue{}; optional<LiveStats> live}.
+
+### void validate_router_options(specs, opts, supports_vmm_park = os::supports_vmm_ram_parking())
+
+### class ModelRouter
+- **public**: ctor(vector<ModelSpec>, RouterOptions = {}, ModelLoaderFn = {}); ~ModelRouter() noexcept; copy deleted.
+  - adopt_loaded(id, unique_ptr<Engine>, ChatFormat).
+  - ModelAcquire acquire(id, CancelToken = {}); ModelAcquire try_acquire_ready(id); SlotPin pin_slot(id, ready_only = true) const noexcept.
+  - bool is_ready(id) const noexcept; bool has_model(id) const noexcept; size_t catalog_size() const noexcept; string default_model_id() const; vector<ModelSnapshot> list() const; optional<ModelSnapshot> find(id) const; optional<MemoryMap> memory_map(id) const.
+  - RouterStatus load(id, cancel = {}); unload(id, cancel = {}, timeout_s = nullopt); sleep(id, cancel = {}, timeout_s = nullopt); wake(id, cancel = {}); clear_caches(id = {}, mask = TierMask::all, cancel = {}, timeout_s = nullopt); force_park_caches(id = {}, parked_out = null, cancel = {}, timeout_s = nullopt); reload_with_loras(id, loras, cancel = {}, timeout_s = nullopt); mutate_loras(id, mutator, cancel = {}, timeout_s = nullopt); vector<LoraAdapterSpec> configured_loras(id) const.
+  - bool cancel_request(id, reason = CancelReason::admin_cancel); void cancel_all_requests(reason = CancelReason::shutdown) noexcept; vector<JobSnapshot> in_flight_requests() const.
+  - void set_max_queue(int) noexcept; int max_queue() const noexcept (acquire load); int active_max_batch() const noexcept; int effective_max_batch() const noexcept; bool set_max_batch_limit(int) noexcept.
+  - int ready_count() const noexcept; bool has_unhealthy_model() const noexcept; bool all_models_failed() const noexcept; size_t parked_bytes() const noexcept (acquire load parked_total_bytes_).
+  - void start_drain() noexcept; void close() noexcept.
+- **private**: struct PendingSwapScope; struct OpScope. find_slot_locked(id); pin_all_slots(ready_only); try_reserve_ram_park_locked(vram_bytes, avail_bytes); unreserve_ram_park_locked(bytes); commit_parked_slot(slot, handle&, vram_bytes, reserved); free_parked_bytes_locked(bytes); complete_unload(slot, handle&, reserved_bytes = 0); detach_drained_handle(slot, cancel, timeout_s, abort_on_drain, next_state, handle_out); make_handle(spec, created, engine, fmt) const; has_conflicting_pending_swap_locked(slot) const; active_resident_count_locked() const; cards_busy_locked(devices, self_id) const; plan_victims_locked(target, victims_out); wait_slot_drained(slot, cancel = {}, timeout_s = nullopt); evict_or_park_victim(victim, force_unload, cancel = {}, timeout_s = nullopt); wake_all_slot_drains_locked(); watchdog_loop(); mem_avail_bytes() const; for_each_ready_handle(id, fn, cancel = {}, timeout_s = nullopt); reload_with_loras_serialized(slot, loras, cancel = {}, timeout_s = nullopt); apply_max_batch_override(Engine&) const.
+- Поля: opts_; factory_; bool supports_vmm_park_ = false; mutable mutex router_mu_; shared_ptr<condition_variable> router_cv_; condition_variable ops_cv_; vector<shared_ptr<ModelSlot>> catalog_; StringMap<shared_ptr<ModelSlot>> by_id_; unordered_map<int, string> card_owner_; unordered_map<string, int> pending_swaps_; uint64 lru_clock_ = 0; size_t ram_park_reserved_bytes_ = 0; atomic<int> max_queue_{64}; atomic<int> max_batch_override_{0}; atomic<size_t> parked_total_bytes_{0}; atomic<bool> drain_abort_{false}; int in_flight_ops_ = 0; bool draining_/closing_/closed_ = false; mutex watchdog_mu_; condition_variable watchdog_cv_; bool stop_watchdog_ = false; thread watchdog_thread_.
