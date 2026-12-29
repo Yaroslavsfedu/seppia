@@ -273,9 +273,9 @@
 - [x] src/kernels/gdn/norm_gated.cu
 - [x] src/kernels/gdn/prefill.cu
 - [x] src/kernels/gdn/recurrent.cu
-- [ ] src/kernels/gdn/slots_commit.cu
-- [ ] src/kernels/gdn/slots.cu
-- [ ] src/kernels/gdn/tree_plan.h
+- [x] src/kernels/gdn/slots_commit.cu
+- [x] src/kernels/gdn/slots.cu
+- [x] src/kernels/gdn/tree_plan.h
 - [ ] src/kernels/head/bitmask.cu
 - [ ] src/kernels/head/head_device.cuh
 - [ ] src/kernels/head/head.h
