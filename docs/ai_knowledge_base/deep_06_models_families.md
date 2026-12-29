@@ -4236,3 +4236,66 @@ Forward-путь Qwen3.5: GDN-линейный слой, full-attn слой, MoE
 ### Model::ensure_prefill_scratch(chunk_tokens, max_kv_len)
 - cap = max(1, chunk_tokens). cap ≤ hwm && max_kv_len ≤ prefill_measured_kv_len_ && capacity > 0 → return. eff_cap = max(cap, hwm); eff_kv = max(max_kv_len, prefill_measured_kv_len_). need = 4096. По g ∈ prefill_measure_grid(eff_cap): need = max(need, measure_prefill_scratch_bytes(g, eff_kv)). capacity < need → resize(need, stream); cap_bytes = need. hwm = eff_cap; prefill_measured_kv_len_ = eff_kv.
 
+## src/models/qwen35/internal.h (571 строк)
+
+Внутренний интерфейс Model Qwen3.5. Зависит от cuda/{arena,dma,heap,l2_window,buffer,stream,vmm}.h, core/perf.h, kernels/attn/gqa_qsa.h, kernels/dense/dense.h, kernels/gdn/gdn.h, kernels/head/{head,pruned_unembed}.h, kernels/moe/{cache,moe}.h, models/common/{graph,hybrid,kv_lifecycle,model,pruned_head,sampler,spec/pending_commits,spec/policy,spec/verify,spill_moe,step_graph,vision/vit_merger}.h, models/qwen35/{arch,probe}.h, nn/{ctx,embedding,head,linear}.h, seppia/{draft,kv,model_config,weights,weights_policy}.h.
+
+### Константы и хелперы
+- k_max_checkpoint_slots = models::k_max_checkpoint_slots; k_qwen35_max_tree_nodes = 8; k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots; k_evict_tree_m = DraftCostModel::k_evict_tree_rows; k_step_graph_cache_cap = 256.
+- **k_step_row_buckets** = array<uint8, 19>{1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128}. static_assert(back == k_max_step_rows).
+- **step_row_bucket_for(rows) → uint8** — ≤ 1 → 1; ≤ k_max_decode_m → rows; ≤ 12 → 12; ≤ 16 → 16; ≤ 20 → 20; ≤ 24 → 24; ≤ 32 → 32; ≤ 48 → 48; ≤ 64 → 64; ≤ 80 → 80; ≤ 96 → 96; ≤ 112 → 112; иначе 128.
+- Флаги шага: k_step_flag_paged = 1; k_step_flag_cvec_steer = 2; k_step_flag_batch_tree = 4; k_step_flag_draft_ctx_proj = 8; k_step_flag_solo_tree = 16; k_step_flag_prefill_last = 32.
+- **has_step_flag(k, bit)** — (k.flags & bit) != 0.
+
+### Структуры
+- **StepInDev** (trivially_copyable, !polymorphic) — {int32 tokens[128]; int64 pos[2]; int32 cur_gdn_bank = 0; int32 active_rows = 1; int32 active_slots = 1; int32 prev_slot_offsets[k_max_active_slots]; int32 prev_slot_accepted[...]; kernels::SlotTreeCommit prev_slot_commits[...]; kernels::TreeCommit prev_tree_commit; hybrid_ops::SoloStepArgs solo_args; const int32* dev_draft_tokens = null; const kernels::TreeSpec* dev_draft_slot_trees = null; int32 dev_draft_stride = 0; int8 draft_src_idx[k_max_active_slots]; int64 slot_rope_deltas[k_max_active_slots]}.
+- **StepOutDev** — {int32 argmax_tokens[128]; hybrid_ops::SoloStepOut solo_out; kernels::TreeCommit tree_commit}.
+- **PrefillSlotSlice** — {int32 slot_id = 0; int offset = 0; int tokens = 0; int start_pos = 0; const int32* block_table = null}.
+- **BatchStepSlots** — {const kernels::SlotInput* slots_dev = null; int bucket_slots = 0; const kernels::TreeSpec* slot_trees_dev = null; const int64* slot_rope_deltas_dev = null}.
+- **GdnWeights** — {Dense qkv/z/qkv_z/b/a/ba/out; const float* conv_w/a_log/dt_bias/norm_w = null; bool qkv_z_has_ba = false; bool a_is_neg_exp = false; kernels::gdn::HeadMap head_map = grouped}.
+- **FullAttnWeights** — {Dense qkv/q/k/v/o; const float* q_norm/k_norm = null; has_fused_qkv() = qkv.data != null}.
+- **MoeWeights** — {const bf16* router_w = null; weights::Expert experts; kernels::moe::ExpertLora expert_lora; Dense shared_gate/shared_up/shared_down/shared_gate_inp; kernels::moe::cache::Table cache; int spill_index = −1}.
+- **LayerWeights** — {int idx = 0; bool full_attn = false; const float* input_norm/post_norm = null; GdnWeights gdn; FullAttnWeights attn; MoeWeights moe}.
+- **Weights** — {cuda::Heap heap; MappedHost embed_mapped; PinnedHost embed_pinned; bool embed_on_host = false; vector<PinnedHost> moe_pinned; unique_ptr<SpillMoe> spill_moe; model::MoeCache moe_cache; int moe_host_layers = 0; Dense embed; const float* final_norm = null; Dense lm_head; vector<LayerWeights> layers; weights::Policy resolved_policy; bool has_mtp_tensors = false; uint64 hash = 0}.
+- **make_gdn_shape(model, num_gdn_layers, l2_bytes, head_map, active_slots = 1, l2_persist_enabled = true) → kernels::gdn::Shape** (inline noexcept) — k_heads/v_heads/head_dim/conv_k с fallback-константами; rms_eps; head_map; gate_act = silu. slots_u = max(1, active_slots). per_slot_bytes = num_gdn·(recurrent_state_elems + conv_state_elems)·4. persist_state_l2 = l2_persist_enabled && l2_bytes > 0 && slots_u·per_slot_bytes·10 ≤ l2_bytes·9.
+- **load_weights(cfg, model, stream) → unique_ptr<Weights>** — объявление.
+
+### class Model (internal.h) — public
+- **Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)**; **~Model() noexcept override**. Копирование/присваивание удалены.
+- **config()** → model_. **facts()** → cfg_.facts. **paths()** → cfg_.profile.precision.paths. **stream()** → stream_.get(). **edit_plan()** → edit_plan_. **resolved_policy()** → weights_->resolved_policy. **model_hash()** → weights_->hash.
+- **family_name()** → "qwen35". **default_model_id()** → "qwen3.6-35b-a3b". **family_caps()** → family().caps.
+- **vocab_size()** / **logits_row_stride()** → model_.vocab_size. **max_ctx_tokens()** → kv_.max_ctx. **kv_format()** → kv_.format. **kv_bytes_for(ctx)** → total_kv_bytes(kv_.format, ctx, model_).
+- **has_vision()** → vision_ != null. **pruned_unembed_active()** → pruned_head_.ready. **vision_grid()** → GridSpec{tile_px = vision_kernels::k_tile_px}. **vision_encode_scratch_bytes(images)** — объём scratch для vision-энкодера.
+- **has_drafter()** → drafter_ != null. **has_native_mtp()**. **has_width(m)** → m ∈ [1, k_max_decode_m]. **verify_widths()** → verify_widths_.
+- **shared_drafter_weights()** → draft::SharedWeights. **make_native_drafter(kind, settings, max_ctx_tokens)** → unique_ptr<Drafter>. **bind_drafter(drafter)**.
+- **batch_spec()** → BatchSpec. **working_arenas()** → arena_backings(decode_scratch_, prefill_scratch_, fixed_arena_).
+- **init_batch_pool(cfg)** — инициализация batch-пула слотов. **warm_batch_graphs(slot_buckets, verify_row_buckets, vram_floor_bytes)** — прогрев графов.
+- **grow_kv_pages(target_pages, min_target_pages) → int** / **shrink_kv_pages(target_pages, release_to_driver) → int** / **clamp_max_ctx_tokens(new_max_ctx_tokens)**.
+- **reset_state()** / **reset_slot(slot_id)** / **recover()** / **set_slot_pages(slot_id, page_ids)** / **set_slot_modifiers(slot_id, sampling, history_tokens)** / **copy_slot(dst, src)** / **copy_kv_pages(dst_pages, src_pages)**.
+- **sample_slot_logits(slot_id, sampling, bitmask_host, bitmask_stride_words) → SlotSampleResult** / **sample_logits_row(slot_id, logits_dev, logits_stride_elems, row_idx, sampling, bitmask_host, bitmask_stride_words)**.
+- **step_batch(req) → BatchResult** / **prepare_transfer(stream, state_slot)** / **describe_state_bundle(page_ids, state_slot, out_bundle) → bool** / **finalize_unpack(stream, state_slot)** / **apply_slot_metadata(state_slot, metadata) → bool**.
+- **set_inputs(tokens, position)** / **run_step(m) → const float*** / **run_step_eager(m)** / **run_greedy_step1()** / **decode_logits(token, position) → const float***.
+- **prefill(req, drafter) → PrefillResult** / **prefill_batch(reqs, drafter) → vector<PrefillResult>**.
+- **supports_paged_solo_spec() → true**.
+- **run_spec_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids, drafter, on_tokens, cancel, prompt_ids, hook) → SpecStats**.
+- **copy_logits_to_host(logits_dev, out_host)**.
+- **can_sleep_to_ram()** → weights_ && weights_->heap.can_park_to_host(). **sleep_to_ram(ram_floor_bytes) → bool** / **wake_from_ram() → bool**.
+- **clear_caches()** / **invalidate_graphs()** = clear_all_graphs(). **kv_memory_stats() → KvMemoryStats** / **spill_stats() → SpillStats**.
+- **bind_expert_dispatch(direct, trim_inactive)** → step_graphs_.bind_experts(direct, stream_.get(), trim_inactive). **expert_cache()** → &weights_->moe_cache. **elastic_cache_state()** → model::summarize_elastic_cache_state(moe_cache, spill_moe.get()). **effective_prefill_chunk_tokens()** → prefill_chunk_cap().
+- **weights()** → *weights_. **runtime_config()** → cfg_. **final_hidden_dev()** → dev_final_h_. **pruned_head()**. **q8_workspace()**. **rope_pos_delta()** → rope_pos_delta_.
+- **run_dense_proj(c, x, w, out, x_q8_ready, q8_slot)** / **run_moe_block(c, mw, x, h, next_norm_w, next_norm_out, is_prefill, active_rows_dev, want_next_q8, next_q8_ready, cvec_dir)**.
+
+### class Model (internal.h) — private
+- Методы: **kv_page_bytes_total()**, **measure_slot_state_bytes()**, **measure_spec_verify_row_bytes()**, **pruned_unembed_reserve_bytes()**, **measure_fixed_overhead_bytes()**, **prefill_chunk_cap()**, **can_overlap_draft_ctx_proj(rows)**, **current_step_flags(paged, draft_ctx_proj)**, **make_step_key(bucket_rows, bucket_slots, head_kind, step_kind, flags)**, **elastic_kv_args(invalidate_graphs)**, **clear_all_graphs()**, **set_l2_window_suspended(suspend)**, **drain_prefill_tok_ring()**, **reset_gdn_slot(slot_id, stream)**, **allocate_gdn_stash(max_rows)**, **upload_gdn_commit_descs(stream)**, **measure_decode_scratch_bytes(max_rows)**, **ensure_decode_scratch()**, **measure_prefill_scratch_bytes(chunk_tokens, max_kv_len)**, **allocate_scratch()**, **ensure_prefill_scratch(chunk_tokens, max_kv_len)**, **ensure_taps_capacity(rows, slots)**, **ensure_pool_initialized()**, **ensure_unpaged_kv_pages(needed_tokens)**, **stage_embed_if_host(tokens, stream)**, **flush_pending_gdn_if_needed(stream)**, **gqa_commit_target()**, **step_solo_linear_t1(req) → BatchResult**, **arm_batch_gdn_commits(plan, result, next_gdn_bank, stream)**, **spec_verify_caps(s, has_modifiers)**, **reset_spec_session_state(d)**, **spec_prefill_forced(feed_tokens, pos0, record_taps, wants_logits, c, d)**, **spec_verify_step(req, drafter) → VerifyStepOutcome**, **spec_commit_or_rollback(sc)**, **run_step_graph(key, allow_graph, bs, sample_req) → GraphCaptureResult**, **run_linear_layer(c, lw, gdn_idx, x_norm, h, post_norm_out, is_prefill, bs, is_solo_deferred, solo_tree_spec, x_q8_ready, post_q8_ready, pf_slices)**, **run_full_attn_layer(c, lw, full_idx, x_norm, h, post_norm_out, is_prefill, pos0, pos_dev, kv_len, block_table, bs, solo_tree_spec, mrope_thw_dev, x_q8_ready, post_q8_ready, pf_slices)**, **forward_step(c, key, bs)**, **run_prefill_chunk(tokens, slices, vision_embeds_dev, vision_dst_rows, mrope_thw_dev, wants_logits, record_taps, active_drafter)**.
+- Поля-конфиг: cfg_, model_, edit_plan_, stream_ (OwnedStream), weights_ (unique_ptr<Weights>), vision_ (unique_ptr<VitMergerEncoder>), drafter_, lm_head_ (nn::LmHead).
+- Пул/пул-состояние: kv_ (model::PagedKv), slots_ (model::KvSlots), step_io_ (model::StepIo<StepInDev, StepOutDev>), pruned_head_, sampler_ (models::Sampler), step_graphs_ (model::StepGraphCache<monostate, 2·k_step_graph_cache_cap> = 512).
+- Счётчики/флаги: num_full_, num_gdn_, kv_vmm_, batch_pool_initialized_, total_slots_ = 1, fitted_spec_verify_rows_, batch_logits_rows_, device_index_, lora_hash_, edit_plan_hash_, wants_final_h_, graphs_enabled_ = true, last_input_pos_, last_input_tokens_[k_max_step_rows], num_taps_, tap_slot_, verify_widths_.
+- Арены/буферы: kv_arena_, seal_arena_, seal_stash_arena_, seal_kv_stash_, gdn_arena_, gdn_stash_arena_, fixed_arena_, q8_workspace_, taps_arena_, dev_taps_, taps_capacity_rows_/slots_, mrope_arena_, decode_scratch_, prefill_scratch_, prefill_scratch_cap_bytes_, prefill_chunk_cap_, prefill_scratch_hwm_, prefill_measured_kv_len_.
+- GDN-состояние: gdn_conv_slot_stride_elems_, gdn_rec_layer_stride_elems_, gdn_rec_slot_stride_elems_, gdn_conv_[2] (vector<float*>), gdn_rec_base_, gdn_rec_, gdn_stash_max_rows_, gdn_qkv_conv_stash_[2], gdn_conv_in_stash_[2], gdn_a_stash_[2], gdn_b_stash_[2], dev_gdn_commit_descs_[2], pending_gdn_ (spec::PendingCommits), gdn_head_map_.
+- Device-буферы шага: dev_step_in_, dev_step_out_, dev_batch_logits_, dev_final_h_, dev_embed_stage_, dev_block_tables_, dev_batch_slots_, dev_batch_trees_, dev_tree_spec_, dev_gdn_head_counters_, dev_topk_ids_, dev_topk_vals_.
+- MoE scratch: router_scratch_/router_scratch_bytes_/router_counters_/router_counter_bytes_, moe_scratch_/moe_scratch_bytes_/moe_counters_/moe_counter_bytes_.
+- Prefill-пингины: prefill_tok_pinned_, host_prefill_tokens_[2], ev_prefill_tok_done_[2], prefill_tok_in_flight_[2], prefill_tok_ring_slot_, prefill_tok_cap_; prefill_embed_pinned_, ev_prefill_embed_done_, prefill_embed_in_flight_, prefill_embed_cap_bytes_.
+- Spec-состояние: spec_io_pinned_, host_draft_count_, host_draft_tokens_, host_batch_trees_, host_tree_meta_, host_page_updates_, host_spec_bitmask_, rope_pos_delta_[k_max_total_slots], solo_linear_token_/solo_linear_accepted_/solo_linear_error_, active_spec_drafter_, spec_last_taps_dev_, spec_last_ctx_preproj_rows_, spec_last_next_gdn_bank_, spec_last_batch_armed_rows_, spec_last_used_deferred_, spec_last_step_committed_modifiers_, spec_tree_meta_queued_, spec_has_before_round_hook_.
+- Стримы/события: aux_stream_, fork_event_, join_event_, draft_bg_stream_, draft_fork_event_, draft_join_event_, aux_sync_streams_[1], dma_batch_ (cuda::DmaBatch), l2_persist_ (l2::Persist).
+- Spill: active_spill_prefill_ (SpillMoe::PrefillGuard*), pending_spill_settle_rows_, solo_draft_policy_ (draft::DraftCostModel).
+
