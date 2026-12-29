@@ -284,7 +284,7 @@
 - [x] src/kernels/head/pruned_unembed.h
 - [x] src/kernels/head/radix.cu
 - [x] src/kernels/head/select.cu
-- [ ] src/kernels/head/slots.cu
+- [x] src/kernels/head/slots.cu
 - [ ] src/kernels/head/topk_lm_head.cu
 - [ ] src/kernels/head/topk_lm_head.h
 - [x] src/kernels/moe/cache.cu
