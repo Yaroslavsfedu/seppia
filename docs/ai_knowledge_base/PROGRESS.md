@@ -428,8 +428,8 @@
 - [x] src/models/common/spec/suffix_drafter.cpp
 - [x] src/models/common/spec/suffix_drafter.h
 - [x] src/models/common/spec/suffix.h
-- [ ] src/models/common/spec/suffix_hybrid.h
-- [ ] src/models/common/spec/verify.cpp
+- [x] src/models/common/spec/suffix_hybrid.h
+- [x] src/models/common/spec/verify.cpp
 - [ ] src/models/common/spec/verify_cuda.cpp
 - [ ] src/models/common/spec/verify.h
 - [ ] src/models/common/spec/window.h
