@@ -664,7 +664,7 @@
 - [x] src/serve/reactor.cpp
 - [x] src/serve/reactor.h
 - [x] src/serve/responses.cpp
-- [ ] src/serve/router.cpp
+- [x] src/serve/router.cpp
 - [ ] src/serve/router.h
 - [ ] src/serve/routes.h
 - [ ] src/serve/telemetry.cpp
