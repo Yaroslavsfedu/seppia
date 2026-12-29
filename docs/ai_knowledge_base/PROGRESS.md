@@ -478,8 +478,8 @@
 - [x] src/models/deepseek/load.h
 - [x] src/models/deepseek/names.cpp
 - [x] src/models/deepseek/names.h
-- [ ] src/models/deepseek/probe.cpp
-- [ ] src/models/deepseek/probe.h
+- [x] src/models/deepseek/probe.cpp
+- [x] src/models/deepseek/probe.h
 - [ ] src/models/deepseek/prompt.cpp
 - [ ] src/models/deepseek/prompt.h
 - [ ] src/models/deepseek/state.cpp
