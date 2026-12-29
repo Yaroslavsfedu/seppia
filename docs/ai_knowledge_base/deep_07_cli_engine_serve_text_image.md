@@ -3823,3 +3823,89 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
 - **clear_all(model_id, mask, cancel, timeout_s)** — clear_transient(). !router_ → {RouterError::none, {}}. return router_->clear_caches(...).
 - **disable()** — image_cache_.set_enabled(false).
 - **counts()** — img = image_cache_.stats(). return {image_entries = img.entries, image_bytes = img.bytes, history_requests = history_ ? recent_request_count() : 0, log_entries = zdr_.active() ? 0 : log::recent(200).size()}.
+
+## src/serve/protocol.h (205 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от serve/{openai,reactor}.h, text/{chat,tokenizer}.h.
+
+### enum class ApiProtocol
+- {chat_completions, legacy_completions, anthropic_messages, openai_responses}.
+
+### struct OpenAiSse
+- ctor(string& out, job_id, created, model_id, input_tokens, include_usage, tokenizer = null).
+- write_delta(out, delta, output_tokens); push_logprobs(rows); finish(out, finish_reason, stop_sequence, output_tokens, cached_tokens, reasoning_tokens, cache_created_tokens); fail(out, message, output_tokens, status).
+- Поля: job_id_; created_ = 0; model_id_; input_tokens_ = 0; include_usage_ = false; tokenizer_ = null; logprobs_pending_.
+
+### struct LegacySse
+- ctor(..., tokenizer, echo_prefix, suffix). Те же методы.
+- Поля: + suffix_; text_offset_ = 0.
+
+### struct AnthropicSse
+- ctor(job_id, model_id, input_tokens). on_prefill_ready(out, cached_tokens, cache_created_tokens); set_cache_usage(...) noexcept; write_delta; finish; fail.
+- Приватно: enum class Block : uint8 {none, thinking, text, tool}; emit(out, event, payload); emit_delta(out, delta); open_block(out, next, content_block); ensure_started(out, cached, created); close_block(out).
+- Поля: job_id_; model_id_; prompt_tokens_ = 0; cached_tokens_ = 0; cache_created_tokens_ = 0; started_ = false; block_ = none; emitted_any_block_ = false; block_index_ = −1; active_tool_index_ = −1.
+
+### struct ResponsesSse
+- ctor(out, job_id, created, model_id, input_tokens). write_delta; finish; fail.
+- Приватно: enum class Item : uint8 {none, reasoning, message, function_call}; send_typed(out, event, payload); open_message_item(out); close_item(out, item_status = "completed").
+- Поля: job_id_; created_ = 0; model_id_; input_tokens_ = 0; item_ = none; output_index_ = −1; active_tool_index_ = −1; sequence_ = 0; active_item_id_; item_reasoning_; item_text_; item_tool_: text::ToolCall; closed_tool_indices_: unordered_set<int>; completed_output_: Json array.
+
+### class SseWriter
+- ctor(ApiProtocol protocol, out, job_id, created, model_id, input_tokens, include_usage, tokenizer = null, echo_prefix = {}, suffix = {}).
+- on_prefill_ready(out, cached, created); set_cache_usage(cached, created) noexcept; write_delta(out, delta, output_tokens); push_logprobs(rows); finish(out, finish_reason, stop_sequence, output_tokens, cached = 0, reasoning = 0, cache_created = 0); fail(out, message, output_tokens, status = 500).
+- Приватно: using Impl = variant<OpenAiSse, LegacySse, AnthropicSse, ResponsesSse>; Impl impl_.
+
+### Функции
+- const string* string_at(object, key); bool parse_json_object(raw, allow_empty, zdr, out, error_out, max_depth = 64); string flatten_text_blocks(content, param); Json normalize_tool_content(content, param, allow_responses_types, error_prefix = {}); Json make_function_tool(tool, schema_key, param); Json make_named_tool_choice(name); void flush_pending_assistant(pending_calls, out_messages).
+- string sse_frame(payload); string sse_event_frame(event, payload).
+- Json anthropic_to_chat_body(body, require_max_tokens = true, cache_plan_out = null); Json responses_to_chat_body(body).
+- string anthropic_stop_reason(finish_reason, has_stop_sequence = false); Json anthropic_message_json(id, model_id, result, input_tokens, output_tokens, cached = 0, cache_created = 0); Json anthropic_error_body(status, message).
+- Json responses_object_json(id, created, model_id, result, input_tokens, output_tokens, status = "completed", cached = 0).
+- string normalize_default_effort(raw); int effective_thinking_budget(max_new_tokens, explicit_budget, reserve_tokens, has_tools = false, thinking_max_tokens = 0) noexcept.
+- HttpResponse make_json_response(status, body, headers = {}).
+- Json protocol_error_body(protocol, status, message, param = nullopt); Json protocol_completion_json(protocol, id, created, model_id, result, input_tokens, output_tokens, cached = 0, logprobs = null, tokenizer = null, cache_created = 0, echo_prefix = {}, suffix = {}).
+
+## src/serve/protocol.cpp (456 строк)
+
+Реализация SSE-писателей и протокольных хелперов. Неймспейс seppia::serve. Зависит от core/{json,os}.h.
+
+### OpenAiSse
+- **ctor** — сохраняет поля; out.append(sse_frame(dump(chunk_json(job_id, created, model, {role: assistant, content: ""}, nullopt, include_usage)))).
+- **write_delta(out, delta, int)** — payload = delta_json(delta). !payload.empty() → lp = logprobs_pending_ пуст ? null : &pending; out.append(sse_frame(dump(chunk_json(..., payload, nullopt, include_usage, lp, tokenizer)))); logprobs_pending_.clear().
+- **push_logprobs(rows)** — insert в конец logprobs_pending_.
+- **finish(out, finish_reason, stop_sequence, output_tokens, cached_tokens, reasoning_tokens, int)** — chunk с finish_reason (delta = {}); logprobs_pending_.clear(). include_usage_ → usage_chunk_json(...). out.append(sse_frame("[DONE]")).
+- **fail(out, message, int, status)** — sse_frame(dump(error_body(status, message))); sse_frame("[DONE]").
+
+### LegacySse
+- **ctor** — поля; !echo_prefix.empty() → out.append(sse_frame(dump(legacy_chunk_json(..., echo_prefix, nullopt, include_usage, null, tokenizer, 0)))); text_offset_ = echo_prefix.size().
+- **write_delta** — piece = reasoning_content + content. piece пуст && logprobs_pending_ пуст → return. Иначе legacy_chunk_json(..., piece, nullopt, include_usage, lp, tokenizer, text_offset_); text_offset_ += piece.size(); clear pending.
+- **push_logprobs** — insert.
+- **finish** — legacy_chunk_json(..., suffix_, finish_reason, ...); clear. include_usage_ → legacy_usage_chunk_json(...). "[DONE]".
+- **fail** — error_body + "[DONE]".
+
+### Хелперы
+- **string_at(object, key)** — find; is_string → &get_ref<const string&>; иначе null.
+- **parse_json_object(raw, allow_empty, zdr, out, error_out, max_depth = 64) → bool** — trim(raw) пуст: !allow_empty → error_out = "request body must be a JSON object", false; out = object(), true. try out = parse::json_checked<Json>(raw, max_depth) catch Json::parse_error → error_out = zdr ? "invalid JSON body" : "invalid JSON body: <what>", false; catch exception → zdr ? "invalid JSON body" : what, false. !out.is_object() → "request body must be a JSON object", false. true.
+- **flatten_text_blocks(content, param) → string** — is_string → get. is_null → "". !is_array → BadRequest "content must be a string or an array of blocks". По block: is_string → +=. !is_object → BadRequest "content block must be a string or an object". type ∈ {text, input_text, output_text} → text обязателен (нет → BadRequest "text block requires string 'text'"); += text. type ∈ {image, input_image, image_url} → skip. Иначе → BadRequest "unsupported content block type: <type|<missing>>".
+- **normalize_tool_content(content, param, allow_responses_types, error_prefix) → Json** — has_images = false. content array: по sub: is_string → skip; !is_object → BadRequest "tool content block must be a string or an object". sub_type: is_image = (type == "image") || (allow_responses_types && (input_image || image_url)); is_text = (type == "text") || (allow_responses_types && (input_text || output_text)). is_image → has_images = true; !is_text → BadRequest "unsupported tool content block type: <type|<missing>>".
+  - !has_images → text = is_null ? "" : flatten_text_blocks(content, param); !error_prefix.empty() → text.insert(0, error_prefix); return Json(text).
+  - Иначе parts = array; !error_prefix.empty() → parts.push({type: text, text: error_prefix}). По sub: is_string → {type: text, text: sub}. text/input_text/output_text → text обязателен; {type: text, text}. input_image → normalized = sub; normalized["type"] = "image"; push. Иначе push sub. return parts.
+- **make_function_tool(tool, schema_key, param)** — name обязателен (нет/пуст → BadRequest "tool entry requires 'name'"). fn = {name}. "description" задан → fn["description"]. tool[schema_key] не null → fn["parameters"] = оно; иначе {type: object, properties: {}}. return {type: function, function: fn}.
+- **make_named_tool_choice(name)** — {type: function, function: {name}}.
+- **flush_pending_assistant(pending_calls, out_messages)** — пусто → return. Последний out_message — object с role == "assistant" → prev["tool_calls"] (создать array если нет) += pending_calls. Иначе push {role: assistant, content: "", tool_calls: pending_calls}. pending_calls = [].
+- **sse_frame(payload)** — "data: " + payload + "\n\n".
+- **sse_event_frame(event, payload)** — "event: " + event + "\ndata: " + dump(payload) + "\n\n".
+- **protocol_error_body(protocol, status, message, param)** — anthropic_messages → anthropic_error_body(status, message); иначе error_body(status, message, param).
+- **protocol_completion_json(protocol, id, created, model_id, result, input_tokens, output_tokens, cached_tokens, logprobs, tokenizer, cache_created_tokens, echo_prefix, suffix)**:
+  - legacy_completions → full_text = echo_prefix + reasoning_content + content + suffix; legacy_completion_json(id, created, model_id, full_text, finish_reason, input, output, cached, logprobs, tokenizer, echo_prefix.size()).
+  - anthropic_messages → anthropic_message_json(id, model_id, result, input, output, cached, cache_created).
+  - openai_responses → responses_object_json(id, created, model_id, result, input, output, "completed", cached).
+  - Иначе → completion_json(id, created, model_id, result, input, output, cached, logprobs, tokenizer).
+- **SseWriter::ctor** — impl_ = variant по protocol: legacy → LegacySse(...); anthropic → AnthropicSse(job_id, model_id, input_tokens); openai_responses → ResponsesSse(...); chat_completions/default → OpenAiSse(...).
+- **SseWriter::on_prefill_ready / set_cache_usage** — visit; if constexpr AnthropicSse → метод.
+- **SseWriter::write_delta / finish / fail** — visit → метод состояния.
+- **SseWriter::push_logprobs** — visit; if constexpr OpenAiSse || LegacySse → push_logprobs(rows).
+- **normalize_default_effort(raw)** — trim пуст → "". lower == "off" → "none". ∈ text::k_effort_levels → lower. Иначе invalid_argument "invalid --default-effort '<raw>': expected none, off, minimal, low, medium, high, xhigh, or max".
+- **plan_answer_reserve(max_new_tokens, reserve_tokens, has_tools) noexcept (анонимный неймспейс)** — max_new_tokens ≤ 1 → 0. reserve_tokens > 0: max_new_tokens ≥ 8 → k_tool_min_reserve_tokens = 1024; target_reserve = has_tools ? max(reserve_tokens, min(max_new/3, 1024)) : reserve_tokens; min_reserve = min(64, max_new/2); return min({target_reserve, max_new − 1, max(min_reserve, max_new/3)}). Иначе min(reserve_tokens, max_new − 1). reserve_tokens ≤ 0 → 1.
+- **effective_thinking_budget(max_new_tokens, explicit_budget, reserve_tokens, has_tools, thinking_max_tokens)** — max_new ≤ 0 → 0. explicit_budget задан: ≤ 0 → 0; < max_new → оно; иначе answer_reserve = plan_answer_reserve(...); return max(1, max_new − answer_reserve). Иначе budget = 0; reserve > 0 && max_new ≥ 8 → budget = max_new − plan_answer_reserve(...). thinking_max_tokens > 0 && < max_new → budget = budget > 0 ? min(budget, thinking_max) : thinking_max. return budget.
+- **make_json_response(status, body, headers)** — response{status, content_type = "application/json", headers = move, body = dump(body)}.
