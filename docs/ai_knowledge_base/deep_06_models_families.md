@@ -673,3 +673,56 @@ Runtime-состояние DeepSeek. `seppia::models::deepseek`. Зависит 
 - **reset_slot(slot_id, stream)** — CHECK граница; reset_slot_family; slots.clear_slot.
 - **reset(stream)** — consumed_armed = false; по s < max_slots: reset_slot(s, stream); kv_resident_active → kv_resident->reset_maps(stream).
 
+## src/models/deepseek/vision.h (71 строк)
+
+Интерфейс DeepSeek- visão энкодера. `seppia::models::deepseek`. Зависит от cuda/buffer.h, models/common/vision.h, deepseek/{vision_layout,arch,probe}.h, seppia/{gpu_facts,types}.h.
+
+### namespace vk (объявления CUDA-обёрток)
+- **patchify_rgb_gray_pad(rgb_dev, src_h, src_w, patch_size, grid_h, grid_w, patches_bf16, hpos_out, wpos_out, stream)**;
+- **vit_attention_bf16(q_bf16, k_bf16, v_bf16, tokens, heads, head_dim, out_bf16, stream)**;
+- **vit_swiglu_bf16(gate_up_bf16, tokens, inter, out_bf16, stream)**;
+- **vit_spatial_merge_3x3(in_bf16, grid_h, grid_w, hidden, out_bf16, stream)**;
+- **vit_gelu_bf16(in_bf16, count, out_bf16, stream)**;
+- **vit_pack_image_tokens(merged_bf16, llm_h, llm_w, llm_hidden, img_start_bf16, img_newline_bf16, img_end_bf16, out_bf16, stream)**.
+
+### class VisionEncoder
+- ctor(**path, VisionConfig vcfg, int llm_hidden, Facts, Paths, Stream, allow_resident = false, grant = nullopt**); dtor default; копирование запрещено.
+- **measure_image(height_px, width_px) → vision_host::ImageMemory**; **encode(rgb, height_px, width_px) → DeviceBuffer**.
+- loaded() = has_weights_; is_resident() = storage_.is_resident(); config() = cfg_; host_bytes() = resident ? 0 : layout_.total_bytes.
+- Поля: cfg_, llm_hidden_ = k_hidden_dim, facts_, paths_, stream_, storage_ (WeightStorage), streamer_ (LayerStreamer), layout_ (VisionLayout), has_weights_ = false.
+
+## src/models/deepseek/vision.cpp (239 строк)
+
+Реализация VisionEncoder. `seppia::models::deepseek`. Зависит от core/bump.h, core/check.h, weights/io/checkpoint.h, cuda/check.h, core/os.h, image/image.h, kernels/{blas/blas,norm/norm,rope/rope}.h.
+
+### Анонимный неймспейс
+- **load_bf16_matrix(b, names, rows, cols, dst)** — n = rows·cols; ti = find_first; не найден → memset 0; иначе read_f32 → f32_to_bf16 поэлементно.
+- **load_f32_vec(b, names, n, fill_val, dst)** — не найден → fill_n(fill_val); иначе read_f32 + memcpy.
+
+### VisionEncoder::ctor
+- Bundle(path); CHECK find_first({"vision_model.patch_embed.proj.weight", "vision_tower.patch_embed.weight", "v.patch_embd.weight"}) (иначе "missing vision weights"); layout_ = plan_vision_weights(cfg, llm_hidden); verify_layout(footprint, grant); host = storage_.alloc_host(total_bytes, "deepseek_vision_unpinned", zero_init = true); load_bf16_matrix(patch_embed → prologue).
+- **run_parallel_load(num_layers, load_layer, load_epilogue)**: load_layer(l): lb = host + layers_off + l·layer_stride; pfx = "vision_model.layers." + l + "."; gp = "v.blk." + l + "."; ln1_w/ln2_w = load_f32_vec(norm1/norm2.weight | ln1/ln2.weight, d, 1.0); wqkv = load_bf16_matrix(attn.qkv.weight | attn_qkv.weight, 3d, d); wo = load_bf16_matrix(attn.proj.weight | attn_out.weight, d, d); w_gate_up = load_bf16_matrix(mlp.gate_up_proj.weight | ffn_gate_up.weight, 2·inter, d); w_down = load_bf16_matrix(mlp.down_proj.weight | ffn_down.weight, d, inter). load_epilogue: eb = host + epilogue_off; post_ln_w = load_f32_vec({"vision_model.post_norm.weight", "v.post_ln.weight"}, d, 1.0); aligner_fc1 = load_bf16_matrix({"aligner.fc1.weight", "mm.0.weight"}, llm_d, merge_in); aligner_fc2 = load_bf16_matrix({"aligner.fc2.weight", "mm.2.weight"}, llm_d, llm_d); img_start/img_newline/img_end = load_bf16_matrix({"image_start", "aligner.image_start"} и аналоги, 1, llm_d).
+- has_weights_ = true; allow_resident → storage_.promote_resident(stream_).
+
+### measure_image / encode
+- **measure_image** — stage = resident ? 0 : stage().total_bytes; return plan_vision_image(cfg, llm_hidden, stage, h, w).memory.
+- **encode(rgb, height_px, width_px) → DeviceBuffer** — CHECK rgb != null; stage_plan/stage_bytes; plan = plan_vision_image; p = patch_size; grid_h/grid_w/n_patches; d = hidden_size; inter; patch_in/merge_in из layout_.dims; merged_toks = plan.merged_tokens. workspace = DeviceBuffer(temporary_bytes); out_dev = DeviceBuffer(output_bytes); base = workspace; ptr(offset)-лямбда; StageBuffer{stage_bytes ? base + plan.stage : null, slot_stride, stage_bytes}; blas = ptr(plan.blas); blas_bytes = k_blas_ws_bytes; cudaMemcpyAsync H2D rgb (h·w·3). vk::patchify_rgb_gray_pad(rgb, h, w, p, grid_h, grid_w, patches, hpos, wpos, stream).
+  - prologue: streamer_.begin_prologue_and_layer0(...); blas::bf16_gemm(patches, patch_in, pro.data, patch_in, x, d, false, n_patches, d, patch_in, blas, ..., prefill_gemm, sms).
+  - **По слоям l < num_layers**: layer = streamer_.acquire_layer(...); lb = layer.data; rms_norm(x, lb + ln1_w, n_patches, d, rms_eps, xn); bf16_gemm(xn, d, lb + wqkv, d, qkv, 3d, false, n_patches, 3d, d); q_ptr/k_ptr = qkv + d/qkv + 2d; rope::Args2d{q, k, hpos, wpos, tokens = n_patches, q_heads = kv_heads = num_heads, head_dim, q_row_stride = k_row_stride = 3d, theta = rope_theta}; rope::apply_2d_neox; vk::vit_attention_bf16(q, k, v, n_patches, num_heads, head_dim, attention); bf16_gemm(attention, d, lb + wo, d, xn, d, false, n_patches, d, d); norm::add_inplace(x, xn, n_patches·d); rms_norm(x, lb + ln2_w, ..., xn); bf16_gemm(xn, d, lb + w_gate_up, d, gate_up, 2·inter, false, n_patches, 2·inter, d); vk::vit_swiglu_bf16(gate_up, n_patches, inter, activation); bf16_gemm(activation, inter, lb + w_down, inter, xn, d, false, n_patches, d, inter); add_inplace(x, xn, n_patches·d).
+  - **epilogue**: ep = streamer_.acquire_epilogue(...); ep_base = ep.data; rms_norm(x, ep_base + post_ln_w, n_patches, d, eps, xn); vk::vit_spatial_merge_3x3(xn, grid_h, grid_w, d, merged); bf16_gemm(merged, merge_in, ep_base + aligner_fc1, merge_in, fc1, llm_hidden, false, merged_toks, llm_hidden, merge_in); vk::vit_gelu_bf16(fc1, merged_toks·llm_hidden, fc1) (in-place); bf16_gemm(fc1, llm_hidden, ep_base + aligner_fc2, llm_hidden, fc2, llm_hidden, false, merged_toks, llm_hidden, llm_hidden); vk::vit_pack_image_tokens(fc2, plan.llm_h, plan.llm_w, llm_hidden, ep_base + img_start, ep_base + img_newline, ep_base + img_end, out_dev.data).
+  - cuda::sync_setup(stream_); return out_dev.
+
+## src/models/deepseek/vision_layout.h (133 строки)
+
+Планировка vision-весов/памяти DeepSeek. `seppia::models::deepseek`. Зависит от models/common/vision/layout.h, deepseek/probe.h.
+
+### Структуры
+- **VisionLayerLayout** — {ln1_w, ln2_w, wqkv, wo, w_gate_up, w_down (size_t offsets)}.
+- **VisionEpilogueLayout** — {post_ln_w, aligner_fc1, aligner_fc2, img_start, img_newline, img_end}.
+- **VisionLayout** : vision_host::TowerLayout — {TowerDims dims; VisionLayerLayout layer_off; VisionEpilogueLayout epi_off}.
+- **VisionImagePlan** — {ImageMemory memory; grid_h, grid_w, llm_h, llm_w, n_patches, merged_tokens (int); rgb, stage, blas, patches, hpos, wpos, x, xn, qkv, attention, gate_up, activation, merged, fc1, fc2 (size_t offsets)}.
+
+### inline-функции
+- **plan_vision_weights(cfg, llm_hidden) → VisionLayout** — CHECK (num_layers > 0 && hidden > 0 && inter > 0 && heads > 0 && hidden % heads == 0 && head_dim == hidden/heads && merge_size == 3) иначе invalid_argument("unsupported vision geometry"); dims = tower_dims(hidden, inter, patch, merge, llm_hidden); prologue: product(product(d, patch_in), 2) байт (patch_embed bf16); layer: ln1_w/ln2_w = d·4; wqkv = product(product(d, d), 6) (3d×d bf16); wo = product(product(d, d), 2); w_gate_up = product(product(inter, d), 4); w_down = product(product(d, inter), 2); layer_stride = used_bytes; epilogue: post_ln_w = d·4; aligner_fc1 = product(product(llm_d, merge_in), 2); aligner_fc2 = product(product(llm_d, llm_d), 2); img_start/img_newline/img_end = llm_d·2; epilogue_bytes; finalize(num_layers).
+- **plan_vision_image(cfg, llm_hidden, stage_bytes, height, width) → VisionImagePlan** — rgb = area(h, w, 3); patch/merge = dimension(...); grid_h = 1 + (h − 1)/patch; grid_w аналогично; llm_h = 1 + (grid_h − 1)/merge; llm_w аналогично; n_patches = area(grid_h, grid_w); merged_tokens = area(llm_h, llm_w); tokens = dimension(sum(area(llm_h, llm_w + 1), 2)); output_bytes = embedding_bytes(tokens, llm_hidden); Bump work: rgb = alloc(rgb); stage_bytes > 0 → stage = alloc(stage_bytes); blas = alloc(k_blas_ws_bytes); patches = matrix(n_patches, area(patch, patch, 3)); hpos/wpos = n_patches·4; x/xn = matrix(n_patches, d); qkv = matrix(n_patches, area(3, d)); attention = matrix(n_patches, d); gate_up = matrix(n_patches, area(2, inter)); activation = matrix(n_patches, inter); merged = matrix(merged_tokens, area(merge, merge, d)); fc1/fc2 = matrix(merged_tokens, llm_hidden); temporary_bytes = work.used_bytes(256).
+

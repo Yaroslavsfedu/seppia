@@ -484,9 +484,9 @@
 - [x] src/models/deepseek/prompt.h
 - [x] src/models/deepseek/state.cpp
 - [x] src/models/deepseek/state.h
-- [ ] src/models/deepseek/vision.cpp
-- [ ] src/models/deepseek/vision.h
-- [ ] src/models/deepseek/vision_layout.h
+- [x] src/models/deepseek/vision.cpp
+- [x] src/models/deepseek/vision.h
+- [x] src/models/deepseek/vision_layout.h
 - [ ] src/models/inkling2/arch.h
 - [ ] src/models/inkling2/batch.cpp
 - [ ] src/models/inkling2/dspark/forward.cpp
