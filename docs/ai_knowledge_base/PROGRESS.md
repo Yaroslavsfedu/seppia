@@ -667,10 +667,10 @@
 - [x] src/serve/router.cpp
 - [x] src/serve/router.h
 - [x] src/serve/routes.h
-- [ ] src/serve/telemetry.cpp
-- [ ] src/serve/telemetry.h
-- [ ] src/serve/trace.cpp
-- [ ] src/serve/trace.h
+- [x] src/serve/telemetry.cpp
+- [x] src/serve/telemetry.h
+- [x] src/serve/trace.cpp
+- [x] src/serve/trace.h
 - [ ] src/text/channels.cpp
 - [ ] src/text/channels.h
 - [ ] src/text/chat.cpp

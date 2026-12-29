@@ -4258,3 +4258,71 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
 - **string_view allow_header_for(route, is_admin_listener, cors_enabled)** — admin: methods == GET|PATCH → \"GET, PATCH\"; methods == POST → \"POST\"; иначе \"GET\". Публичный: (methods & POST) → cors ? \"POST, OPTIONS\" : \"POST\"; иначе cors ? \"GET, HEAD, OPTIONS\" : \"GET, HEAD\".
 - **ApiProtocol route_protocol_for_path(path)** — m = match_route_any(path); return m.route ? m.route->protocol : chat_completions.
 - **const string& openapi_spec_json();** (объявление, реализация в openapi.cpp).
+
+## src/serve/telemetry.h (58 строк)
+
+`#pragma once`. Неймспейс seppia::serve::telemetry. NVML-телеметрия GPU/системы.
+
+### Константы и структуры
+- **inline constexpr int k_max_gpus = 16**.
+- **struct VisibleDevice** — {bool is_uuid = false; unsigned int index = 0; string uuid}.
+- **struct GpuMetrics** — {optional<int> util_pct; optional<int> mem_util_pct; optional<double> power_w; optional<double> power_limit_w; optional<int> temp_c; optional<uint64> vram_used_bytes; optional<uint64> vram_total_bytes; optional<uint64> ecc_corrected; optional<uint64> ecc_uncorrected; uint64 throttle_reasons_mask = 0; bool throttle_thermal/power/sw_thermal/hw_slowdown = false}.
+- **struct SystemMetrics** — {string cpu_name; optional<double> cpu_pct; uint64 ram_used_bytes = 0; uint64 ram_total_bytes = 0; uint64 swap_used_bytes = 0; uint64 swap_total_bytes = 0}.
+- **struct Snapshot** — {GpuMetrics gpu; SystemMetrics system}.
+
+### Объявления
+- void set_device_pci_bus_ids(span<const string>).
+- optional<string> device_pci_bus_id(int).
+- void decode_throttle_mask(uint64, GpuMetrics&) noexcept.
+- vector<VisibleDevice> parse_visible_devices(string_view).
+- GpuMetrics sample_gpu(int device_index = 0) noexcept.
+- Snapshot sample(int device_index = 0).
+
+## src/serve/telemetry.cpp (308 строк)
+
+Реализация NVML-телеметрии. Неймспейс seppia::serve::telemetry. Зависит от core/{log,os,parse}.h, cuda/nvml.h.
+
+### Анонимный неймспейс
+- **optional<double> sample_cpu_pct()** — static mutex/prev CpuTicks/last_pct. cur = os::cpu_ticks(); !cur.valid → nullopt. lock_guard. !prev.valid → prev = cur; nullopt. cur.total > prev.total && cur.idle ≥ prev.idle → dt = total − total; di = idle − idle; busy = dt > di ? dt − di : 0; last_pct = clamp(100·busy/dt, 0, 100); prev = cur. return last_pct.
+- **struct TelemetryDevices** — {array<NvmlDevice, 16> devices; int device_count = 0; mutable array<atomic<bool>, 16> ecc_unsupported, throttle_unsupported; bool has_source = false}.
+- **struct PciBusMap** — {mutex mu; array<string, 16> ids; array<NvmlDevice, 16> handles; array<bool, 16> resolved; int count = 0}. **PciBusMap& pci_bus_map()** — static.
+- **warn_nvml_unavailable()** — call_once: log::warn(\"telemetry: NVML unavailable; GPU telemetry metrics disabled\") в try/catch.
+- **const TelemetryDevices& telemetry_devices()** — static unique_ptr, лямбда-инициализация: nvml = cuda::nvml_client(). !nvml.is_ready() || !has_device_by_index() → warn_nvml_unavailable(). visible = os::cuda_visible_devices(); parsed = parse_visible_devices(visible). !parsed.empty() → по dev: device_count ≥ 16 || !is_ready → break; is_uuid && has_device_by_uuid → device_by_uuid(uuid) == success && handle != null; иначе !is_uuid → device_by_index(index). ok → devices[device_count++] = handle. Иначе visible пуст: has_device_count() && device_count(&count) == success → capped = min(count, 16); по i: device_by_index(i) → devices[device_count++] = handle. Иначе is_ready → device_by_index(0) → devices[0], device_count = 1. has_source = device_count > 0 || has_device_by_pci().
+- **SystemMetrics sample_system()** — static cpu = os::cpu_name(). out.cpu_name = cpu; out.cpu_pct = sample_cpu_pct(); ram_total_bytes = os::ram_total_bytes(); avail = os::ram_available_bytes(); ram_used_bytes = total > avail ? total − avail : 0. swap = os::swap_info(); swap_total/used_bytes.
+- **NvmlDevice resolve_nvml_device(nvml, devs, device_index)** — index < 0 || ≥ 16 || !is_ready → null. has_device_by_pci() → map = pci_bus_map(); lock_guard(map.mu): device_index < map.count && !map.ids[idx].empty() → !map.resolved[idx] → handle = null; rc = device_by_pci(ids[idx]); !is_ready → null; map.handles[idx] = rc == success ? handle : null; map.resolved[idx] = true. handles[idx] != null → return. Иначе device_index < devs.device_count → devs.devices[idx]; иначе null.
+
+### Публичные функции
+- **void set_device_pci_bus_ids(pci_bus_ids)** — lock_guard(map.mu). n = min(size, 16). map.count = n. По i < 16: ids[i] = i < n ? trim_ascii(pci_bus_ids[i]) : \"\"; handles[i] = null; resolved[i] = false.
+- **optional<string> device_pci_bus_id(device_index)** (test-hook) — index < 0 || ≥ 16 → nullopt. lock_guard. index ≥ map.count || ids[idx].empty() → nullopt. return ids[idx].
+- **void decode_throttle_mask(mask, out)** — out.throttle_reasons_mask = mask. throttle_power = mask & 0x04; throttle_hw_slowdown = mask & 0x08; throttle_sw_thermal = mask & 0x20; throttle_thermal = mask & 0x40.
+- **vector<VisibleDevice> parse_visible_devices(env_value)** — trimmed = trim_ascii; пусто → {}. pos = 0; цикл while pos ≤ size && out.size() < 16: comma = find(',', pos); tok = trim_ascii(substr(pos, comma − pos | всё)). !tok.empty(): starts_with(\"GPU-\") || starts_with(\"MIG-\") → {true, 0, tok}. Иначе from_chars(tok, parsed_idx); ec == {} && ptr == end && parsed_idx ≥ 0 → {false, parsed_idx, {}}. comma == npos → break; pos = comma + 1. return out.
+- **GpuMetrics sample_gpu(device_index)** — index < 0 || ≥ 16 → {}. nvml = nvml_client(); devs = telemetry_devices(); !is_ready || !has_source → {}. dev = resolve_nvml_device(...); !dev || !is_ready → {}. has_utilization_rates() → utilization_rates(dev, &u) == success → util_pct = min(u.gpu, 100); mem_util_pct = min(u.memory, 100). Иначе !is_ready → {}. has_power_usage() → power_usage → power_w = mw / 1000.0. has_power_limit() → power_limit → power_limit_w. has_temperature() → temperature(k_nvml_temperature_gpu) → temp_c. has_memory_info() → memory_info → vram_used_bytes/vram_total_bytes. has_total_ecc_errors() && !ecc_unsupported[idx] → total_ecc_errors(corrected, volatile) + (uncorrected, volatile); оба not_supported → ecc_unsupported[idx] = true; иначе success → ecc_corrected/ecc_uncorrected. has_clocks_throttle_reasons() && !throttle_unsupported[idx] → clocks_throttle_reasons(&mask); success → decode_throttle_mask; not_supported → throttle_unsupported[idx] = true. return out.
+- **Snapshot sample(device_index)** — {sample_gpu(device_index), sample_system()}.
+
+## src/serve/trace.h (26 строк)
+
+`#pragma once`. Неймспейс seppia::serve. W3C Trace Context.
+
+### struct Trace
+- {array<uint8, 16> trace_id{}; array<uint8, 8> span_id{}; array<uint8, 8> parent_span_id{}; uint8 trace_flags = 0x01; bool from_header = false}. static_assert(is_trivially_copyable_v<Trace>).
+- Trace parse_traceparent(string_view header); string format_traceparent(const Trace&); string trace_id_hex(const Trace&); string span_id_hex(const Trace&).
+
+## src/serve/trace.cpp (101 строка)
+
+Реализация traceparent. Неймспейс seppia::serve. Зависит от core/{os,parse}.h.
+
+### Анонимный неймспейс
+- **int hex_nibble(c)** — '0'–'9' → c − '0'; 'a'–'f' → 10 + c − 'a'; иначе −1.
+- **bool parse_hex_bytes(sv, out)** — sv.size() != out.size()·2 → false. По i: hi = hex_nibble(sv[2i]); lo = hex_nibble(sv[2i+1]); hi < 0 || lo < 0 → false; out[i] = (hi << 4) | lo. true.
+- **bool all_zero(bytes)** — all_of b == 0.
+- **void fill_nonzero_random(out)** — do os::random_bytes до тех пор, пока все байты не нулевые.
+- **string to_hex(bytes)** — k_hex = \"0123456789abcdef\"; reserve(size·2); по b: push k_hex[(b >> 4) & 0x0F], k_hex[b & 0x0F].
+
+### Trace parse_traceparent(header)
+- trimmed = trim_ascii(header). ok = false. trimmed.size() ≥ 55 && [2] == '-' && [35] == '-' && [52] == '-' → len_ok = size == 55 || (size > 55 && [55] == '-'). len_ok && parse_hex_bytes([0, 2), &version) && version != 0xFF && (version != 0x00 || size == 55) && parse_hex_bytes([3, 35), trace_id) && parse_hex_bytes([36, 52), parent_span_id) && parse_hex_bytes([53, 55), &flags) && !all_zero(trace_id) && !all_zero(parent_span_id) → trace_flags = flags; from_header = true; ok = true.
+- !ok → trace = {}; fill_nonzero_random(trace_id); trace_flags = 0x01; from_header = false. fill_nonzero_random(span_id). return trace.
+
+### trace_id_hex / span_id_hex → to_hex(trace.trace_id / trace.span_id).
+
+### string format_traceparent(trace)
+- flags_arr = {trace.trace_flags}. out.reserve(55). out += \"00-\"; += to_hex(trace_id); += '-'; += to_hex(span_id); += '-'; += to_hex(flags_arr). return out.
