@@ -3294,3 +3294,51 @@ HTTP-сервер: маршрутизация fast/async, auth (API key/admin ke
 - **phase()** → gate.phase(). **stats()** → public_server ? public_server->stats() : ServerStats{}.
 - **metrics()** → impl_->metrics. **stats_history()** → *impl_->stats_history. **rate_limit()** → impl_->rate_limit.
 - **zdr()** → chat.zdr(). **caches()** → chat.caches(). **model_id()** → chat.model_id(). **max_model_len()** → chat.max_model_len().
+
+## src/serve/i18n.h (50 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от span/string/string_view/type_traits.
+
+### Структуры
+- **LocaleInfo** — {string_view code; string_view native_name}.
+- **HudLabels** — {idle, waiting, prefill, decode, cache, requests, median, truncated, cancelled, time, prompt, out, accept, ttft, finish} (все string_view).
+- static_assert is_trivially_copyable для обоих.
+
+### Функции
+- span<const LocaleInfo> supported_locales() noexcept.
+- string_view match_locale(string_view raw) noexcept.
+- const HudLabels& hud_labels(string_view locale) noexcept.
+- string_view locale_json_pack(string_view locale) noexcept.
+- string_view pick_locale(query_lang, cookie_header, accept_language, default_lang = "en") noexcept.
+- string_view parse_query_param(query, key) noexcept.
+- string format_localized_html(html_template, locale, read_only = false).
+
+## src/serve/i18n.cpp (248 строк)
+
+Локализация HUD/web-UI: выбор локали, Accept-Language, инъекция i18n-патча в HTML. Неймспейс seppia::serve. Зависит от core/parse.h, serve/web_i18n.h (detail::k_compiled_locales).
+
+### Анонимный неймспейс
+- k_locale_count = detail::k_compiled_locales.size().
+- **locale_table()** — static array<LocaleInfo, k_locale_count>: из k_compiled_locales {code, native_name}.
+- **find_compiled(code)** — линейный поиск по k_compiled_locales с iequals_ascii(entry.code, code); не найден → null.
+- **normalize_lang_tag(raw) → string_view** — t = trim(raw); пусто → {}. Точное совпадение (find_compiled) → code. Иначе norm: '_' → '-'; точное совпадение → code. low = ascii_lower(norm):
+  - "zh-hant" || starts_with "zh-hant-" || "zh-tw" || "zh-hk" || "zh-mo" → find_compiled("zh-TW") → code.
+  - "zh" || "zh-hans" || starts_with "zh-hans-" || "zh-cn" || "zh-sg" → find_compiled("zh-CN") → code.
+  - base = до первого '-' (или всё). find_compiled(base) → code. Иначе {}.
+- **parse_cookie_lang(cookie_header) → string_view** — по ';'-частям (trim): name = до '='; name == "seppia_lang" → trim(value). Иначе {}.
+- **negotiate_accept_language(header) → string_view** — пусто → {}. best_code = ""; best_q = −1. По ','-элементам (trim): item пуст → skip. tag = до ';' (trim). q = 1.0; параметры после ';': kv = "q=" (регистронезависимая первая буква 'q'/'Q') → strtod; валидно [0, 1] → q = parsed; иначе q = 0.0. q > 0 → matched = normalize_lang_tag(tag); !empty && q > best_q → best_q = q, best_code = matched. return best_code.
+- **escape_for_script_tag(raw) → string** — "< /" → "<\/"; "<!-" → "<\!--"; иначе посимвольно.
+
+### Публичные функции
+- **supported_locales()** — locale_table().
+- **match_locale(raw)** — normalize_lang_tag(raw).
+- **hud_labels(locale)** — code = normalize(locale); find_compiled(code) → entry->hud; иначе k_compiled_locales[0].hud.
+- **locale_json_pack(locale)** — аналогично → entry->json_pack.
+- **parse_query_param(query, key)** — по '&'-частям: eq = find('='); eq != npos && pair[0..eq) == key → return pair.substr(eq+1). Иначе {}.
+- **pick_locale(query_lang, cookie_header, accept_language, default_lang)** — normalize(query_lang) не пуст → оно. Иначе normalize(parse_cookie_lang(cookie_header)) не пуст → оно. Иначе negotiate_accept_language(accept_language) не пуст → оно. Иначе !iequals(trim(default_lang), "auto") → normalize(default_lang) не пуст → оно. Иначе k_compiled_locales[0].code.
+- **format_localized_html(html_template, locale, read_only) → string** — resolved = normalize(locale) не пуст ? оно : k_compiled_locales[0].code. pack = locale_json_pack(resolved).
+  - locales_json = "[{\"code\":\"...\",\"name\":\"...\"},...]".
+  - boot = "<script>window.__SEPPIA_I18N__={\"locale\":\"<resolved>\",\"readOnly\":<true|false>,\"locales\":<escape(locales_json)>,\"pack\":<escape(pack)>};</script>".
+  - out = html_template. Slot "<!--SEPPIA_I18N-->": найден → replace; иначе "</head>" → insert перед; иначе insert в 0.
+  - "<html lang=\"en\"" найден → replace на "<html lang=\"<resolved>\"".
+  - return out.

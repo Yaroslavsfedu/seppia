@@ -648,8 +648,8 @@
 - [x] src/serve/history.h
 - [x] src/serve/http.cpp
 - [x] src/serve/http.h
-- [ ] src/serve/i18n.cpp
-- [ ] src/serve/i18n.h
+- [x] src/serve/i18n.cpp
+- [x] src/serve/i18n.h
 - [ ] src/serve/media.cpp
 - [ ] src/serve/media.h
 - [ ] src/serve/metrics.cpp
