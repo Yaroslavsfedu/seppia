@@ -5973,3 +5973,52 @@ Slot-версии PLE-ядер для batched decode: dilated conv (deferred/com
 - PlePrefetchJob: slot = 0; table (const PleHostTable*); row_ids (vector<int32>); host_dst (byte*); before_gather/after_gather (std::function<void()>).
 - PlePrefetchWorker: copy deleted. submit(job) → worker_.submit(HostTablePrefetchJob{slot, table ? &table->host_table() : null, move(row_ids), host_dst, move(before), move(after)}); wait_slot(slot); cancel_pending(); drain(); cancel_noexcept(); close(). Поле worker_ (weights::HostTablePrefetchWorker).
 
+## src/models/qwen4/ple.cpp (441 строка)
+
+Реализация PLE: поиск таблицы в bundle, параметры из конфига/GGUF/HF, хост-хеширование n-грамм, IO-режимы, staging-ring, PleHostTable::load_from_bundle. Неймспейс seppia::models::qwen4. Зависит от core/os.h, ple.h, core/check.h, weights/io/gguf.h, core/math.h, weights/layout.h.
+
+### Анонимный неймспейс
+- k_splitmix_gamma = 0x9E3779B97F4A7C15; k_prime_stride = 10007.
+- **is_prime_u64(v)** — v < 2 → false; чётное → v == 2; lim = sqrt(v); d = 3..lim шаг 2: v % d == 0 → false.
+- **next_prime_after(v)** — p = v + 1; while !is_prime_u64(p) ++p.
+- **read_u64_tensor(bundle, name) → vector<uint64>** — t = bundle.require(name); raw = read_bytes(name); i64 → memcpy каждого int64 → uint64; i32 → аналогично int32; иначе throw "ple: unsupported integer tensor storage for <name>".
+- k_max_ple_row_i32 = numeric_limits<int32_t>::max().
+- **validate_and_apply_ple_heads(offs, vocs, p, table_rows) → uint64** — offs/vocs.size() < n_heads → throw "head_offsets/head_vocab_sizes shorter than n_heads". По h: v == 0 || v > max_i32 || o > max_i32 − v → throw "invalid head offset/vocab_size in bundle"; end = o + v; table_rows && end > *table_rows → throw "head range exceeds PLE table rows". p.head_offsets/head_vocab_sizes[h] = o/v; max_end = max. return max_end.
+- **validate_ple_params_against_rows(params, rows)** — n = min(n_heads, k_max_ple_heads); any_head = любой nonzero vocab или offset; !any_head → return. По h: v == 0 || v > max || o > max − v || o + v > rows → throw "head offset/vocab_size out of table bounds".
+
+### PleTableSource::find(bundle, layer_idx)
+- append-лямбда: SEPPIA_CHECK(shards.empty() || storage совпадает, "mixed shard storage"); bytes + t->bytes без overflow "table size overflow"; shards.push_back; bytes += t->bytes.
+- bundle.find("per_layer_token_embd.weight") → GGUF-путь: append; scale = find("per_layer_token_embd.scale"); return.
+- Иначе layer = to_string(layer_idx ≥ 0 ? layer_idx : k_ple_layer); префиксы {"model.language_model.layers.<L>.ple.ple_embedding.ngram_embedding.", "model.layers.<L>.ple.ple_embedding.ngram_embedding."}: find(prefix + "weight") → append; иначе shards i = 0..: find(prefix + "shard_<i>.weight") до nullptr. shards не пусты → scale = find(prefix + "weight_scale"); break.
+
+### PleTableSource::rows(head_dim)
+- shards.empty() || head_dim ≤ 0 → nullopt. stride = storage_row_bytes(shards[0]->storage, head_dim); по shard: !stride || bytes % stride → nullopt. return bytes / stride.
+
+### PleParams::dimensions(cfg)
+- p.layer_idx = cfg.ple_layer_idx; ngram_size = cfg.ple_ngram_size > 0 ? : k_ple_ngram_size; heads_per_ngram = cfg.ple_heads_per_ngram > 0 ? : k_ple_heads_per_ngram. SEPPIA_CHECK(ngram_size ∈ [2, k_max_ple_ngram]) "invalid ngram_size"; SEPPIA_CHECK(heads_per_ngram > 0 && ≤ k_max_ple_heads / (ngram_size − 1)) "invalid n_heads". n_heads = (ngram_size − 1)·heads_per_ngram. embed_dim = cfg.ple_embed_dim > 0 ? : k_ple_embed_dim. head_dim = n_heads > 0 ? embed_dim / n_heads : k_ple_head_dim. conv_k = cfg.ple_conv_k > 0 ? : k_ple_conv_k. eos_token_id = cfg.ple_eos_token_id > 0 ? : 248044. image_token_id = cfg.ple_image_token_id > 0 ? : eos_token_id.
+
+### PleParams::from_config(cfg, seed = 42, ple_index = 0)
+- p = dimensions(cfg). vocab = cfg.vocab_size > 0 ? : 248320. max_i64 = int64 max. half_bound = max(1, (max_i64 / vocab) / 2). base_seed = seed + k_prime_stride·ple_index. По i < ngram_size: v = base_seed + gamma·(i + 1); multipliers[i] = 2·(splitmix64(v) % half_bound) + 1 (нечётный множитель).
+- base_vocab = cfg.ple_vocab_base > 0 ? : 10000000. prime = base_vocab − 1; skip = ple_index·n_heads раз next_prime_after. По h < n_heads: prime = next_prime_after(prime); head_vocab_sizes[h] = prime; head_offsets[h] = offset; offset += prime.
+- div = cfg.ple_vocab_divisor > 0 ? : 512. total_rows = ceil(offset / div)·div.
+
+### PleParams::from_bundle(cfg, bundle)
+- p = from_config(cfg). table_rows = PleTableSource::find(bundle, p.layer_idx).rows(p.head_dim).
+- read_gguf_ple(gf): gf null → false. arch = kv_string("general.architecture") or "qwen4exp"; pfx = arch + ".". mults/offs/vocs = gguf_u64_array(f, pfx + "ple.layer_multipliers"/"ple.head_offsets"/"ple.head_vocab_sizes"). Все пустые → false. mults.size() ≥ ngram_size → копировать multipliers. offs/vocs не пустые → total_rows = validate_and_apply_ple_heads(offs, vocs, p, table_rows). return true.
+- gf_ple = bundle.gguf_of("per_layer_token_embd.weight"); gf_main = bundle.gguf(). read_gguf_ple(gf_ple) → return p. gf_main != gf_ple && read_gguf_ple(gf_main) → return p. gf_ple || gf_main (GGUF без PLE-ключей) → return p.
+- Иначе HF: lyr = layer_idx ≥ 0 ? : k_ple_layer; bases = {"model.language_model.layers.<L>.ple.ple_embedding.", "model.layers.<L>.ple.ple_embedding."}. bundle.contains(base + "layer_multipliers") → mults = read_u64_tensor(base + "layer_multipliers"); offs = read_u64_tensor(base + "ngram_heads_offsets"); vocs = read_u64_tensor(base + "ngram_heads_vocab_sizes"); копировать mults (i < min(ngram_size, size)); total_rows = validate_and_apply_ple_heads(offs, vocs, p, table_rows); break.
+
+### hash_tokens(params, tokens, prev_tokens, out_rows, tree_parents)
+- n_tokens; n_gram = ngram_size; n_heads; per_gram = heads_per_ngram. Невалидные размеры → return. limit = min(total_rows, k_max_ple_row_i32); limit == 0 → fill out_rows нулями (до min(out_rows.size(), n_tokens·n_heads)); return.
+- eos = eos_token_id; fallback_tok = image_token_id != 0 ? : eos. n_prev = prev_tokens.size(); use_tree = !tree_parents.empty().
+- По i < n_tokens: ctx[0] = tokens[i] ≥ 0 ? : fallback_tok. cut = false; node = i; prev_back = 0. По s ∈ [1, n_gram): t = −1; !cut → node ≥ 0: use_tree → p = tree_parents[node]; node = (p ≥ 0 && p < n_tokens && p != node) ? p : −1; иначе --node. node ≥ 0 → t = tokens[node]; иначе ++prev_back; prev_idx = n_prev − prev_back; prev_idx ∈ [0, n_prev) → t = prev_tokens[prev_idx]. cut || t < 0 || t == eos → cut = true; ctx[s] = eos; иначе ctx[s] = t.
+- mixed = ctx[0]·multipliers[0]. По n ∈ [2, n_gram]: mixed ^= ctx[n − 1]·multipliers[n − 1]. base = (n − 2)·per_gram. По g < per_gram: h = base + g; h ≥ n_heads → break. vocab = head_vocab_sizes[h]; off = head_offsets[h]. vocab > 0 → bucket = mixed % vocab; row = (off ≤ limit && bucket < limit − off) ? off + bucket : (off % limit + bucket % limit) % limit. Иначе row = mixed % limit. out_rows[i·n_heads + h] = int32(row).
+
+### Прочее
+- **storage_row_bytes(storage, cols)** — SEPPIA_CHECK(cols > 0) "invalid row cols"; rb = weights::storage_bytes(storage, cols); SEPPIA_CHECK(rb.has_value()) "row cols incompatible with PLE table storage"; return *rb.
+- **select_ple_host_io_mode** — делегат weights::pick_host_table_io_mode(table_bytes, avail_ram_bytes).
+- **select_ple_cache_bytes** — делегат weights::plan_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped", "qwen4", avail_ram_bytes).
+- **PleStagingRing** — reset(): slots_ = {}; active/prefetch = 0. mark_tree_spec_d2h_queued/has/ready(slot_idx) — слот slot_idx & 1. mark_host_in_flight/is/mark_host_done. mark_dev_in_use/is/mark_dev_consumed. activate_slot(slot_idx, tree_rows, unique_rows, deduped) — active_slot_ = s; st.staged_tree_rows/unique_rows/deduped.
+- **PleHostTable::start_prefault(avail_ram_bytes)** — table_.start_prefault(env::flag("SEPPIA_PLE_PREFAULT"), avail_ram_bytes).
+- **PleHostTable::load_from_bundle(params, bundle, auto_prefault)** — table_.reset(); params_ = params; fp8_scale_ = 1. source = PleTableSource::find(bundle, params.layer_idx); shards.empty() → return false. SEPPIA_CHECK(source.rows(head_dim), "table byte size mismatch"). storage_ = shards.front()->storage. stride = storage_row_bytes(storage_, head_dim); table_.set_row_bytes(stride). По shard: table_.append_mapped_shard(file_path, file_offset, bytes / stride). validate_ple_params_against_rows(params_, table_.total_rows()). source.scale → scale = bundle.read_f32(name); SEPPIA_CHECK(!empty && isfinite && > 0, "invalid table scale"); fp8_scale_ = scale[0]. Иначе SEPPIA_CHECK(storage_ != fp8_e4m3 || shards.front()->source_container != safetensors, "FP8 safetensors PLE table missing weight_scale"). loaded() && auto_prefault → start_prefault(). return table_.loaded().
+
