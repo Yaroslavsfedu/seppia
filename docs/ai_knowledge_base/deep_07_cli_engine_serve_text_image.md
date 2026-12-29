@@ -2750,3 +2750,113 @@ Admin-эндпоинты (drain/resume/cache flush+park/model ops/LoRA load+unlo
   - body.contains("max_batch") → parse_strict_int ∈ [1, max_supported_batch] (ошибка → fail 400 bad_request param max_batch); !router_.set_max_batch_limit(candidate.max_batch) → fail(400, "engine rejected requested max_batch", bad_request, max_batch).
   - candidate.max_queue != limits_.max_queue → router_.set_max_queue. max_connections изменился && public_server_ → set_max_connections. rpm/tpm изменились && rate_limit_ → rate_limit_->set_limits.
   - limits_ = candidate; metrics_ → set_runtime_limits. return 200 limits_to_json(limits_).
+
+## src/serve/anthropic.cpp (587 строк)
+
+Конвертация Anthropic Messages API → внутренний chat-body и обратно (SSE-стрим + non-stride JSON). Неймспейс seppia::serve. Зависит от serve/protocol.h, core/json.h.
+
+### Анонимный неймспейс
+- **ensure_anthropic_tool_id(raw, index)** — starts_with "toolu_" → как есть. starts_with "call_" && size > 5 → "toolu_" + substr(5). !empty → "toolu_" + raw. Иначе "toolu_" + to_string(index).
+- **check_cache_control(obj, total_breakpoints) → bool** — !is_object → false. "cache_control" нет/null → false. !is_object → BadRequest "'cache_control' must be an object". type != "ephemeral" → BadRequest "unsupported 'cache_control.type': expected 'ephemeral'". ++total_breakpoints; > 4 → BadRequest "at most 4 'cache_control' breakpoints are supported". return true.
+- **push_breakpoint(CacheBreakpointPlan* plan, int msg_index)** — plan null || msg_index < 0 → return. Последний индекс == msg_index → return. plan->count < 4 → message_indices[count++] = msg_index.
+- **convert_anthropic_user_blocks(blocks, out_messages, total_breakpoints) → bool (has_bp)** — flush_user лямбда: !user_parts.empty() → push {role: user, content: user_parts}; reset.
+  - По block: is_string → user_parts.push({type: text, text: block}). !is_object → BadRequest "user content block must be a string or an object". check_cache_control → has_bp.
+  - type == "tool_result" → flush_user(); call_id = "tool_use_id"; нет/пуст → BadRequest "tool_result block requires 'tool_use_id'". is_error: есть && не null: !is_boolean → BadRequest "tool_result 'is_error' must be a boolean"; иначе get<bool>. content_it: array → по sub: object && check_cache_control → has_bp. normalized = normalize_tool_content(content ?? null, "messages", false, is_error ? "[Tool Error]\n" : ""). push {role: tool, tool_call_id: *call_id, content: normalized}.
+  - type == "image" → user_parts.push(block). type == "text" → text = "text"; нет → BadRequest "text block requires string 'text'"; push {type: text, text}. Иначе → BadRequest "unsupported content block type: <type|<missing>>".
+  - flush_user(); return has_bp.
+- **convert_anthropic_assistant_blocks(blocks, out_messages, total_breakpoints) → bool** — text/thinkingaccumulate; tool_calls array.
+  - is_string → text += string. !is_object → BadRequest "assistant content block must be a string or an object". check_cache_control → has_bp.
+  - type == "text" → text += "text" (нет → BadRequest). type == "thinking" → thinking += "thinking" (нет → BadRequest "thinking block requires string 'thinking'"). type == "redacted_thinking" → data обязателен (нет → BadRequest "redacted_thinking block requires string 'data'"); данные не сохраняются.
+  - type == "tool_use" → id/name обязательны (нет → BadRequest "tool_use block requires 'id' and 'name'"). input: есть && !null && !is_object → BadRequest "tool_use 'input' must be an object". args = input нет/null ? "{}" : input.dump(). tool_calls.push({id, type: function, function: {name, arguments: args}}).
+  - Иначе → BadRequest "unsupported assistant content block type: <type|<missing>>".
+  - msg = {role: assistant, content: text}; !thinking.empty() → msg["reasoning_content"] = thinking; !tool_calls.empty() → msg["tool_calls"] = tool_calls. out_messages.push_back(msg). return has_bp.
+- **AnthropicInputUsage** — {input_tokens = 0; cache_read_input_tokens = 0; cache_creation_input_tokens = 0}.
+- **split_anthropic_input(prompt_tokens, cached_tokens, cache_created_tokens)** — total = max(0, prompt). cache_read = clamp(cached, 0, total). cache_creation = clamp(cache_created, 0, total − cache_read). return {total − cache_read − cache_creation, cache_read, cache_creation}.
+
+### class AnthropicSse (реализация; объявление в protocol.h)
+- **AnthropicSse(job_id, model_id, input_tokens)** — сохраняет поля.
+- **on_prefill_ready(out, cached_tokens, cache_created_tokens)** — set_cache_usage(...); ensure_started(out, cached, created).
+- **set_cache_usage(cached, created) noexcept** — сохраняет.
+- **write_delta(out, delta, int)** — ensure_started. delta.reasoning_content не пуст: block != thinking → open_block(thinking, {type: thinking, thinking: "", signature: ""}); emit_delta({type: thinking_delta, thinking}). delta.content не пуст: block != text → open_block(text, {type: text, text: ""}); emit_delta({type: text_delta, text}). delta.tool_call: block != tool || tc.index != active_tool_index_ → active_tool_index_ = tc.index; open_block(tool, {type: tool_use, id: ensure_anthropic_tool_id(tc.id ?? "", tc.index), name: tc.name.value_or(""), input: {}}). !tc.arguments.empty() → emit_delta({type: input_json_delta, partial_json: tc.arguments}).
+- **finish(out, finish_reason, stop_sequence, output_tokens, cached_tokens, int, cache_created_tokens)** — ensure_started. !emitted_any_block_ → open_block(text, {type: text, text: ""}). close_block. usage = split_anthropic_input(prompt_tokens_, cached, created). stop_reason = anthropic_stop_reason(finish_reason, stop_sequence.has_value()). emit("message_delta", {delta: {stop_reason, stop_sequence: (stop_reason == "stop_sequence" && stop_sequence) ? *stop_sequence : null}, usage: {input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}}). emit("message_stop", {}).
+- **fail(out, message, int, status)** — close_block; out.append(sse_event_frame("error", anthropic_error_body(status, message))).
+- **emit(out, event, payload)** — payload["type"] = event; out.append(sse_event_frame(event, payload)).
+- **emit_delta(out, delta)** — emit(out, "content_block_delta", {index: block_index_, delta}).
+- **open_block(out, next, content_block)** — close_block; ++block_index_; block_ = next; emitted_any_block_ = true; emit(out, "content_block_start", {index, content_block}).
+- **ensure_started(out, cached, created)** — started_ → return. started_ = true. usage = split_anthropic_input(prompt_tokens_, cached, created). emit("message_start", {message: {id: "msg_" + job_id_, type: message, role: assistant, model: model_id_, content: [], stop_reason: null, stop_sequence: null, usage: {input_tokens, output_tokens: 0, cache_read_input_tokens, cache_creation_input_tokens}}}).
+- **close_block(out)** — block_ == none → return. emit(out, "content_block_stop", {index: block_index_}); block_ = none.
+
+### Json anthropic_to_chat_body(body, require_max_tokens, cache_plan_out)
+- !is_object → BadRequest "request body must be a JSON object". cache_plan_out → CacheBreakpointPlan{}. total_breakpoints = 0.
+- out = object. "model" есть && не null → out["model"]. "max_tokens" есть && не null → out["max_tokens"]; иначе require_max_tokens → BadRequest "'max_tokens' is required".
+- "metadata" есть && не null: !is_object → BadRequest "'metadata' must be an object". "service_tier" задан → validate_service_tier(*tier).
+- "system" задан && не null: array → по block: object && type ∈ {image, image_url, input_image} → BadRequest "image content blocks are not supported in 'system'"; check_cache_control → sys_bp. sys_text = flatten_text_blocks(*sys, "system"); не пуст → messages.push({role: system, content: sys_text}); sys_bp → push_breakpoint(cache_plan_out, messages.size()−1).
+- "tools" задан && не null: !is_array → BadRequest "'tools' must be an array". По t: !is_object → BadRequest "each tool entry must be an object". "type" задан && не null: !is_string → BadRequest; != custom/function → BadRequest "unsupported tool type: <t>". check_cache_control → tool_bp. t.contains("function") → mapped.push(t); иначе mapped.push(make_function_tool(t, "input_schema", "tools")). tool_bp → !messages.empty() ? push_breakpoint(последний индекс) : cache_plan_out->has_tools_breakpoint = true. out["tools"] = mapped.
+- "messages" нет || !is_array || пуст → BadRequest "'messages' must be a non-empty array". По m: !is_object → BadRequest "each message must be an object". role = string_at(m, "role"); нет → BadRequest "each message must have a string 'role'". msg_bp = check_cache_control(m). content:
+  - нет/null → push {role, content: ""}.
+  - is_string → push {role, content}.
+  - !is_array → BadRequest "'content' must be a string or an array".
+  - role == user → convert_anthropic_user_blocks → msg_bp |= has_bp.
+  - role == assistant → convert_anthropic_assistant_blocks → msg_bp |= has_bp.
+  - иначе: по block check_cache_control → msg_bp |=; push {role, content: flatten_text_blocks(content, "messages")}.
+  - msg_bp && !messages.empty() → push_breakpoint(cache_plan_out, messages.size()−1).
+- out["messages"] = messages.
+- "tool_choice" задан && не null: is_string → out["tool_choice"] = оно. is_object → "disable_parallel_tool_use" задан: !is_boolean → BadRequest; true → out["parallel_tool_calls"] = false. type: "auto" → "auto"; "any" → "required"; "none" → "none"; "tool" → name обязателен (нет/пуст → BadRequest "'tool_choice.name' is required when type is 'tool'"), out["tool_choice"] = make_named_tool_choice(*name); иначе BadRequest "unsupported 'tool_choice.type'". Иначе BadRequest "'tool_choice' must be an object or string".
+- "thinking" задан && не null: !is_object → BadRequest. type обязателен (нет → BadRequest "'thinking.type' must be a string"). "disabled": budget_tokens задан → BadRequest "'thinking.budget_tokens' cannot be set when thinking is disabled"; out["enable_thinking"] = false. "enabled"/"adaptive": out["enable_thinking"] = true; budget_tokens задан → out["thinking_budget_tokens"] = оно. Иначе BadRequest "unsupported 'thinking.type': <t>".
+- "output_config" задан && не null: !is_object → BadRequest. "effort" задан: !is_string → BadRequest; out["reasoning_effort"] = оно. "format" задан: !is_object → BadRequest "'output_config.format' must be an object"; type обязателен; "json_schema" → schema object обязателен ('output_config.format.schema' must be an object); out["response_format"] = {type: json_schema, json_schema: {name: "output", schema}}. "json_object" → {type: json_object}. Иначе != "text" → BadRequest "unsupported 'output_config.format.type': <t>".
+- "stop_sequences" задан: !is_array || не все строки → BadRequest "'stop_sequences' must be an array of strings"; out["stop"] = оно.
+- Прямой перенос (если есть && не null): temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repeat_penalty, repetition_penalty, repeat_last_n, seed, stream, cache_prompt.
+- return out.
+
+### std::string anthropic_stop_reason(finish_reason, has_stop_sequence)
+- finish_reason == "tool_calls" → "tool_use". has_stop_sequence → "stop_sequence". !finish_reason → "end_turn". "length" → "max_tokens". Иначе "end_turn".
+
+### Json anthropic_message_json(id, model_id, result: text::Completion, input_tokens, output_tokens, cached_tokens, cache_created_tokens)
+- content = array. !result.reasoning_content.empty() → push {type: thinking, thinking, signature: ""}.
+- !content.empty() || (reasoning.empty() && tool_calls.empty()) → push {type: text, text: result.content}.
+- tool_idx = 0. По tc ∈ result.tool_calls: parsed_input = object; !tc.arguments.empty() → try json_checked; !is_object → {raw: move(parsed)}; catch → {raw: tc.arguments}. push {type: tool_use, id: ensure_anthropic_tool_id(tc.id, tool_idx++), name: tc.name, input: parsed}.
+- u = split_anthropic_input(input_tokens, cached, created). sr = anthropic_stop_reason(result.finish_reason, result.stop_sequence.has_value()).
+- return {id: "msg_" + id, type: message, role: assistant, model: model_id, content, stop_reason: sr, stop_sequence: (sr == "stop_sequence" && stop_sequence) ? *stop_sequence : null, usage: {input_tokens: u.input_tokens, output_tokens, cache_read_input_tokens: u.cache_read_input_tokens, cache_creation_input_tokens: u.cache_creation_input_tokens}}.
+
+### Json anthropic_error_body(status, message)
+- kind: 400 → invalid_request_error; 401 → authentication_error; 404 → not_found_error; 405 → invalid_request_error; 413 → request_too_large; 429 → rate_limit_error; 503 → overloaded_error; иначе api_error.
+- return {type: error, error: {type: kind, message}}.
+
+## src/serve/auth.h (193 строки)
+
+`#pragma once`. Header-only auth-хелперы. Неймспейс seppia::serve. Зависит от core/parse.h, charconv/cstddef/cstdint/string/string_view.
+
+### inline bool keys_match(presented, expected) noexcept
+- Constant-time сравнение: volatile diff = (size ==) ? 0 : 1; по i < expected.size(): e = expected[i]; p = i < presented.size() ? presented[i] : e; diff |= (p ^ e). return diff == 0.
+
+### inline std::string_view presented_key(x_api_key, authorization) noexcept
+- direct = trim_ascii(x_api_key); не пуст → direct.
+- auth = trim_ascii(authorization); !starts_with_icase(auth, "bearer") → {}. rest = auth.substr(7); rest пуст || rest.front() не ' '/'\t' → {}. return trim_ascii(rest).
+
+### inline std::string_view presented_admin_key(x_admin_key, x_api_key, authorization) noexcept
+- admin = trim_ascii(x_admin_key); не пуст → admin. Иначе presented_key(x_api_key, authorization).
+
+### inline bool is_loopback_host(host) noexcept
+- trimmed = trim_ascii(host); пуст → false. "[...]" → снять скобки. iequals "localhost" || == "::1" || == "0:0:0:0:0:0:0:1" → true.
+- starts_with_icase "::ffff:" → substr(7).
+- Разбор IPv4: octets = 0, pos = 0; цикл while pos ≤ size: octets ≥ 4 → false. part = до '.' или хвост. part пуст || size > 3 → false. Все символы цифры. from_chars → ec/ptr/val ∈ [0, 255] иначе false. octets == 0 && val != 127 → false (только 127.x.x.x). ++octets. Нет точки → break; pos = dot + 1.
+- return octets == 4.
+
+### namespace detail: parse_authority(raw, default_port, host_out, port_out) noexcept
+- raw пуст → false. содержит "/?#\\@ \t\r\n" → false.
+- '[' → close = find(']'); npos || close ≤ 1 → false. host_part = substr(1, close−1). close+1 < size: raw[close+1] != ':' → false; port_part = substr(close+2); пуст → false.
+- Иначе colon = find(':'): найден → второй ':' → false; host_part = до colon; port_part = после; пуст → false. Не найден → host_part = raw.
+- host_part пуст → false. port = default_port; port_part не пуст: все цифры; from_chars; ec/ptr/val; port ∈ [1, 65535] иначе false.
+- host_out = ascii_lower(host_part) (catch → false). port_out = port. true.
+
+### inline bool is_loopback_host_header(host_hdr) noexcept
+- parse_authority(trim(host), 80, host, port) && is_loopback_host(host).
+
+### inline bool is_same_origin_or_absent(origin_hdr, host_hdr) noexcept
+- origin = trim(origin_hdr); пуст → true. host = trim(host_hdr); пуст || iequals(origin, "null") → false.
+- default_port/origin_auth: "http://" → 80 + substr(7); "https://" → 443 + substr(8); иначе false.
+- parse_authority(origin_auth, default_port, origin_host, origin_port) → false. parse_authority(host, default_port, req_host, req_port) → false.
+- return origin_host == req_host && origin_port == req_port.
+
+### inline bool has_forbidden_query_key(query) noexcept
+- По pair (до '&'): name = до '='. iequals(name, "api_key"/"admin_api_key"/"admin_key"/"key"/"token") → true. Конец → false.

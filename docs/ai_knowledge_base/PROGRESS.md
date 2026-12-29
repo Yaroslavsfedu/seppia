@@ -639,8 +639,8 @@
 - [x] src/nn/tensor.h
 - [x] src/serve/admin.cpp
 - [x] src/serve/admin.h
-- [ ] src/serve/anthropic.cpp
-- [ ] src/serve/auth.h
+- [x] src/serve/anthropic.cpp
+- [x] src/serve/auth.h
 - [ ] src/serve/chat.cpp
 - [ ] src/serve/chat.h
 - [ ] src/serve/completions.cpp
