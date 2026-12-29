@@ -356,7 +356,7 @@
 - [x] src/models/common/batch.h
 - [x] src/models/common/dflash2/config.cpp
 - [x] src/models/common/dflash2_config.h
-- [ ] src/models/common/dflash2/forward.cpp
+- [x] src/models/common/dflash2/forward.cpp
 - [ ] src/models/common/dflash2/graph.cpp
 - [ ] src/models/common/dflash2.h
 - [ ] src/models/common/dflash2/internal.h
