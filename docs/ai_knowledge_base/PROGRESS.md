@@ -677,8 +677,8 @@
 - [x] src/text/chat.h
 - [x] src/text/chat_internal.h
 - [x] src/text/chat_stream.cpp
-- [ ] src/text/chat_tool.cpp
-- [ ] src/text/chat_tool.h
+- [x] src/text/chat_tool.cpp
+- [x] src/text/chat_tool.h
 - [ ] src/text/grammar.cpp
 - [ ] src/text/grammar.h
 - [ ] src/text/jinja.cpp
