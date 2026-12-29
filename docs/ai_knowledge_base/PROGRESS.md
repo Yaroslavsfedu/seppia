@@ -468,9 +468,9 @@
 - [x] src/models/deepseek/engram.h
 - [x] src/models/deepseek/engram_host.cpp
 - [x] src/models/deepseek/engram_host.h
-- [ ] src/models/deepseek/expert_layout.h
-- [ ] src/models/deepseek/forward.cpp
-- [ ] src/models/deepseek/forward.h
+- [x] src/models/deepseek/expert_layout.h
+- [x] src/models/deepseek/forward.cpp
+- [x] src/models/deepseek/forward.h
 - [ ] src/models/deepseek/kernels/dspark.cu
 - [ ] src/models/deepseek/kernels/engram.cu
 - [ ] src/models/deepseek/kernels/vision.cu
