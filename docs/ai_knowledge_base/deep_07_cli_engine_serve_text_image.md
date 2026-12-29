@@ -855,3 +855,153 @@ smoke700 = ESC[38;2;57;52;49m; smoke600 = 89;84;80; smoke500 = 132;127;122; smok
 - fp = st.fingerprint; kv_file = newest_kv(*tier.disk_dir, fp.model_hash); kv_bytes = file_size ?: 0.
 - printf "warmup: prefilled <N> tokens in <s> s (<tok/s> tok/s)"; "warmup: fingerprint model <hex> policy <hex> edit <hex> drafter <hex> kv <kv::name_of>"; "warmup: parked <path> (<MiB> MiB)"; "serve with the same engine flags so the fingerprint matches:\n  <serve_command>".
 - return 0. catch → fprintf "seppia warmup: <what>"; return 1.
+
+## src/cli/opencode.cpp (614 строк)
+
+Встроенный system prompt и схемы tool-вызовов агента opencode (для warmup-пресетов и plan). Неймспейс seppia::cli::opencode. Зависит от cli/opencode.h, core/json.h.
+
+### Анонимный неймспейс
+- **Tool** — {name (sv), description (sv), parameters (sv), read_only = true}.
+- **k_system** — сырой литерал R"oc(...)oc": системный промпт opencode (политика отказа malware, тон/стиль, краткость < 4 строк, проактивность, конвенции кода, запрет комментариев, инструкции по git-commit/PR, code references file:line, примеры-диалоги).
+- **k_tools** = array<Tool, 12>: bash (read_only = true), edit (false), webfetch (true), glob (true), grep (true), list (true), read (true), write (false), todowrite (true), todoread (true), task (true), question (true). У каждого — description (инструкции использования) и parameters (JSON-schema draft-07, additionalProperties: false).
+
+### Публичные функции
+- **system_prompt() noexcept → sv** — k_system.
+- **tools(agent) → Json** — array; по Tool t: agent == plan && !t.read_only → skip; иначе push {type: "function", function: {name, description, parameters: json_checked<Json>(t.parameters)}}.
+
+## src/cli/opencode.h (16 строк)
+
+`#pragma once`. Неймспейс seppia::cli::opencode.
+- using Json = nlohmann::ordered_json.
+- **enum class Agent** — {build, plan}.
+- Объявления: system_prompt() noexcept → string_view; tools(Agent) → Json.
+
+## src/cli/plan_core.h (19 строк)
+
+`#pragma once`. Неймспейс seppia::cli. Зависит от engine/options.h.
+- using seppia::PlanHardware; using PlanHardwareProbe = std::function<PlanHardware(const Options&)>.
+- Объявления: run_plan_options(options, as_json, probe_hw, out = cout, err = cerr) → int; run_plan(argc, argv, probe_hw, out, err) → int.
+
+## src/cli/plan_core.cpp (81 строка)
+
+Ядро команды `seppia plan`: dry-run GPU/RAM/NVMe-планera памяти. Неймспейс seppia::cli. Зависит от cli/{args,plan_format}.h, engine/options.h, models/common/registry.h.
+
+### run_plan_options(options, as_json, probe_hw, out, err) → int
+- validate_options(options) (исключение → catch ниже). model_path пуст → err "seppia plan: error: MODEL path is required"; return 2.
+- !probe_hw → "hardware probe unavailable"; return 2. hw = probe_hw(options); hw.devices пуст → "no GPU devices detected"; return 2.
+- detected = models::detect_model(model_path); !models::has_runtime(detected.family) → label = arch_name ?: name_of(family); err "unsupported model architecture '<label>'"; return 2.
+- selection = plan_model_memory(options, move(detected), hw). selection.drafter_measurement_deferred → err "DFlash2 placement deferred until runtime measurement".
+- plan = selection.plan; out << format_plan(plan, as_json) << "\n". !plan.is_feasible → !as_json → err "infeasible: <reject_reason>"; return 2. return 0.
+- catch exception → err "seppia plan: error: <what>"; return 2.
+
+### run_plan(argc, argv, probe_hw, out, err) → int
+- PlanFlags flags; ArgParser("seppia plan", "Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only)."); add_flags.
+- parse_or_throw: HelpRequested → out << ap.help(h.all); return 0. ArgError → err usage + "seppia plan: error: <what>"; return 2.
+- opt = build_engine_options(ap, flags.engine); return run_plan_options(opt, flags.as_json, probe_hw, out, err). catch → err; return 2.
+
+## src/cli/plan.cpp (51 строка)
+
+Обвязка команды plan: запись JSON-отчёта в файл и точка входа. Неймспейс seppia::cli. Зависит от cli/{commands,plan_core}.h, core/os.h, engine/live.h.
+
+### run_gpu_plan_dry_run(options, as_json, json_out_path) → int
+- json_out_path пуст → run_plan_options(options, as_json, &probe_live_hardware).
+- Иначе: ostringstream ss; rc = run_plan_options(options, true, &probe_live_hardware, ss, cerr); payload = ss.str(). payload не пуст → create_directories(parent); tmp_path = json_out_path + ".tmp." + process_id(); FileCloser (fclose); unique_ptr<FILE> out = open_file_write(tmp_path); !out → runtime_error "cannot write <path>"; fwrite != size → "write failed"; sync_file. os::atomic_replace(tmp_path, json_out_path, true). return rc.
+
+### plan(argc, argv) → int — run_plan(argc, argv, &probe_live_hardware).
+
+## src/cli/plan_format.h (11 строк)
+
+`#pragma once`. Неймспейс seppia::cli. Зависит от mem/layout.h.
+- format_plan(plan (gpu::MemoryPlan), as_json = false) → string.
+
+## src/cli/plan_format.cpp (246 строк)
+
+Форматирование MemoryPlan: JSON (machine-readable) и текст (человекочитаемо). Неймспейс seppia::cli. Зависит от cli/plan_format.h, core/os.h, core/parse.h, nlohmann/json.
+
+### Анонимный неймспейс
+- **layout_record(plan, stage, generation)** — ordered_json: {stage, generation, source_id: hex_u64(plan.source_id), snapshot_id, shape: {ctx_tokens, kv_format: kv::name_of(resolved_kv_format), prefill_chunk_tokens, pool_slots (max_slots), checkpoint_slots, verify_rows (max_spec_verify_rows), neural_slots, suffix_slots, mapped_pages (initial_kv_pages), reserved_pages (reserved_kv_pages), expert_slots[], fetch_slots[], layer_ids[], vram_budget_bytes (или null)}, adjustment: is_feasible ? plan.adjustment : reject_reason, completion: has_unresolved_costs ? "unresolved" : (generation ? "acquired" : "preview")}. По expert_layers: layer_ids.push(layer), expert_slots.push(primary_vram_slots), fetch_slots.push(fetch_scratch_slots).
+
+### format_plan(plan, as_json) → string
+- **as_json**: json = {is_feasible, layout_v1: layout_record(plan, "preview", 0), drafter_placement? {format, codebook_format, host_codebooks, compact_tier, full_ring_cap, device_bytes, load_peak_bytes, pinned_host_bytes, neural_slot_bytes, max_neural_slots}, reject_reason, resolved_kv_format, is_embed_host, dense_fp8_repack, dense_fp8_repack_bytes, vision_mode, fitted_ctx_tokens, mem_bw_gbps, resident_layers, total_layers, resident_ratio, elastic_layers (подсчёт is_elastic), expert_ram_bytes, expert_mmap_bytes, expert_disjoint_host_bytes, expert_backing, lm_head_q6, resolved_ple_io, ple_host_ram_bytes, kv_reserved_pages, kv_initial_mapped_pages, kv_floor_pages, resident_pages, kv_resident_disable_reason, kv_elastic_reclaimable_bytes, checkpoint_slots, recommended_max_slots, host_kv_budget_bytes, host_kv_disable_reason, is_wddm, vmm_ram_parking, host_pin_limit_bytes, runtime_pin_overhead_bytes, resolved_spill_mode, has_spilled_experts, spill_mode_fallback_reason, spec? {kind, is_auto, max_verify_nodes, initial_mtp_depth, drafter_format, summary}, cards[] {device_id, vram_floor_bytes, static_weights_bytes, expert_vram_bytes, kv_reserved_bytes, kv_initial_mapped_bytes, scratch_and_graph_bytes, estimated_free_vram_bytes, expert_slots_total}, expert_layers[] {layer, fetch_scratch_slots, primary_vram_slots, peer_device_id, peer_vram_slots, ram_slots, nvme_slots, is_elastic}, max_startable_ctx_by_fmt (по kv::k_format_count)}. dump(2).
+- **текст**: "GPU Memory Plan: FEASIBLE|INFEASIBLE (<reason>)"; строка "kv_format=... ctx=... embed_host=on|off dense_fp8_repack=... vision=... rec_max_slots=N" (или requested_kv_format при !feasible); !feasible && refusal.shortfall_bytes > 0 → " shortfall=<MiB> MiB"; lm_head_q6 → " lm_head_q6=on"; uses_kv_resident() → " kv_resident=<pages>p"; has_spilled_experts → " spill_mode=... expert_backing=[(fallback_reason)]". total_layers > 0 → "  residency: spilled (R/T VRAM, P%) | resident (R/T)[, embed_host=on]". spec_plan → "  spec: <label|off|off (user)|name>". "  host_ram: expert_pinned=<GiB> GiB[, expert_mmap=<GiB> GiB (disjoint_off_gpu=<GiB> GiB)][, kv_budget=<GiB> GiB[(<disable_reason>)]][, ple=<GiB> GiB (<io>)]". По card: "  gpu[<id>]: static=<GiB> GiB, experts=<GiB> GiB (<slots> slots), kv_init=<MiB> MiB (res=<MiB> MiB), scratch=<MiB> MiB, floor=<MiB> MiB, est_free=<GiB> GiB[, bw=<bandwidth>]" (bw только для idx == 0).
+
+## src/cli/sampling_defaults.h (23 строки)
+
+`#pragma once`. Неймспейс seppia::cli::sampling. Зависит от seppia/engine.h.
+- **enum class Origin : uint8** — {builtin, generation_config, gguf}.
+- **Defaults** — {values (Sampling), origin = Origin::builtin}.
+- Объявления: load(model_path) → Defaults; label(Origin) noexcept → string_view; describe(Sampling) → string.
+
+## src/cli/sampling_defaults.cpp (129 строк)
+
+Загрузка sampling-дефолтов из чекпойнта (GGUF general.sampling.* или generation_config.json). Неймспейс seppia::cli::sampling. Зависит от cli/sampling_defaults.h, weights/io/{checkpoint,gguf}.h, core/log.h, core/json.h.
+
+### Анонимный неймспейс
+- k_max_repeat_penalty = 1e9.
+- **in_range(v, lo, hi, open_lo)** — (open_lo ? v > lo : v ≥ lo) && v ≤ hi.
+- **clamp_int(v)** — clamp int64 → int.
+- **read_gguf_kv(file, s) → bool** — found = false. read_f(key, lo, hi, dst, open_lo): kv_f64(key) → found = true; in_range → dst = float. Keys: general.sampling.temp [0,2] → temperature; top_p (0,1] → top_p; min_p [0,1]; top_k (kv_i64): found = true; > 0 → optional clamp_int, иначе nullopt. penalty_last_n (kv_i64): last_n; == 0 → return found. penalty_repeat (0, 1e9) → repeat_penalty; last_n ≥ −1 → repeat_last_n = clamp_int.
+- **read_generation_config(raw_json, s) → bool** — json_checked; read_f(key, lo, hi, dst): number && in_range → dst. Keys: temperature [0,2]; top_p (0,1]; top_k (integer: > 0 → clamp, иначе nullopt); min_p [0,1]; presence_penalty [−2,2]; frequency_penalty [−2,2]; repetition_penalty (0,1e9] → repeat_penalty; repeat_penalty (то же поле). Исключение → false.
+
+### Публичные функции
+- **load(model_path) → Defaults** — resolved = checkpoint::resolve_model_path (исключение → дефолтный Defaults). open_gguf_meta(resolved) → read_gguf_kv → origin = gguf; runtime_error → log::warn "cannot read GGUF sampling defaults: <what>" + дефолт. Иначе read_optional_meta_text(resolved, "generation_config.json") → read_generation_config → origin = generation_config.
+- **label(origin)** — gguf → "gguf general.sampling"; generation_config → "generation_config.json"; builtin → "built-in".
+- **describe(s)** — "temperature=%.2f top_p=%.2f top_k=%s|off min_p=%.2f presence_penalty=%.2f frequency_penalty=%.2f repeat_penalty=%.2f repeat_last_n=%d".
+
+## src/cli/ppl_eval.h (64 строки)
+
+`#pragma once`. Неймспейс seppia::cli::ppl_eval. Зависит от seppia/engine.h, nlohmann/json.
+
+### Структуры
+- **KahanSum** — {sum, comp (double)}. add(x): y = x − comp; t = sum + y; comp = (t − sum) − y; sum = t (компенсированное суммирование).
+- **CorpusDoc** — {id, domain, text, token_ids (vector<int32>), has_token_ids = false, eval_start = 1}.
+- **EvalSpan** — {win_start, start_t, win_end (size_t)} — окно и границы оцениваемых токенов.
+- **WindowPlan** — {window_tokens = 2, stride_tokens = 1, prefill_eval_stride = 0, prefill_tail_tokens = 0, max_tokens = 0}.
+
+### Объявления
+- split_csv(csv) → vector<string>; domain_selected(domain, filters) → bool; parse_json_docs(root) → vector<CorpusDoc>; load_corpus(path) → vector<CorpusDoc>; cross_entropy_nll(logits, target) → double; digest_tokens(ids) noexcept → uint64; format_hex64(value) → string; plan_spans(seq_tokens, eval_start, plan) → vector<EvalSpan>; make_ppl_options(base, vision_flag_given, vision_path_flag_given) → Options.
+
+## src/cli/ppl_eval.cpp (213 строк)
+
+Реализация ppl-хелперов: парсинг корпуса, кросс-энтропия, планирование окон, опции движка. Неймспейс seppia::cli::ppl_eval. Зависит от cli/ppl_eval.h, core/{math,os,json}.h.
+
+### Анонимный неймспейс
+- **find_doc_array(root)** — root array → сам; object с "documents"/"items"/"samples" (array) → он; иначе nullptr.
+- **parse_single_doc(item, idx) → CorpusDoc** — id = to_string(idx), domain = "default". string → text. Не object → runtime_error "corpus entry N must be an object or string". id (не null): string → id; иначе dump(). name (string) → id. domain (string). token_ids (array) → token_ids + has_token_ids; иначе text (string); иначе runtime_error "missing string 'text' or integer array 'token_ids'". eval_start: > 1 → size, иначе 1.
+
+### Публичные функции
+- **split_csv(csv)** — parse::split по ','; trim_ascii; непустые части.
+- **domain_selected(domain, filters)** — filters пуст → true; domain.find(f) != npos → true.
+- **parse_json_docs(root)** — find_doc_array; nullptr → runtime_error "JSON corpus must be an array of {domain, text|token_ids} objects (or an object with a documents/items/samples array)". По элементам parse_single_doc.
+- **load_corpus(path)** — raw = read_text; ext == ".json" → parse_json_docs(json_checked). Иначе: первый не-whitespace символ '[' или '{' → try_json_checked + find_doc_array → parse_json_docs. Иначе single doc {id: filename, domain: "default", text: raw}.
+- **cross_entropy_nll(logits, target)** — target вне [0, size) → out_of_range "target token id N out of vocab range M". max_v по logits (!isfinite → runtime_error "non-finite logit in cross_entropy_nll"); sum_exp = Σ exp(v − max_v); lse = max_v + log(sum_exp); return lse − logits[target].
+- **digest_tokens(ids)** — h = k_fnv1a64_offset; по id: 4 байта LE (u32); h = fnv1a64(b, 4, h).
+- **format_hex64(value)** — "%016llx".
+- **plan_spans(seq_tokens, eval_start, plan) → vector<EvalSpan>** — window < 2 || stride < 1 || stride ≥ window → invalid_argument "ppl: window must be >= 2 and stride must be in [1, window - 1]". prefill_eval_stride > 0 && prefill_tail_tokens > 0 → "ppl: --prefill-eval and --prefill-tail are mutually exclusive". seq_tokens < 2 → {}. start = clamp(eval_start, 1, seq); start ≥ seq → {}. remaining = max_tokens ?: max.
+  - prefill_eval_stride > 0: по t = start; t < seq && remaining > 0; t += stride: ws = t > window ? t − window : 0; span {ws, t, t+1}; --remaining.
+  - prefill_tail_tokens > 0: tail = min(tail_tokens, window − 1); s = seq > tail ? max(start, seq − tail) : start; we = s + min(seq − s, remaining); we > s → ws = we > window ? we − window : 0; span {ws, s, we}.
+  - Иначе (decode): next_t = start; пока next_t < seq && remaining > 0: we = next_t < window ? min(seq, window) : min(seq, next_t + stride); we = next_t + min(we − next_t, remaining); ws = we > window ? we − window : 0; span {ws, next_t, we}; remaining −= we − next_t; next_t = we.
+- **make_ppl_options(base, vision_flag_given, vision_path_flag_given)** — opt = base; drafter = none; weights_path/suffix_corpus_path reset; !vision_flag_given && !vision_path_flag_given && !vision_path → vision_preference = off.
+
+## src/cli/ppl.cpp (276 строк)
+
+Команда `seppia ppl`: точный teacher-forced cross-entropy NLL и perplexity через LogitsSession. Неймспейс seppia::cli. Зависит от cli/{args,bench_suite,commands,ppl_eval}.h, core/{math,os}.h, engine/validate.h, seppia/engine.h, text/tokenizer.h, nlohmann/json.
+
+### Анонимный неймспейс
+- **DomainAgg** — {docs (int), tokens (size_t), nll (KahanSum)}.
+- **DocScore** — {scored_tokens, prefill_tokens (size_t), nll (KahanSum)}.
+- **EvalResult** — {window, stride, vocab_size, total_docs (int), total_tokens, total_prefill_tokens (size_t), elapsed_s (double), corpus_digest = k_fnv1a64_offset (uint64), eval_mode (string), total_nll (KahanSum), by_domain (map<string, DomainAgg>), doc_reports (ordered_json array)}.
+- **resolve_doc_tokens(doc, tok, allow_special, add_bos) → vector<int32>** — has_token_ids → token_ids. Иначе ids = tok->encode(text, allow_special); add_bos && bos_token_id → если ids пусты или front != bos → insert bos в начало.
+- **validate_token_ids(ids, vocab_size, doc_id)** — ids[i] вне [0, vocab_size) → out_of_range "doc '<id>' token[i]=N out of vocab range [0, V)".
+- **score_spans(session, ids, spans) → DocScore** — record(logits, target): nll.add(cross_entropy_nll(logits, target)); ++scored_tokens. По span: prefix_len = start_t − win_start; logits = prefill_logits(ids.subspan(win_start, prefix_len)); prefill_tokens += prefix_len; record(logits, ids[start_t]). По t ∈ [start_t + 1, win_end): rel_pos = (t − 1) − win_start; logits = decode_logits(ids[t−1], rel_pos); record(logits, ids[t]).
+- **load_tokenizer_if_needed(model_path, docs, filters) → optional<Tokenizer>** — первый выбранный домен-документ без token_ids → Tokenizer::load(model_path); иначе nullopt.
+- **evaluate_corpus(opt, args, docs, filters) → EvalResult** — tok = load_tokenizer_if_needed; session = LogitsSession(opt); max_ctx = session.max_ctx_tokens(); max_ctx < 2 → runtime_error "seppia ppl requires max_ctx >= 2". res.window = args.window > 0 ? clamp(window, 2, max_ctx) : max_ctx; res.stride = args.stride > 0 ? clamp(stride, 1, window − 1) : max(1, window/2); res.vocab_size = session.vocab_size(); eval_mode = prefill_eval_stride > 0 ? "prefill_eval" : (prefill_tail_tokens > 0 ? "prefill_tail" : "decode"); max_tokens = args.max_tokens ?: 0. По документам: !domain_selected → skip; max_tokens > 0 && total_tokens ≥ max_tokens → break. ids = resolve_doc_tokens; plan = WindowPlan{window, stride, prefill_eval_stride, prefill_tail_tokens, max_tokens ? max_tokens − total_tokens : 0}; spans = plan_spans(ids.size(), eval_start, plan); пусто → skip. validate_token_ids; sc = score_spans; doc_digest = digest_tokens(ids); corpus_digest = hash_combine; ++total_docs; total_tokens += scored; total_prefill_tokens += prefill; total_nll.add(sc.nll.sum). by_domain[doc.domain]: ++docs, += tokens, nll.add. doc_reports.push({index, id, domain, total_tokens, token_ids_fnv1a64 (hex), eval_start (clamp 1..size), scored_tokens, sum_nll, mean_nll, ppl = exp(mean_nll)}). elapsed_s.
+- **print_domain_summary(by_domain) → ordered_json** — заголовок "domain docs tokens mean_nll ppl"; по домену: mean_nll = tokens > 0 ? nll/tokens : 0; ppl = exp(mean_nll); printf; reports.push({domain, docs, tokens, sum_nll, mean_nll, ppl}).
+- **emit_ppl_report(opt, args, res)** — overall_mean = total_nll/total_tokens; overall_ppl = exp(mean); tok_per_s = elapsed > 0 ? tokens/elapsed : 0; domain_reports = print_domain_summary; printf "OVERALL" строку с (%.2fs, %.1f tok/s, mode=, win=, stride=). args.out_path пуст → return. Иначе bench::write_json: {model, corpus, mode, prefill_eval_stride, prefill_tail_tokens, prefill_tokens_processed, corpus_token_ids_fnv1a64, vocab_size, window, stride, docs, tokens, sum_nll, mean_nll, ppl, elapsed_s, tok_per_s, domains, documents}.
+
+### ppl(argc, argv) → int
+- PplFlags args; ArgParser("seppia ppl", "Compute exact teacher-forced cross-entropy NLL and perplexity via LogitsSession."); add_flags; parse.
+- opt = build_engine_options(ap, args.engine); check_flags(args, opt, args.engine.gpu_plan) → invalid_argument → usage + error; return 2.
+- opt = ppl_eval::make_ppl_options(opt, ap.given("--vision"), ap.given("--vision-path")); args.engine.gpu_plan → run_gpu_plan_dry_run(opt, has_out, out_path).
+- docs = ppl_eval::load_corpus(path); filters = split_csv(args.domains_filter); res = evaluate_corpus. res.total_tokens == 0 → stderr "seppia ppl: no scoreable tokens found in <corpus>"; return 1. emit_ppl_report. return 0.
+- catch → fprintf "seppia ppl: <what>"; return 1.

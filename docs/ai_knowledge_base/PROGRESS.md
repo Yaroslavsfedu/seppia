@@ -35,18 +35,18 @@
 - [x] src/cli/main.cpp
 - [x] src/cli/models_preset.cpp
 - [x] src/cli/models_preset.h
-- [ ] src/cli/opencode.cpp
-- [ ] src/cli/opencode.h
-- [ ] src/cli/plan_core.cpp
-- [ ] src/cli/plan_core.h
-- [ ] src/cli/plan.cpp
-- [ ] src/cli/plan_format.cpp
-- [ ] src/cli/plan_format.h
-- [ ] src/cli/ppl.cpp
-- [ ] src/cli/ppl_eval.cpp
-- [ ] src/cli/ppl_eval.h
-- [ ] src/cli/sampling_defaults.cpp
-- [ ] src/cli/sampling_defaults.h
+- [x] src/cli/opencode.cpp
+- [x] src/cli/opencode.h
+- [x] src/cli/plan_core.cpp
+- [x] src/cli/plan_core.h
+- [x] src/cli/plan.cpp
+- [x] src/cli/plan_format.cpp
+- [x] src/cli/plan_format.h
+- [x] src/cli/ppl.cpp
+- [x] src/cli/ppl_eval.cpp
+- [x] src/cli/ppl_eval.h
+- [x] src/cli/sampling_defaults.cpp
+- [x] src/cli/sampling_defaults.h
 - [x] src/cli/serve_args.cpp
 - [x] src/cli/serve.cpp
 - [x] src/cli/sfumato_ui.cpp
