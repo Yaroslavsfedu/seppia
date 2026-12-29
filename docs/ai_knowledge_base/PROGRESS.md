@@ -474,10 +474,10 @@
 - [x] src/models/deepseek/kernels/dspark.cu
 - [x] src/models/deepseek/kernels/engram.cu
 - [x] src/models/deepseek/kernels/vision.cu
-- [ ] src/models/deepseek/load.cpp
-- [ ] src/models/deepseek/load.h
-- [ ] src/models/deepseek/names.cpp
-- [ ] src/models/deepseek/names.h
+- [x] src/models/deepseek/load.cpp
+- [x] src/models/deepseek/load.h
+- [x] src/models/deepseek/names.cpp
+- [x] src/models/deepseek/names.h
 - [ ] src/models/deepseek/probe.cpp
 - [ ] src/models/deepseek/probe.h
 - [ ] src/models/deepseek/prompt.cpp
