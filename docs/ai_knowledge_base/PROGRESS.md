@@ -661,8 +661,8 @@
 - [x] src/serve/pipeline.h
 - [x] src/serve/protocol.cpp
 - [x] src/serve/protocol.h
-- [ ] src/serve/reactor.cpp
-- [ ] src/serve/reactor.h
+- [x] src/serve/reactor.cpp
+- [x] src/serve/reactor.h
 - [ ] src/serve/responses.cpp
 - [ ] src/serve/router.cpp
 - [ ] src/serve/router.h
