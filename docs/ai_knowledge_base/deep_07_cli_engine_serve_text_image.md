@@ -490,3 +490,18 @@ HUD сервера (live-табло): форматирование строк, H
 ### Hud
 - Refresh = function<void(HudState&)>. ctor(); dtor(); copy deleted. start(Refresh, rows); stop(). PImpl (Impl).
 
+## src/cli/main.cpp (66 строк)
+
+Точка входа CLI seppia: диспетч по argv[1]. Зависит от cli/args.h, cli/commands.h, core/os.h.
+
+### Анонимный неймспейс
+- Command = int(*)(int, char**).
+- k_commands = array<pair<sv, Command>, 8>: serve→cli::serve, bench→cli::bench, ppl→cli::ppl, validate→cli::validate, warmup→cli::warmup, suffix-build→cli::suffix_build, doctor→cli::doctor, plan→cli::plan.
+
+### main(argc, argv) → int
+- os::configure_allocator(); os::enable_utf8_output(). cmd = argc > 1 ? argv[1] : "".
+- Совпадение с k_commands → run(argc − 1, argv + 1).
+- "--version" / "-V" / "version" → printf "seppia v<version>"; return 0.
+- "help" && argc > 2 → topic = argv[2]; по all_command_schemas(): sc.name == topic → fwrite(sc.parser.help(false)); return 0.
+- is_help = cmd.empty() || "-h" || "--help" || "help". !is_help → stderr "seppia: unknown command '<cmd>'\n\n". Usage-блок (stdout если help, иначе stderr): "usage: seppia <command> [MODEL] [options]" + список команд (serve/warmup/suffix-build/bench/ppl/validate/plan/doctor с описаниями) + "-V, --version print the version" + "seppia <command> --help lists common options; --help-all lists every option.". return is_help ? 0 : 2.
+

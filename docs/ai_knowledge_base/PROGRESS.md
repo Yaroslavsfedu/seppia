@@ -32,7 +32,7 @@
 - [x] src/cli/history.h
 - [x] src/cli/hud.cpp
 - [x] src/cli/hud.h
-- [ ] src/cli/main.cpp
+- [x] src/cli/main.cpp
 - [ ] src/cli/models_preset.cpp
 - [ ] src/cli/models_preset.h
 - [ ] src/cli/opencode.cpp
