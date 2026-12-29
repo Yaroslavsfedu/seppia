@@ -3709,3 +3709,117 @@ Prometheus-экспорт метрик + гистограммы латентно
 
 ### const string& openapi_spec_json()
 - static const string k_cached = dump(format_openapi_spec()); return k_cached.
+
+## src/serve/pipeline.h (186 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Forward-decl: text::GrammarCache, ModelRouter, StatsHistory, RequestRecord, RouterStatus. Зависит от core/os.h, seppia/engine.h, serve/media.h.
+
+Комментарий lock-order: stop_mu → drain_mu → router_mu_ → slot_mu → loop_mu_ → kv_pool_mu_ → tier_mu_.
+
+### enum class PumpStatus : uint8
+- {more = 0, eof_clean = 1, abort_close = 2}.
+
+### struct WriteBuf
+- {string data; size_t head = 0}. pending() → head < size ? size − head : 0. empty() → head ≥ size. readable() → span<const byte>(data.data() + head, pending()). capacity() → data.capacity().
+- void advance(size_t n) noexcept; void compact() noexcept; void append(string_view); void append_owned(string); void append_chunked(string_view); void clear_and_trim(size_t max_keep_capacity) noexcept.
+
+### class TaskPool
+- ctor(int num_threads, string_view label, size_t max_pending = SIZE_MAX); ~TaskPool() noexcept; copy deleted.
+- uint64_t alloc_id() noexcept; bool submit(uint64_t id, function<void()>); bool submit(function<void()>); bool cancel_queued(uint64_t id) noexcept; void stop() noexcept.
+- int thread_count() const noexcept (acquire); uint64_t caught_exceptions() const noexcept (acquire, test-hook).
+- Приватно: void worker() noexcept. Поля: const string label_; const size_t max_pending_; atomic<uint64> next_id_{1}, caught_exceptions_{0}; atomic<int> thread_count_{0}; mutex stop_mu_; condition_variable stop_cv_; bool stop_in_progress_ = false, stopped_ = false; mutex mu_; condition_variable cv_; deque<pair<uint64, function<void()>>> tasks_; bool stopping_ = false; vector<thread> threads_.
+
+### Функция
+- **uint64_t siphash24(uint64_t k0, uint64_t k1, span<const uint8> data) noexcept**.
+
+### struct Zdr (trivially copyable)
+- {bool enabled = false; array<uint64, 2> salt{0, 0}}.
+- static array<uint64, 2> csprng_salt(); static const array<uint64, 2>& process_salt() noexcept; static Zdr make(bool enabled = false).
+- bool active() const noexcept; allows_cache()/allows_remote_fetch()/allows_telemetry_payload() → !active(); should_cache_prompt(requested) → !active() && requested.
+- string redact_error(string_view msg) const; string redact_internal(string_view prefix, string_view msg) const.
+- tier::TenantKey derive_tenant(cache_ns_header, presented_api_key, isolation = tenant) const noexcept.
+
+### Функции
+- **tier::TenantKey derive_tenant_key(cache_ns_header, presented_api_key, isolation = tenant) noexcept** (public-api hook).
+- **string compute_prefix_hash_hex(model_id, tenant_ns, prompt_ids, model_hash = 0, edit_hash = 0)**.
+- **string resolve_request_id(incoming, bool& invalid_crlf)**.
+
+### struct CacheCounts
+- {image_entries = 0; image_bytes = 0; history_requests = 0; log_entries = 0}.
+
+### class Caches
+- ctor(Zdr zdr, ImageCacheConfig image_cfg = {}, ModelRouter* router = null, StatsHistory* history = null) noexcept; copy deleted.
+- const Zdr& zdr() noexcept; bool is_zdr() noexcept; ImageCache& image_cache() (+ const); ImageCache* image_cache_for_request() → zdr_.allows_cache() ? &image_cache_ : null.
+- bool allow_prompt_cache(bool requested) noexcept → zdr_.should_cache_prompt. tier::TenantKey derive_tenant(...) noexcept → zdr_.derive_tenant.
+- void suppress_grammar_if_zdr(text::GrammarCache&) const noexcept; void record_request(RequestRecord); void clear_transient() noexcept.
+- RouterStatus clear_all(model_id = {}, mask = all, cancel = {}, timeout_s = nullopt); void disable() noexcept; CacheCounts counts() const.
+- Поля: Zdr zdr_; ImageCache image_cache_; ModelRouter* router_ = null; StatsHistory* history_ = null.
+
+## src/serve/pipeline.cpp (424 строки)
+
+WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс seppia::serve. Зависит от core/{log,math,parse}.h, serve/{history,reactor,router}.h, text/grammar.h.
+
+### Анонимный неймспейс
+- k_sip_k0 = 0x7365707069613234 ("seppia24"); k_sip_k1 = 0x7072656669786873 ("prefixhs"); k_prefix_hash_max_tokens = 256; k_write_buf_compact_min_bytes = 4096.
+- **rotl64(x, b)** — (x << b) | (x >> (64 − b)).
+- **sip_round(v0, v1, v2, v3)** — v0 += v1; v1 = rotl(v1, 13); v1 ^= v0; v0 = rotl(v0, 32). v2 += v3; v3 = rotl(v3, 16); v3 ^= v2. v0 += v3; v3 = rotl(v3, 21); v3 ^= v0. v2 += v1; v1 = rotl(v1, 17); v1 ^= v2; v2 = rotl(v2, 32).
+- **siphash_sv(k0, k1, sv)** — siphash24 на байтах string_view.
+- **load_le64(p)** — LE-сборка 8 байт.
+- **random_nonzero_u64(fallback_seed)** — os::try_random_bytes(8 байт) → v != 0 → v. Иначе static atomic counter{1}; c = fetch_add(relaxed); mixed = splitmix64(fallback_seed ^ (c·0x9E3779B97F4A7C15)); return mixed != 0 ? mixed : 1.
+
+### WriteBuf
+- **advance(n)** — n ≥ pending → data.clear(); head = 0. Иначе head += n.
+- **compact()** — head == 0 → return. head ≥ size → clear. head ≥ 4096 && head·2 ≥ size → memmove(data, data + head, rem); resize(rem); head = 0.
+- **append(src)** — пусто → return. empty() → data.assign; head = 0; return. head > 0 && size + src > capacity → memmove-compact. Иначе compact(). data.append(src).
+- **append_owned(src)** — пусто → return. empty() → data = move(src); head = 0. Иначе append(src).
+- **append_chunked(payload)** — пусто → return. hdr = snprintf("%zx\r\n", payload.size()); n > 0 → append(hdr). append(payload). append("\r\n").
+- **clear_and_trim(max_keep_capacity)** — data.clear(); head = 0; capacity > max → shrink_to_fit().
+
+### TaskPool
+- **ctor(num_threads, label, max_pending)** — max_pending_ = max(1, max_pending). n = max(1, num_threads). threads_.emplace_back(worker) × n; catch → stop(); throw. thread_count_ = threads_.size() (release).
+- **~TaskPool()** — stop().
+- **alloc_id()** — next_id_.fetch_add(1, relaxed).
+- **submit(id, fn)** — под mu_: stopping_ || tasks_.size() ≥ max_pending_ → false. tasks_.emplace_back(id, move(fn)). cv_.notify_one(). true.
+- **submit(fn)** — submit(0, move(fn)).
+- **cancel_queued(id)** — под mu_: поиск по id → dropped = move(fn); erase. removed = (bool)dropped; dropped = nullptr. return removed.
+- **stop()** — под unique_lock(stop_mu_): stopped_ → return. stop_in_progress_ → wait(!stop_in_progress_); return. stop_in_progress_ = true; local_threads.swap(threads_). Под mu_: stopping_ = true; dropped.swap(tasks_). dropped.clear(). cv_.notify_all(). По local_threads: join. thread_count_ = 0. Под stop_mu_: stop_in_progress_ = false; stopped_ = true. stop_cv_.notify_all().
+- **worker()** — цикл: unique_lock(mu_); cv_.wait(stopping_ || !tasks_.empty()); stopping_ → return. fn = move(front.second); pop_front. try fn() catch exception → caught_exceptions_++ (acq_rel); !is_zdr → log::error(label + " worker error: " + what) (внутри try/catch). catch (...) → аналогично "unknown exception".
+
+### uint64_t siphash24(k0, k1, data)
+- v0 = 0x736f6d6570736575 ^ k0; v1 = 0x646f72616e646f6d ^ k1; v2 = 0x6c7967656e657261 ^ k0; v3 = 0x7465646279746573 ^ k1.
+- nblocks = size/8. По блоку: m = load_le64; v3 ^= m; sip_round ×2; v0 ^= m.
+- b = uint64(size) << 56; tail = данные после блоков; rem = size & 7; по i < rem: b |= tail[i] << (i·8). v3 ^= b; sip_round ×2; v0 ^= b.
+- v2 ^= 0xff; sip_round ×4. return v0 ^ v1 ^ v2 ^ v3.
+
+### Zdr
+- **csprng_salt()** — 8 попыток: os::random_bytes(16 байт) → out; out != {0,0} → return. Иначе out = {k_sip_k0, k_sip_k1}.
+- **process_salt()** — static: try_random_bytes → ненулевой → return. Иначе now = steady_clock count; pid = os::process_id(); out[0] = splitmix64(k0 ^ now ^ pid); out[1] = splitmix64(k1 ^ (now·golden) ^ pid); оба нулевые → {k0, k1}.
+- **make(enabled)** — Zdr{enabled, csprng_salt()}.
+- **active()** — enabled || log::is_zdr().
+- **redact_error(msg)** — active → log::sanitize_error_for_log(msg); иначе string(msg).
+- **redact_internal(prefix, msg)** — active → "internal error"; иначе prefix + msg.
+- **derive_tenant(cache_ns_header, presented_api_key, isolation)** — pk = (salt != 0) ? salt : process_salt(). active → TenantKey{random_nonzero_u64(pk[0] ^ pk[1]), false}. isolation == off → {0, false}. key = trim(presented_api_key); raw = trim(cache_ns_header).
+  - raw не пуст: k0 = pk[0]; k1 = pk[1]; key не пуст → key_tag = siphash_sv(pk[1], pk[0], key); k0 ^= key_tag; k1 ^= key_tag·golden. h = siphash_sv(k0, k1, raw). return {h != 0 ? h : 1, true}.
+  - isolation == tenant: key пуст → {0, false}. h = siphash_sv(pk[1], pk[0], key). return {h != 0 ? h : 1, true}.
+  - Иначе (global): {0, true}.
+
+### derive_tenant_key(...) — Zdr{false, process_salt()}.derive_tenant(...).
+
+### compute_prefix_hash_hex(model_id, tenant_ns, prompt_ids, model_hash, edit_hash)
+- n = min(prompt_ids.size(), 256). buf: model_id bytes + 0 + push_le(tenant_ns, 8) + push_le(model_hash, 8) + push_le(edit_hash, 8) + по i < n: push_le(uint32(prompt_ids[i]), 4).
+- return os::hex_u64(siphash24(k_sip_k0, k_sip_k1, buf)).
+
+### resolve_request_id(incoming, invalid_crlf)
+- invalid_crlf = false. incoming пуст → random_request_id().
+- По символам: '\r'/'\n' → invalid_crlf = true; return {}.
+- size > 128 → random_request_id(). По символам: < 0x21 || > 0x7E → random_request_id().
+- return string(incoming).
+
+### Caches
+- **ctor(zdr, image_cfg, router, history)** — image_cache_(ImageCacheConfig{enabled = image_cfg.enabled && !zdr.active(), max_entries, max_bytes}), router_, history_.
+- **suppress_grammar_if_zdr(grammar)** — zdr_.active() → grammar.clear_cache().
+- **record_request(record)** — history_ → history_->record_request(move(record)).
+- **clear_transient()** — image_cache_.clear().
+- **clear_all(model_id, mask, cancel, timeout_s)** — clear_transient(). !router_ → {RouterError::none, {}}. return router_->clear_caches(...).
+- **disable()** — image_cache_.set_enabled(false).
+- **counts()** — img = image_cache_.stats(). return {image_entries = img.entries, image_bytes = img.bytes, history_requests = history_ ? recent_request_count() : 0, log_entries = zdr_.active() ? 0 : log::recent(200).size()}.
