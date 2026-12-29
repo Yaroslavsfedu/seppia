@@ -833,7 +833,7 @@ Walk-селектор (последовательный draft) solo и batch. `s
 - **`RuntimeBuffers`** — {ring, checkpoint, scratch, params, batch_params, taps, kv_proj, embed, map}.
 - **`k_stage_rows = k_max_batch_draft_rows` (128); `k_cascade_io_bytes = 256`**; static_assert k_stage_rows ≥ k_max_block_size.
 - **`allocate_runtime(heap, cfg, plan, slot_bytes, scratch, embed_on_host)`** — ring/checkpoint = slot_bytes; scratch = peak; params/batch_params; taps = k_stage_rows·hidden·num_taps·2; kv_proj = k_stage_rows·2·kv_dim·num_layers·2; embed (host) = k_stage_rows·hidden·2; map = plan.map_elems·4.
-- **`pinned_bytes(cfg, plan, embed_on_host, host_codebook_bytes)`** — uploads = k_bounce_count · align2(page)(k_bounce_bytes + 2·align); runtime = align(cascade 256) + align(BatchDeviceParams) + align(hot_pin) + align(embed);返回 pin(codebooks) + max(uploads, runtime).
+- **`pinned_bytes(cfg, plan, embed_on_host, host_codebook_bytes)`** — uploads = k_bounce_count · align2(page)(k_bounce_bytes + 2·align); runtime = align(cascade 256) + align(BatchDeviceParams) + align(hot_pin) + align(embed);возвращает pin(codebooks) + max(uploads, runtime).
 - **`Candidate`** — {Placement choice; Scratch scratch; CompactQ4 compact; ShortlistTierPlan shortlist; arena_bytes; stage_bytes}. **`Layout = vector<Candidate>`**.
 - **`draft_paths(facts)`** — {l2_evict_first = facts.has_l2_evict_first; pdl = facts.has_pdl}.
 - **`supports_format(cfg, format)`** — bf16 || int8 || (int4 && hidden/q_dim/inter % 128 == 0).
