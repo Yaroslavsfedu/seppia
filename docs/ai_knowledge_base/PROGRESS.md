@@ -542,9 +542,9 @@
 - [x] src/models/muse_glimmer/vision.h
 - [x] src/models/muse_glimmer/vision_layout.cpp
 - [x] src/models/muse_glimmer/vision_layout.h
-- [ ] src/models/nemochonk/arch.h
-- [ ] src/models/nemochonk/batch.cpp
-- [ ] src/models/nemochonk/decode.cpp
+- [x] src/models/nemochonk/arch.h
+- [x] src/models/nemochonk/batch.cpp
+- [x] src/models/nemochonk/decode.cpp
 - [ ] src/models/nemochonk/internal.h
 - [ ] src/models/nemochonk/kernels/gdp.cu
 - [ ] src/models/nemochonk/kernels/gdp_wy.cu
