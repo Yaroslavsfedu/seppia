@@ -2712,3 +2712,47 @@ Radix-select top-k/top-p/min-p truncation + online-softmax статистики 
 - **`sampling_probs(logits, rows, vocab, stride, params, probs, ws, stream)`** — проверки (rows ≥ 0, vocab > 0, stride ≥ vocab; temperature > 0; null); rows == 0 → return; eff_temp/inv_t/softcap/inv_softcap; rows ≤ k_split_fast_max_rows → split-путь: plain_sampling → softmax_stats + softmax_write; иначе launch_truncation(need_stats = true) + (top_p < 1 || min_p) → trunc_kept + trunc_write. Иначе dist_single_cta_kernel<1><<<rows, k_block>>>.
 - **`sample(logits, rows, vocab, stride, params, rng, out, ws, stream)`** — проверки; rows == 0 → return; is_greedy_params → argmax; rows ≤ k_split_fast_max_rows → split-путь: !plain_sampling → launch_truncation(need_stats = false), thr = wv.trunc.thr; launch_select_gumbel_logit(logits, rows, vocab, stride, softcap, inv_t, rng.seed, rng.counter++, thr, wv, out, stream). Иначе dist_single_cta_kernel<0><<<rows, k_block>>>(…, rng.seed, rng.counter++, out, null).
 
+## src/kernels/head/select.cu (906 строк)
+
+Select-ядра head: argmax (single-CTA и split), Gumbel-сэмплирование, residual-верификация speculate-декода (dense/sparse/distribution), top-k CDF-сэмплирование, tree-верификация, softcap. `seppia::kernels::head`.
+
+### Константы
+`k_res_threads = 256`; `k_res_per = 4`; `k_res_span = 1024` (static_assert == k_residual_span). **`residual_blocks(vocab)`** = ceil(vocab / 1024).
+
+### Ядра
+- **`argmax_single_cta_kernel`** — `__launch_bounds__(k_block)`; grid = rows; float4-путь (v4 = vocab >> 2): update_best по f.x/y/z/w если > −inf; хвост (v4<<2)+tid < vocab; block_argmax → out (INT_MAX → −1).
+- **`finalize_part_argmax(r, b, parts, bv, bi, red, part, done, out)`** — fast_argmax; thread 0 → __stcg part.v/i[b]; finish_nparts; последний CTA: thread < parts читает partials, fast_argmax → out.
+- **`argmax_fast_kernel`** — `__launch_bounds__(k_fast)`; grid (parts, rows); for_each_part → update_best; finalize_part_argmax.
+- **`enum SelectScore { gumbel_logit, gumbel_prob }`**.
+- **`select_gumbel_kernel<k_score>`** — `__launch_bounds__(k_fast)`; grid (k_fast_parts = 256, rows); has_thr = thr != null; gumbel_logit: z = transform_logit; s = z + gumbel(seed, counter, r, v) (пропуск z == −inf или key < thr); gumbel_prob: x > 0 → s = log(x) + gumbel; update_best; finalize_part_argmax.
+- **`uniform_kernel`** — out[i] = random_bits(seed, counter, 0xFFFFFFFF, i) / 16777216.0f.
+- **`greedy_accept_kernel`** — grid (1,1); n = count_dev ? clamp : n_cap; acc = длина общего префикса drafts/target; out->accepted = acc; out->next = target[acc].
+- **`res_block_sum(v, smem)`** — warp_reduce_sum → smem → thread 0 сумма → smem[0].
+- **`q_of(draft_logits, draft_stride, r, x, temperature, qstats)`** — q(x) = exp(s − qstats[2r]) / qstats[2r+1], где s = draft_logits[r·stride + x] / temperature.
+- **`residual_kernel<Dist>`** — `__launch_bounds__(k_res_threads)`; grid = residual_blocks(vocab); thread 0: acc-цикл по драфтам: d валиден; pd = p[acc·vocab + d]; lhs = Dist ? u[acc]·q(d) : u[acc]; !(lhs < pd) → break; sh_acc/sh_aux; block 0 пишет out->accepted. Затем каждый блок: resid[x] для своего 1024-окна: Dist → w = max(p − exp(da[x]/T − qm)/qs, 0); иначе x == sh_aux → 0; res_block_sum → ws_sum[blockIdx.x].
+- **`sample_sparse_topk_kernel`** — `__launch_bounds__(32)`; один варп: val/cid по lane < k_elems; lane 0: u = random_bits(seed, step_idx, 0x53504152, 0)/2^24; warp_sample_sparse_topk → out_token, sparse_ids/probs, top_prob.
+- **`residual_sparse_kernel`** — как residual_kernel, но qd = Σ sparse_probs по id == d; условие break: !(qd > 0) || !(u·qd < pd); затем локальный список sparse-ид в окне блока (ballot + popc-компрессия в sh_local_id/q), resid[x] = max(p − qx, 0).
+- **`residual_fallback_kernel`** — если Σ ws_sum ≤ 0 (нет валидных residual-масс): resid = p[accepted] целиком.
+- **`compute_sorted_topk_probs(vals, k, temperature, top_p, min_p, softcap, probs)`** — device: vals[0] невалиден → все 0; greedy (temperature < 1e-6) → probs[0] = 1; иначе z_i = transform_logit; min_z = min_p ≥ 1 ? zmax : min(zmax + log(min_p), zmax); w = exp(z − zmax) (i == 0 || z ≥ min_z); нормализация; top_p ∈ (0,1): cdf-обрезка (keep = i == 0 || (p > 0 && cdf < top_p)), renorm kept_sum.
+- **`sample_cdf_topk(ids, probs, k, u)`** — первый i с cdf > u; fallback последний ненулевой или −1. **`sample_cdf_topk_f64`** — double-вариант.
+- **`sample_topk_kernel`** — `__launch_bounds__(32)`; grid = rows; thread 0 только: compute_sorted_topk_probs; u = random_bits(seed, counter + r, 0x544F504B, 0)/2^24; out[r] = sample_cdf_topk.
+- **`verify_accept_topk_kernel`** — `__launch_bounds__(32)`; thread 0: n = min(m − 1, clamp(count_dev)); без sparse: по каждому драфту compute probs + u (0x544F504B) → pred; pred != drafts[acc] → return (accepted = acc, next = pred); иначе на acc == n: accepted = n, next = sample. Со sparse: pd = prob драфта в top-k; qd = Σ sparse_probs по id; !(qd > 0) || !(u·qd < pd) → break; resid[k] = max(probs[k] − qx, 0) (double), renorm; u_res = (random64(seed, counter+1, 0x544F504B, 0) >> 11) / 2^53; out->next = sample_cdf_topk_f64.
+- **`verify_accept_tree_greedy_kernel`** — `__launch_bounds__(32)`; thread 0: обход дерева: pred = target_argmax[cur]; emitted[accepted] = pred; поиск next_c среди children (child_mask & prefix_bitmask_u64(n_nodes), token == pred, c > cur); нет ребёнка или accepted + 1 ≥ n_nodes → accept_out/commit_out (count = accepted + 1, path[0..accepted] = int16 узлы); иначе accepted++, cur = next_c.
+- **`verify_accept_tree_topk_kernel`** — то же, но pred = sample_cdf_topk по top-k узла (u = random_bits(seed, counter + accepted, 0x544F504B, 0)).
+- **`apply_logit_softcap_kernel`** — `__launch_bounds__(256, 4)`; grid-stride: softcap > 0 → logits[i] = softcap·tanhf(logits[i]·scale); иначе logits[i] *= scale.
+
+### detail
+- **`launch_select_gumbel_logit(logits, rows, vocab, stride, softcap, inv_t, seed, counter, thr, ws, out, stream)`** — inv_softcap = softcap > 0 ? 1/softcap : 0; select_gumbel_kernel<gumbel_logit><<<(256, rows), k_fast>>> с ws.select/select_done.
+
+### Публичные функции
+- **`argmax(logits, rows, vocab, stride, out, ws, stream)`** — проверки (rows ≥ 0, vocab > 0, stride ≥ vocab; 16-байт-выравнивание logits; stride % 4 == 0); rows ≤ k_split_fast_max_rows → argmax_fast_kernel(parts = fast_parts_for(rows)); иначе argmax_single_cta_kernel<<<rows, k_block>>>.
+- **`uniform(n, rng, out, stream)`** — uniform_kernel<<<ceil(n/256), 256>>>; rng.counter++.
+- **`verify_accept_greedy(target_argmax, m, proposal, out, stream)`** — m ∈ 1..64; n_cap = max_tokens > 0 ? min(m−1, max_tokens) : m−1; greedy_accept_kernel<<<1, 1>>>.
+- **`verify_accept(target_logits, m, vocab, stride, proposal, params, rng, scratch, out, ws, stream)`** — проверки; greedy или forced_target_dev → argmax в wv.verify.target_argmax + greedy_accept_kernel; иначе sampling_probs в scratch.probs_f32; uniform(n_cap) в wv.verify.uniforms; residual_blocks ≤ k_max_residual_blocks; use_sparse → residual_sparse_kernel; proposal.mode == distribution → (qstats null && n_cap > 0 → launch_qstats) residual_kernel<true>; иначе residual_kernel<false>; затем residual_fallback_kernel; затем select_gumbel_kernel<gumbel_prob><<<(256, 1)>>> по resid_f32 → out->next.
+- **`sample_sparse_topk(cand_ids, cand_logits, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, out_token, sparse_ids_out, sparse_probs_out, stream, top_prob_out = null)`** — k_elems ∈ 1..32; kernel<<<1, 32>>>.
+- **`sample_topk(topk_ids, topk_vals, rows, top_k, params, rng, out, stream)`** — top_k ≤ k_max_pruned_topk; ctr = rng.counter; rng.counter += rows; kernel<<<rows, 32>>>.
+- **`verify_accept_topk(topk_ids, topk_vals, m, top_k, proposal, params, rng, out, stream)`** — ctr; rng.counter += use_sparse ? 2 : m; kernel<<<1, 32>>>.
+- **`verify_accept_tree_greedy(target_argmax, tree_spec, accept_out, commit_out, emitted_out, stream)`** — kernel<<<1, 32>>>.
+- **`verify_accept_tree_topk(topk_ids, topk_vals, top_k, tree_spec, params, rng_seed, rng_counter, accept_out, commit_out, emitted_out, stream)`** — kernel<<<1, 32>>>.
+- **`apply_logit_softcap(logits, elems, output_multiplier, softcap, stream)`** — elems == 0 → return; !has_cap && multiplier == 1 → return; проверки finite/≥0; scale = has_cap ? multiplier/softcap : multiplier; blocks = min(ceil(elems/256), 4096); apply_logit_softcap_kernel.
+
