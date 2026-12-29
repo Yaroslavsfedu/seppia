@@ -5466,3 +5466,43 @@ Forward-путь Qwen4: HC (hyper-connection) mix, PLE-слой, GDN-слой, Q
   - forward_step(c, key, batch_req); run_step_graph(key, allow_graph, batch_req); flush_pending_gdn_if_needed(stream); commit_solo_non_gdn_deferred(keep_tokens, round_pos, compact_tree, need_dflash_taps, s); ensure_mega_rollback_arena(); snapshot_mega_rollback_state(round_pos, tree_m, s); rollback_mega_truncated_state(keep_commit, keep_tokens, raw_tokens, round_pos, s); measure_decode_scratch_bytes(max_batch_rows); measure_slot_state_bytes(); measure_spec_verify_row_bytes(); kv_page_bytes_total(); allocate_batch_state(cfg); seal_step_all_layers(m, block_table, stream); slot0_block_table(); wants_sparse_qsa(max_kv_tokens); can_overlap_draft_ctx_proj(rows); current_step_flags(paged, sparse_qsa, draft_ctx_proj); set_l2_window_suspended(suspend); sync_pending_draft_prompt() override.
 - Поля: cfg_, model_, edit_plan_, stream_ (OwnedStream), weights_ (unique_ptr<Weights>), state_ (unique_ptr<State>), vision_ (unique_ptr<VitMergerEncoder>), drafter_, tap_slot_ (vector<int>), num_taps_, wants_raw_hc_, step_graphs_ (StepGraphCache<monostate, 512>), solo_draft_policy_ (DraftCostModel), verify_widths_, graphs_enabled_ = true, force_sparse_qsa_warmup_ = false.
 
+## src/models/qwen4/kernels.h (246 строк)
+
+Объявления CUDA-ядер семейства `seppia::models::qwen4::kernels_q4`. Зависит от kernels/common/{slot_input,tree_spec}.h, kernels/dense/dense.h, kernels/head/head.h, weights/host_table.h, models/common/hybrid.h, models/qwen4/arch.h, seppia/{gpu_facts,kv,weights}.h.
+
+### Using-объявления из hybrid_ops
+apply_imrope_neox_bf16, apply_solo_step_args, compact_batch_rows_u16, compact_rows_u16, copy_strided_bf16, gdn_compute_gates_strided, grouped_rms_norm_bf16, hc_post_combine, hc_post_combine_moe_slots, mask_inactive_router_rows, mtp_concat_eh_bf16, mtp_gather_slot_hc, mtp_gather_step_tokens, mtp_sample_batch_step_tokens, mtp_scatter_draft_step_tokens, patch_batch_draft_tokens, patch_batch_tree_specs, q_extract_rmsnorm, qsa_qkv_prep_bf16, qsa_qkv_prep_slots_bf16, QsaDirectKvStore, scale_bf16_unpad, select_last_row_bf16, select_row_bf16, SoloStepArgs, SoloStepOut, split_cols_bf16, split_qkv_bf16, verify_accept_tree_topk_dev, zero_inactive_rows_bf16.
+
+### Функции (объявления)
+- **broadcast_hc_init(embed, hc_state, tokens, hidden, hc_count, stream)** — инициализация HC-состояния из embedding (broadcast по hc_count).
+- **hc_silu_div_and_inject(src, raw_inject, lo_out, inject_out, tokens, lo_dim, hc_count, merged_inject, stream, q8_qs = null, q8_ds = null) → bool** — SiLU+деление+inject; возвращает lo_q8_ready.
+- **hc_pre_mix(xn, gate, mixed, tokens, hidden, hc_count, stream, taps = null, num_taps = 0, tap_slot = −1, q8_qs = null, q8_ds = null) → bool**.
+- **qsa_idx_prep_bf16(qk_src, src_row_stride, q_norm_w, q_out, k_out, tokens, idx_q_heads, idx_kv_heads, head_dim, rotary_dim, eps, rope_theta, pos0, pos_dev, prepare_q, copy_k, stream, tree_depth_dev = null)** — подготовка indexer q/k (rms + rope).
+- **ple_gate_value(key_normed, query_normed, value, gated_out, tokens, hc_count, hidden, stream)** — PLE gating.
+- **ple_dilated_conv1d_silu_add(x_norm, gated_val, conv_w, state_in, state_out, hc_state, tokens, channels, conv_k, dilation, stream, state_snapshots = null, commit_tokens = −1, snap_tokens = −1)** — dilated conv1d + SiLU + add к hc_state.
+- **ple_dilated_conv1d_silu_add_deferred(x_norm, gated_val, conv_w, state_in, hc_state, conv_in_stash, tokens, channels, conv_k, dilation, tree_spec, stream)** — отложенный вариант (stash conv_in).
+- **ple_dilated_conv1d_commit(conv_in_stash, state, channels, commit_dev, linear_count, stream, linear_count_dev = null)** — коммит отложенного conv по TreeCommit.
+- **PleDeviceParams** (trivially_copyable, !polymorphic) — {uint64 multipliers[k_max_ple_ngram]; uint32 head_vocab_sizes/head_offsets[k_max_ple_heads]; uint64 total_rows; int ngram_size/heads_per_ngram/n_heads/head_dim; int32 eos_token_id/fallback_token_id; float fp8_scale = 1.0f}.
+- **PleUvaView = weights::HostTableUvaView**.
+- **ple_uva_gather_dequant(storage, table, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16, stream)** — UVA-gather + dequant PLE-таблицы.
+- **ple_gather_dequant_indexed(storage, raw_unique_dev, inv_indices_dev, total_out_rows, head_dim, fp8_scale, out_bf16, stream)** — gather по индексам (dedup-путь).
+- **dequant_ple_scalar(src, storage, scale, elems, dst, stream)**.
+- **mtp_add_broadcast_bf16(h_proj, e_proj, out, tokens, hidden, hc_count, stream)** — MTP: h_proj + broadcast(e_proj).
+- **ple_dilated_conv1d_deferred_slots(x_norm, gated_val, conv_w, state_base, state_slot_stride_elems, hc_state, conv_in_stash, slots_dev, bucket_slots, channels, conv_k, dilation, stream, slot_trees_dev = null)** — batch-версия deferred conv.
+- **ple_dilated_conv1d_commit_slots(conv_in_stash, state_base, state_slot_stride_elems, channels, slots_dev, slot_accepted_dev, bucket_slots, stream, slot_commits_dev = null)** — batch-коммит.
+- **ple_uva_gather_dequant_slots(storage, table, params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows, out_bf16, stream, slot_trees_dev = null)** — batch UVA-gather.
+- **qsa_idx_prep_slots_bf16(qk_src, src_row_stride, q_norm_w, q_out, k_out, slots_dev, bucket_slots, max_rows, idx_q_heads, idx_kv_heads, head_dim, rotary_dim, eps, rope_theta, prepare_q, copy_k, stream, slot_trees_dev = null)** — batch-версия idx prep.
+- k_hc_norm_down_max_tokens = 16.
+- **HcWriteSpec** (trivially_copyable, !polymorphic) — {void* hc_state; const float* inject_w; bool hc_state_is_f32; const bf16* shared_out; const void* shared_gate_logit; bool shared_gate_is_f32; const float* cvec_dir}.
+- **supports_hc_norm_down_fp8(tokens, hidden, hc_lowrank, down, inject) → bool**.
+- **hc_norm_down_fp8(hc_state, tokens, hidden, hc_lowrank, hc_norm, down, inject, eps, xn_out, lo_out, inject_out, ws, facts, paths, stream, q8_ws = {})** — fused RMS-norm + down-proj + inject в fp8.
+- **hc_mix_fp8(lo_bf16, xn_bf16, tokens, w_up, mixed_out, ws, facts, paths, stream, taps = null, num_taps = 0, tap_slot = −1)** — fused HC mix в fp8.
+- **hc_write_fp8(x_bf16, tokens, w_proj, spec, ws, facts, paths, stream)** — fused проекция attn-out с записью HC.
+- **HcPrefillQuant** — enum {none = 0, fp8 = 1, int8 = 2}.
+- **HcReadPrefillArgs** (trivially_copyable, !polymorphic) — {hc_state; hc_state_ro; tokens; hidden; hc_count; eps = 1e-6f; block_bf16; moe_down_bf16; moe_wts; moe_top_k; shared_out; shared_gate_logit; inject_in; cvec_dir; next_norm_w; next_inject (Dense); rs_out; xn_bf16_out; xq_out; xs_out; next_inject_out; quant_mode}.
+- **supports_hc_read_prefill(hidden, hc_count) → bool**; **supports_hc_read_inject(w, hc_count, hidden) → bool**.
+- **hc_read_prefill(args, stream)** — fused prefill-чтение HC-состояния (rms + квантование + inject).
+- **hc_silu_div_quant(raw_lo, src_stride, lq_out, ls_out, inject_out, tokens, lo_dim, hc_count, merged_inject, is_fp8, stream)**.
+- **supports_hc_up_pre_mix_prefill(w_up, hidden, hc_count, hc_lowrank, facts) → bool**.
+- **hc_up_pre_mix_prefill(lo_q, lo_s, w_up, hc_state, rs, norm_w, mixed_out, tokens, hidden, hc_count, hc_lowrank, stream, taps = null, num_taps = 0, tap_slot = −1)** — fused pre-mix up-проекции.
+
