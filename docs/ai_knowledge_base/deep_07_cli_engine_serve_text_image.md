@@ -2566,3 +2566,46 @@ k_validate_batch_slots = 4; k_validate_batch_verify_rows = 20.
 - comma = uri.find(','); npos → Error "image data: URI has no data".
 - header = uri[5..comma). Конец header не ";base64" (case-insensitive, marker 7 байт) → Error "image data: URI must be base64-encoded (data:image/png;base64,...)".
 - bytes = decode_base64(uri[comma+1..]); return decode(bytes, limits).
+
+## src/image/resize.cpp (172 строки)
+
+Бокс-фильтр reduce (area-averaging) и bicubic-ресайз (катенуарли-Ke a = −0.75, как OpenCV INTER_AREA-эквивалент по весам). Неймспейс seppia::image. Зависит от image/image.h, algorithm/cmath/stdexcept.
+
+### Анонимный неймспейс
+- **TapSpan** — {first = 0; offset = 0; count = 0} (диапазон входных пикселей для одного выходного).
+- **TapTable** — {vector<TapSpan> spans; vector<float> weights}.
+- **build_taps(in_px, out_px) → TapTable** — step = in_px/out_px (double). По o ∈ [0, out_px): lo = o·step; hi = (o+1)·step. first = min(in_px−1, floor(lo)); last = min(in_px−1, max(first, ceil(hi)−1)); offset = weights.size(); count = last − first + 1; spans[o] = {first, offset, count}. По i ∈ [first, last]: w = max(0, min(hi, i+1) − max(lo, i)); weights.push_back(w); sum += w. Нормализация: weights[offset+i] /= sum.
+
+### vector<uint8> reduce(rgb, height_px, width_px, out_height_px, out_width_px)
+- Любой из: h < 1 || w < 1 || out_h < 1 || out_w < 1 || out_h > h || out_w > w || rgb.size() != h·w·3 → invalid_argument "image::reduce: bad sizes".
+- tx = build_taps(width, out_width); ty = build_taps(height, out_height).
+- Промежуточные строки rows(height·out_width·3 float): по y: src = rgb + y·w·3; dst = rows + y·out_w·3; по x: span = x_spans[x]; w = x_weights + span.offset; p = src + span.first·3; r/g/b = Σ w[i]·p[k] (float); dst = {r, g, b}.
+- row_elems = out_w·3. out(out_h·row_elems uint8); acc(row_elems float). По y: span = y_spans[y]; w = y_weights + span.offset; fill acc 0; по i < span.count: wi = w[i]; src = rows + (span.first + i)·row_elems; acc[j] += wi·src[j]. По j: dst[j] = uint8(clamp(lround(acc[j]), 0, 255)). return out.
+
+### vector<float> resize_bicubic_opencv(rgb, height_px, width_px, out_height_px, out_width_px)
+- bad sizes (h < 1 || w < 1 || out_h < 1 || out_w < 1 || rgb.size() != h·w·3) → invalid_argument "image::resize_bicubic_opencv: bad sizes".
+- out_elems = out_h·out_w·3; out(out_elems). h == out_h && w == out_w → out[i] = rgb[i]·(1/255); return.
+- **CubicFilter** — {int idx[4]; float w[4]}. build_filters(in_px, out_px): scale = in_px/out_px (double); k_a = −0.75. По i: pos = (i + 0.5)·scale − 0.5 (float); base = floor(pos); x = pos − base; y = 1 − x. idx[j] = clamp(base + j − 1, 0, in_px−1). w[0] = k_a·x·y·y; w[1] = ((k_a+2)·x − (k_a+3))·x·x + 1; w[2] = ((k_a+2)·y − (k_a+3))·y·y + 1; w[3] = 1 − w[0] − w[1] − w[2].
+- cols = build_filters(width, out_width); rows = build_filters(height, out_height).
+- По row ∈ rows, col ∈ cols: acc[3] = 0; по j ∈ [0,4): row_off = row.idx[j]·width·3; по i ∈ [0,4): p = rgb + row_off + col.idx[i]·3; w = col.w[i]·row.w[j]; acc[k] += p[k]·w. out[dst++] = clamp(acc[k], 0, 255)·(1/255) для k = 0..2. return out.
+
+## src/image/stb_image_impl.cpp (138 строк)
+
+Бюджетный аллокатор для stb_image + единственная реализация stb (PNG/JPEG/GIF/BMP, без stdio/HDR/linear). Неймспейсы seppia::image::detail и seppia::image.
+
+### seppia::image::detail (анонимный неймспейс)
+- **StbiAllocHeader** — alignas(max_align_t) {size_t size = 0}; k_stbi_header_bytes = sizeof(StbiAllocHeader).
+- **StbiBudgetState** — {limit_bytes = 0; live_bytes = 0; exceeded = false}; thread_local t_stbi_budget.
+- **stbi_budget_malloc(sz)** — sz == 0 → 1. sz > max − header → exceeded = true; nullptr. limit > 0 && (sz > limit || live > limit − sz) → exceeded = true; nullptr. hdr = malloc(header + sz); !hdr → nullptr. hdr->size = sz; live += sz; return hdr + 1.
+- **stbi_budget_free(ptr)** — nullptr → return. hdr = ptr − 1; sz = hdr->size; live = live ≥ sz ? live − sz : 0; free(hdr).
+- **stbi_budget_realloc_sized(ptr, oldsz, newsz)** — !ptr → malloc(newsz). newsz == 0 → free; nullptr. newsz > max − header → exceeded; nullptr. old_sz = hdr->size. limit > 0 && newsz > old_sz: delta = newsz − old_sz; delta > limit || live > limit − delta → exceeded; nullptr. new_hdr = realloc(old_hdr, header + newsz); !new_hdr → nullptr. new_hdr->size = newsz. newsz ≥ old_sz → live += newsz − old_sz; иначе live −= (old_sz − newsz) (с защитой от отрицательного). return new_hdr + 1.
+
+### DecodeScope (seppia::image)
+- **DecodeScope(limit_bytes)** — сохраняет prev_limit_bytes_/prev_live_bytes_/prev_exceeded_ из t_stbi_budget; limit = limit_bytes; live = 0; exceeded = false.
+- **~DecodeScope()** — восстанавливает три поля.
+- **exceeded()** — return t_stbi_budget.exceeded.
+
+### Реализация stb_image (макросы + include)
+- STBI_MALLOC → stbi_budget_malloc; STBI_REALLOC_SIZED(p, oldsz, newsz) → stbi_budget_realloc_sized; STBI_FREE → stbi_budget_free.
+- STB_IMAGE_IMPLEMENTATION; STBI_ONLY_PNG/JPEG/GIF/BMP; STBI_NO_STDIO; STBI_NO_HDR; STBI_NO_LINEAR; STBI_FAILURE_USERMSG; STBI_MAX_DIMENSIONS = 16384.
+- #include <stb/stb_image.h> под подавлением предупреждений: MSVC pragma warning(push, 0); GCC: ignored −Wunused-function, −Wsign-compare, −Wunused-but-set-variable (push/pop diagnostic).

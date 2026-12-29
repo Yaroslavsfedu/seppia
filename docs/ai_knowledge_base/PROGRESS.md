@@ -148,8 +148,8 @@
 - [x] src/engine/validate.h
 - [x] src/image/image.cpp
 - [x] src/image/image.h
-- [ ] src/image/resize.cpp
-- [ ] src/image/stb_image_impl.cpp
+- [x] src/image/resize.cpp
+- [x] src/image/stb_image_impl.cpp
 - [x] src/kernels/attn/attn.h
 - [x] src/kernels/attn/common.cuh
 - [x] src/kernels/attn/decode_lb.cu
