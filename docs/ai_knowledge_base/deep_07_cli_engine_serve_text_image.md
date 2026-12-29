@@ -2378,3 +2378,88 @@ k_default_mixed_itl_ms = 100; k_min_explicit_itl_chunk_tokens = 128; k_min_auto_
 - !files_ → return. current; reserve(files_->files.size()). По inputs: observe(input, current).
 - [planned, observed] = mismatch(files_->files.begin/end, current.begin/end). planned == end && observed == end → return (инвентарь совпал).
 - file = planned == end ? *observed : *planned. throw runtime_error("<path>: source changed during model startup").
+
+## src/engine/validate.h (58 строк)
+
+`#pragma once`. Неймспейс seppia::validate. Forward-decl seppia::models::Model. Зависит от seppia/engine.h, cstdint, memory, span, vector.
+
+### struct BatchVerifyRow
+- {int slot = 0; int round = 0; int step_index = 0; vector<float> logits}.
+
+### class LogitsSession
+- explicit LogitsSession(const Options& options, bool enable_multi_shape = false); ~LogitsSession() noexcept; copy deleted.
+- int max_ctx_tokens() const noexcept; int vocab_size() const noexcept.
+- bool supports_verify_width(int width) const noexcept.
+- bool supports_batch_verify(int min_slots = 4, int min_verify_rows = 20) const noexcept.
+- vector<float> prefill_logits(span<const int32> ids).
+- vector<float> decode_logits(int32 token, int pos).
+- vector<vector<float>> verify_width_logits(span<const int32> prompt, span<const int32> decode_tokens, int width).
+- vector<BatchVerifyRow> verify_batch_rounds_logits(span<const int32> prompt, span<const int32> decode_tokens, int slots = 4, int rows_per_slot = 5, int rounds = 2).
+- Приватные поля: device_index_ = 0; unique_ptr<models::Model> runtime_; batch_verify_enabled_ = false; batch_max_slots_ = 1; batch_max_verify_rows_ = 0; page_tokens_ = 16; reserved_kv_pages_ = 0; kv_resident_active_ = false; vector<int32> slot0_pages_.
+
+## src/engine/validate.cpp (404 строки)
+
+Сессия валидации логитов: prefill/decode/verify-width/verify-batch поверх реального runtime. Неймспейс seppia::validate. Зависит от cuda/{check,stream}.h, weights/edit.h, engine/{live,options}.h, models/common/{model,registry}.h, cuda_runtime.h.
+
+### Анонимный неймспейс
+k_validate_batch_slots = 4; k_validate_batch_verify_rows = 20.
+
+### LogitsSession::LogitsSession(options, enable_multi_shape)
+- device_index_ = options.device_index. cuda::DeviceGuard dev_guard(device_index_).
+- plan_opts = options; plan_opts.use_pruned_unembed = false. enable_multi_shape && plan_opts.max_batch_slots < 4 → plan_opts.max_batch_slots = 4.
+- selection = plan_engine_memory(plan_opts, false). !is_feasible && enable_multi_shape && max_batch_slots изменён → восстановить options.max_batch_slots; перепланировать.
+- !selection.plan.is_feasible → runtime_error "validate::LogitsSession: <reject_reason>".
+- #ifdef NDEBUG: cudaDeviceSetLimit(cudaLimitStackSize, 0).
+- cfg = make_runtime_config(selection, false, enable_multi_shape). edit_plan = weights::edit::upload(selection.edit, null, cfg.model). runtime_ = models::open_model(cfg, move(edit_plan)).
+- spec = runtime_->batch_spec(). pt = spec.page_tokens > 0 ? оно : 16. pages = max(16, ceil_div(fitted_ctx_tokens, pt)). init_pages = (cfg.kv_grow && plan.kv_initial_mapped_pages > 0) ? clamp(kv_initial_mapped_pages, 1, pages) : pages. planned_slots = plan.pool.max_slots > 0 ? оно : 1.
+- enable_multi_shape && planned_slots ≥ 4 && spec.max_slots ≥ 4 && spec.max_spec_verify_rows ≥ 20 → PoolConfig{max_slots = 4, reserved_kv_pages = pages, initial_kv_pages = init_pages, checkpoint_slots = 0, max_spec_verify_rows = 20}; runtime_->init_batch_pool; batch_verify_enabled_ = true; batch_max_slots_ = 4; batch_max_verify_rows_ = 20; page_tokens_ = pt; reserved_kv_pages_ = pages.
+- Иначе PoolConfig{max_slots = 1, reserved_kv_pages = pages, initial_kv_pages = init_pages}; init_batch_pool; page_tokens_ = pt; reserved_kv_pages_ = pages.
+- kv_resident_active_ = plan.uses_kv_resident(). selection.sources.revalidate().
+
+### ~LogitsSession() noexcept
+- cuda::NothrowDeviceGuard(dev_guard). runtime_ → cuda::drain_teardown(runtime_->stream()); runtime_.reset().
+
+### int max_ctx_tokens() / vocab_size()
+- runtime_->max_ctx_tokens() / runtime_->vocab_size().
+
+### bool supports_verify_width(width) noexcept
+- !kv_resident_active_ && runtime_ && runtime_->has_width(width).
+
+### bool supports_batch_verify(min_slots = 4, min_verify_rows = 20) noexcept
+- runtime_ && batch_verify_enabled_ && batch_max_slots_ ≥ min_slots && batch_max_verify_rows_ ≥ min_verify_rows.
+
+### vector<float> prefill_logits(ids)
+- ids пуст → invalid_argument "empty prompt". ids.size() > max_ctx_tokens → invalid_argument "prompt exceeds max_ctx_tokens".
+- DeviceGuard. slot0_pages_.clear(). runtime_->reset_state().
+- PrefillRequest req{tokens = ids, images = {}, start_pos = 0, record_taps = false, cancel = {}}.
+- kv_resident_active_: num_pages = max(1, ceil(ids.size()/page_tokens_)). runtime_->grow_kv_pages(num_pages) < num_pages → runtime_error "insufficient KV pages". pages[p] = p (0..num_pages−1). set_slot_pages(0, pages). slot0_pages_ = move(pages). req.slot_id = 0; req.page_ids = slot0_pages_; req.total_seq_tokens = ids.size(); req.wants_logits = true.
+- res = runtime_->prefill(req, null). out(vocab_size). copy_logits_to_host(res.last_logits_dev, out). return out.
+
+### vector<float> decode_logits(token, pos)
+- pos < 0 || pos ≥ max_ctx_tokens → invalid_argument "pos out of range". DeviceGuard.
+- kv_resident_active_: need_pages = max(1, ceil((pos+1)/page_tokens_)). need_pages > slot0_pages_.size() → grow_kv_pages(need_pages) < need_pages → runtime_error "insufficient KV pages"; pages[p] = p; set_slot_pages(0, pages); slot0_pages_ = move.
+  - SlotInput{slot_id = 0, seq_tokens = pos, token_id = token, offset_rows = 0, draft_tokens = 0, new_page_id = −1, new_logical_page = −1}. SlotSampling{params.temperature = 0, logprobs_top_k = 1}. BatchRequest{bucket_slots = 1, active_slots = 1, total_rows = 1, slots, sampling, allow_graph = true}. res = step_batch(req). res.logits_dev == null → runtime_error "missing batch logits". out(vocab); copy_logits_to_host(res.logits_dev, out). return out.
+- Иначе: logits_dev = runtime_->decode_logits(token, pos). out(vocab); copy_logits_to_host(logits_dev, out). return out.
+
+### vector<vector<float>> verify_width_logits(prompt, decode_tokens, width)
+- prompt пуст || decode_tokens пуст || width ≤ 0 → invalid_argument "invalid input". !supports_verify_width(width) → runtime_error "unsupported width". prompt.size() + width > max_ctx_tokens → invalid_argument "sequence exceeds max_ctx_tokens".
+- DeviceGuard. slot0_pages_.clear(). reset_state().
+- PrefillRequest{tokens = prompt, images = {}, start_pos = 0, record_taps = false, cancel = {}, slot_id = 0, page_ids = {}, total_seq_tokens = prompt.size(), wants_logits = false}. (void)prefill(pre_req, null).
+- step_tokens(width): step_tokens[i] = decode_tokens[min(i, decode_tokens.size()−1)].
+- set_inputs(step_tokens, prompt.size()). logits_dev = run_step(width). null → runtime_error "null logits".
+- n_compare = min(width, decode_tokens.size()). stride = logits_row_stride(). vocab. rows.reserve(n_compare). По r: host_row(vocab); copy_logits_to_host(logits_dev + r·stride, host_row); rows.push_back(move). return rows.
+
+### vector<BatchVerifyRow> verify_batch_rounds_logits(prompt, decode_tokens, slots = 4, rows_per_slot = 5, rounds = 2)
+- prompt пуст || decode_tokens пуст || slots ≤ 0 || rows_per_slot < 2 || rounds ≤ 0 → invalid_argument "invalid input".
+- total_rows = slots·rows_per_slot. !supports_batch_verify(slots, total_rows) → runtime_error "batch verify pool unavailable".
+- max_seq_i64 = prompt_len + rounds·rows_per_slot (int64). > max_ctx_tokens → invalid_argument "sequence exceeds max_ctx_tokens".
+- pages_per_slot = ceil(max_seq/page_tokens_) + 1. total_pages = slots·pages_per_slot. > reserved_kv_pages_ → runtime_error "insufficient KV pages for batch".
+- DeviceGuard. slot0_pages_.clear(). grow_kv_pages(total_pages) < total_pages → runtime_error "insufficient KV pages for batch".
+- slot_pages(slots). По b: pages.resize(pages_per_slot); pages[p] = b·pages_per_slot + p. reset_slot(b). set_slot_pages(b, pages). PrefillRequest{tokens = prompt, slot_id = b, page_ids = pages, total_seq_tokens = prompt_len, wants_logits = false, ...}. (void)prefill.
+- drafts_per_slot = rows_per_slot − 1. vocab. slot_step(slots, 0). slots_in/sampling_in(slots). draft_ids(slots·drafts_per_slot, 0). out.reserve(slots·decode_len).
+- По round ∈ [0, rounds): по b: cur = slot_step[b]; anchor_idx = min(cur, decode_len−1). SlotInput si{slot_id = b, seq_tokens = prompt_len + cur, token_id = decode_tokens[anchor_idx], offset_rows = b·rows_per_slot, draft_tokens = drafts_per_slot, new_page_id = −1, new_logical_page = −1}. SlotSampling ss{temperature = 0, logprobs_top_k = 1}. draft_base = b·drafts_per_slot. По j: tok_idx = min(cur+1+j, decode_len−1); tok = decode_tokens[tok_idx]; round == 0 && rounds > 1 && decode_len ≥ 2 && decode_len ≤ rows_per_slot && j == decode_len−2 → tok = (tok+1) % vocab. draft_ids[draft_base+j] = tok.
+  - BatchRequest req{bucket_slots = slots, verify_bucket_rows = total_rows, active_slots = slots, total_rows, slots = slots_in, sampling = sampling_in, draft_token_ids = draft_ids, allow_graph = true}. res = step_batch(req).
+  - res.logits_dev == null || logits_row_stride_elems < vocab → runtime_error "missing batch logits".
+  - По b: b < slot_errors.size() && slot_errors[b] != none → runtime_error "slot error during batch verify". cur = slot_step[b]. max_valid_row = (round == 0 && rounds > 1 && decode_len ≥ 2 && decode_len ≤ rows_per_slot) ? decode_len−1 : rows_per_slot. По r < max_valid_row: step_idx = cur + r; step_idx ≥ decode_len → break. host_row(vocab); row_off = (b·rows_per_slot + r)·logits_row_stride_elems; copy_logits_to_host(logits_dev + row_off, host_row). out.push_back(BatchVerifyRow{b, round, step_idx, move(host_row)}).
+    - accepted = (b < slot_accepted_tokens.size() && slot_accepted_tokens[b] > 0) ? slot_accepted_tokens[b] : 1. slot_step[b] += accepted.
+- return out.
