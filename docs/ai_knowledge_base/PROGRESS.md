@@ -493,7 +493,7 @@
 - [ ] src/models/inkling2/dspark.h
 - [ ] src/models/inkling2/dspark/load.cpp
 - [ ] src/models/inkling2/forward.cpp
-- [ ] src/models/inkling2/inkling2.cpp
+- [x] src/models/inkling2/inkling2.cpp
 - [x] src/models/inkling2/inkling2.h
 - [x] src/models/inkling2/internal.h
 - [ ] src/models/inkling2/kernels/draft/attention.cu
@@ -511,7 +511,7 @@
 - [ ] src/models/inkling2/load.cpp
 - [ ] src/models/inkling2/load_host.cpp
 - [x] src/models/inkling2/load_host.h
-- [ ] src/models/inkling2/names.cpp
+- [x] src/models/inkling2/names.cpp
 - [x] src/models/inkling2/names.h
 - [ ] src/models/inkling2/probe.cpp
 - [x] src/models/inkling2/probe.h
