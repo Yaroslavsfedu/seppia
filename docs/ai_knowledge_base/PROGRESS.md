@@ -119,8 +119,8 @@
 - [x] src/cuda/uploader.h
 - [x] src/cuda/vmm.cpp
 - [x] src/cuda/vmm.h
-- [ ] src/engine/grammar_async.cpp
-- [ ] src/engine/grammar_async.h
+- [x] src/engine/grammar_async.cpp
+- [x] src/engine/grammar_async.h
 - [ ] src/engine/kv_hash.cpp
 - [ ] src/engine/kv_pool.cpp
 - [ ] src/engine/kv_pool.h

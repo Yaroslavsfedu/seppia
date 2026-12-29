@@ -1005,3 +1005,37 @@ smoke700 = ESC[38;2;57;52;49m; smoke600 = 89;84;80; smoke500 = 132;127;122; smok
 - opt = ppl_eval::make_ppl_options(opt, ap.given("--vision"), ap.given("--vision-path")); args.engine.gpu_plan → run_gpu_plan_dry_run(opt, has_out, out_path).
 - docs = ppl_eval::load_corpus(path); filters = split_csv(args.domains_filter); res = evaluate_corpus. res.total_tokens == 0 → stderr "seppia ppl: no scoreable tokens found in <corpus>"; return 1. emit_ppl_report. return 0.
 - catch → fprintf "seppia ppl: <what>"; return 1.
+
+# Том deep_07: engine / image / serve / text
+
+## src/engine/grammar_async.cpp (316 строк)
+
+Асинхронный воркер грамматики (XGrammar TokenConstraint): prefetched bitmask на слот, double-buffering, пул воркеров. Неймспейс seppia::engine. Зависит от engine/grammar_async.h, core/check.h, core/os.h.
+
+### Анонимный неймспейс
+- **resolve_worker_threads(requested) noexcept** — requested > 0 → min(requested, k_grammar_async_max_workers); иначе clamp(effective_cpu_count()/4, 1, max_workers).
+- **ensure_bank_capacity(words, stride_words)** — size < stride_words → resize(stride_words, 0xFFFFFFFF).
+- **fill_bank_bitmask(constraint, dst_words, word_count, stride_words) → bool** — constraint/dst null || word_count ≤ 0 || !is_active → false. fill_n(dst, stride_words, 0xFFFFFFFF); return constraint->fill_bitmask(dst_words, word_count).
+
+### GrammarAsyncWorker
+- **ctor(max_slots, worker_threads)** — max_slots_ = clamp(max_slots, 1, k_max_slots); slots_(max_slots_); thread_count = resolve_worker_threads; workers_.emplace_back(worker_main) × thread_count. **dtor** — shutdown().
+- **prefetch(slot_id, request_id, seq_tokens, constraint, word_count, stride_words)** — SEPPIA_CHECK: slot_id ∈ [0, max_slots_); word_count ∈ [0, k_max_bitmask_words]; stride_words ∈ [word_count, k_max_bitmask_words]. constraint null || word_count ≤ 0 || !is_active → cancel_slot(slot_id), return. Под mu_: is_stopping_ → return; slot = slots_[slot_id]; done_cv_.wait(state != running); is_stopping_ → return. dropped_constraint = move(slot.job_constraint); ++slot.generation; back_bank = front_bank ^ 1; bank = banks[back_bank]; ensure_bank_capacity; bank.is_valid = false; bank.error = nullptr. slot.job_request_id/seq_tokens/constraint/word_count/stride_words/bank = back_bank; state = queued; queue_.push_back({slot_id, generation}). work_cv_.notify_one().
+- **acquire(slot_id, request_id, seq_tokens, constraint, word_count, stride_words) → GrammarBitmaskView** — те же SEPPIA_CHECK. Под mu_: state == queued → ++generation; dropped = move(job_constraint); state = idle. state == running → done_cv_.wait(state != running). state == ready → ready_bank = job_bank; bank = banks[ready_bank]; state = idle; is_match = bank.is_valid && bank.request_id == request_id && bank.seq_tokens == seq_tokens && bank.constraint_ptr == constraint && bank.word_count == word_count && bank.stride_words == stride_words. is_match → front_bank = ready_bank; job_error = move(bank.error); bank.error = nullptr; has_mask = bank.has_mask; words_ptr = bank.words.data(); unlock; job_error → rethrow_exception; return view{words = has_mask ? words_ptr : nullptr, word_count, stride_words, has_mask, is_async_hit = true}. Не match → bank.is_valid = false; bank.error = nullptr. constraint null || word_count ≤ 0 → пустой view. Иначе: next_front = front_bank ^ 1; front_bank = next_front; bank = banks[next_front]; ensure_bank_capacity; is_valid = false; error = nullptr; fallback_dst = bank.words.data() (под lock). Вне lock: has_mask = fill_bank_bitmask(constraint, fallback_dst, word_count, stride_words); return view{..., is_async_hit = false}.
+- **cancel_slot(slot_id) noexcept** — slot_id вне диапазона → return. Под mu_: ++generation; queued → dropped = move(job_constraint), state = idle; running → done_cv_.wait(state != running); иначе state = idle. По банкам: is_valid = false; error = nullptr.
+- **cancel_all() noexcept** — Под mu_: queue_.clear(); по слотам: ++generation; queued → dropped constraints, state = idle; ready → state = idle; банки сбрасываются. done_cv_.wait пока все state != running.
+- **shutdown() noexcept** — Под mu_: is_stopping_ → return; is_stopping_ = true; queue_.clear(); по слотам (как cancel_all, но running не ждём). work_cv_.notify_all(). join всех workers; workers_.clear().
+- **worker_main() noexcept** — цикл: Под mu_: work_cv_.wait(is_stopping_ || !queue_.empty()); queue пуст → is_stopping_ ? return : continue. item = queue_.front(); pop_front; slot_id вне диапазона → continue; slot.state != queued || slot.generation != item.generation → continue. slot.state = running; захват job-параметров (request_id, seq_tokens, constraint move, word_count, stride_words, bank_index, dst_words = banks[bank_index].words.data()). Вне lock: try has_mask = fill_bank_bitmask(...) catch → error = current_exception. Под lock_guard: slot.generation == generation && !is_stopping_ → bank.request_id/seq_tokens/constraint_ptr (constraint.get())/word_count/stride_words/has_mask/error move; bank.is_valid = true; slot.state = ready. Иначе bank.is_valid = false; error = nullptr; slot.state = idle. done_cv_.notify_all().
+
+## src/engine/grammar_async.h (111 строк)
+
+`#pragma once`. Неймспейс seppia::engine. Зависит от models/common/batch.h, seppia/engine.h.
+
+### Константы и view
+- k_grammar_async_max_slots = models::k_max_active_slots; k_grammar_async_max_workers = 4; k_grammar_async_max_bitmask_words = 1 << 20.
+- **GrammarBitmaskView** — {words (const uint32_t*), word_count, stride_words (int), has_mask, is_async_hit (bool)}. static_assert trivially_copyable && !polymorphic.
+
+### class GrammarAsyncWorker
+- ctor(max_slots = k_max_slots, worker_threads = 0); dtor noexcept; copy/move deleted.
+- prefetch(slot_id, request_id, seq_tokens, shared_ptr<TokenConstraint>, word_count, stride_words); acquire(slot_id, request_id, seq_tokens, TokenConstraint*, word_count, stride_words) → GrammarBitmaskView; cancel_slot(slot_id) noexcept; cancel_all() noexcept; shutdown() noexcept; max_slots() noexcept; worker_count() noexcept.
+- Приватно: **SlotJobState : uint8** — {idle = 0, queued, running, ready}. **SlotBuf** — {words (vector<uint32>), request_id (u64), seq_tokens (int, −1), constraint_ptr (const TokenConstraint*), word_count, stride_words, has_mask, is_valid (bool), error (exception_ptr)}. **SlotEntry** — {banks (array<SlotBuf, 2>), front_bank (u8), state, generation (u64), job_request_id, job_seq_tokens, job_constraint (shared_ptr), job_word_count, job_stride_words, job_bank (u8, = 1)}. **QueueItem** — {slot_id (i32, −1), generation (u64)}. worker_main() noexcept.
+- Поля: max_slots_ (int); mu_ (mutable mutex); work_cv_, done_cv_; is_stopping_ (bool); slots_ (vector<SlotEntry>); queue_ (deque<QueueItem>); workers_ (vector<thread>).
