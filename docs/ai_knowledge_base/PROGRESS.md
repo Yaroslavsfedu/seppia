@@ -405,10 +405,10 @@
 - [x] src/models/common/pruned_head.h
 - [x] src/models/common/reclaim.cpp
 - [x] src/models/common/reclaim.h
-- [ ] src/models/common/registry.cpp
-- [ ] src/models/common/registry.h
-- [ ] src/models/common/sampler.cpp
-- [ ] src/models/common/sampler.h
+- [x] src/models/common/registry.cpp
+- [x] src/models/common/registry.h
+- [x] src/models/common/sampler.cpp
+- [x] src/models/common/sampler.h
 - [ ] src/models/common/spec/auto_budget.cpp
 - [ ] src/models/common/spec/auto_budget.h
 - [ ] src/models/common/spec/draft_io.h
