@@ -502,7 +502,7 @@
 - [x] src/models/inkling2/kernels/draft/draft.h
 - [x] src/models/inkling2/kernels/draft/fold.cu
 - [x] src/models/inkling2/kernels/draft/markov.cu
-- [ ] src/models/inkling2/kernels/draft/ops_dyn.cuh
+- [x] src/models/inkling2/kernels/draft/ops_dyn.cuh
 - [x] src/models/inkling2/kernels/draft/rng.cuh
 - [x] src/models/inkling2/kernels.h
 - [ ] src/models/inkling2/kernels/ops.cuh
