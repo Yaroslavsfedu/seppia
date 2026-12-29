@@ -5113,3 +5113,71 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
 - k_max_grammar_schema_depth = 64; k_max_additional_property_name_chars = 48; k_grammar_cache_max_bytes = 256 MiB (int64).
 - k_min_thinking_loop_ngram_tokens = 8; k_max_thinking_loop_ngram_tokens = 128; k_default_thinking_loop_ngram_tokens = 32; k_thinking_loop_window_tokens = 2048.
 - k_max_vocab_id = 2·1024·1024 (int32).
+
+## src/text/pretokenize.h (32 строки)
+
+`#pragma once`. Неймспейс seppia::text. Зависит от text/tokenizer.h.
+
+### Константы и типы
+- **inline constexpr size_t k_parallel_min_bytes = 64 Ki; k_stable_chunk_bytes = 16 Ki**.
+- **struct WorkChunk** — {size_t byte_begin = 0; size_t byte_end = 0; size_t seg_index = 0}.
+- **using PieceCallback = void (*)(void* ctx, span<const string_view> pieces)**.
+- const array<uint16, 128>& ascii_class_table() noexcept.
+- uint16 classify_codepoint(int32 cp) noexcept.
+- void scan_pieces(string_view text, Tokenizer::SplitRule rule, PieceCallback emit, void* ctx).
+- void split_ordinary_chunks(string_view seg, size_t base_offset, size_t seg_index, Tokenizer::SplitRule rule, vector<WorkChunk>& out).
+
+## src/text/pretokenize.cpp (755 строк)
+
+Реализация пре-токенизации (GPT-style regex-правила split): классы кодовых точек, правила contractions / case-aware / CJK-numeric, чанкинг для параллельного encode. Неймспейс seppia::text. Зависит от utf8proc.
+
+### Анонимный неймспейс #1 — классы и декодирование
+- enum : uint16 — k_cls_lu = 1<<0, k_cls_ll = 1<<1, k_cls_lt = 1<<2, k_cls_lm = 1<<3, k_cls_lo = 1<<4, k_cls_m = 1<<5, k_cls_n = 1<<6, k_cls_space = 1<<7, k_cls_crlf = 1<<8, k_cls_blank = 1<<9, k_cls_slash = 1<<10, k_cls_punct_sym = 1<<11, k_cls_ascii_punct = 1<<12, k_cls_ascii_alpha = 1<<13, k_cls_cjk_kana = 1<<14.
+- k_cls_letter = lu|ll|lt|lm|lo; k_cls_upper = lu|lt|lm|lo|m; k_cls_lower = ll|lm|lo|m; k_cls_letter_mark = letter|m.
+- **is_ascii_punct_cp(cp)** — [0x21, 0x2F] || [0x3A, 0x40] || [0x5B, 0x60] || [0x7B, 0x7E].
+- **is_cjk_or_kana(cp)** — [0x4E00, 0x9FA5] || [0x3040, 0x309F] || [0x30A0, 0x30FF].
+- **make_ascii_class_table()** — по cp ∈ [0, 128): A-Z → lu|ascii_alpha; a-z → ll|ascii_alpha; 0-9 → n; [0x09, 0x0D] || 0x20 → space; '\r'/'\n' → crlf; ' ' → blank; '/' → slash; is_ascii_punct_cp → punct_sym|ascii_punct. constexpr k_ascii_class = make_ascii_class_table().
+- **classify_utf8proc_category(cp)** — LU/LL/LT/LM/LO → соответствующий бит; MN/MC/ME → m; ND/NL/NO → n; PC/PD/PS/PE/PI/PF/PO/SM/SC/SK/SO → punct_sym; ZS/ZL/ZP → space; default 0.
+- **classify_non_ascii(cp)** — m = classify_utf8proc_category(cp); cp == 0x85 → |= space; is_cjk_or_kana → |= cjk_kana.
+- **struct DecodedCp** — {int32 value = 0; size_t len = 1; uint16 cls = 0}.
+- **throw_invalid_utf8()** — [[noreturn]] throw invalid_argument(\"invalid UTF-8 in Tokenizer::encode input\").
+- **decode_non_ascii(data, len, off)** — b0 ∈ [0xC2, 0xDF] → 2 байта (off + 2 > len → invalid; (b1 & 0xC0) != 0x80 → invalid; cp = (b0 & 0x1F) << 6 | (b1 & 0x3F)). b0 ∈ [0xE0, 0xEF] → 3 байта (lo = b0 == 0xE0 ? 0xA0 : 0x80; hi = b0 == 0xED ? 0x9F : 0xBF; b1 ∉ [lo, hi] || (b2 & 0xC0) != 0x80 → invalid; cp = 12/6/6-битово). b0 ∈ [0xF0, 0xF4] → 4 байта (аналогично; cp = 18/12/6/6). Иначе invalid.
+- **next_cp(data, len, off)** — b0 < 0x80 → DecodedCp{b0, 1, k_ascii_class[b0]}. Иначе decode_non_ascii.
+- **is_prefix(m)** — (m & (crlf|letter|n)) == 0. **is_symbol(m)** — (m & (space|letter|n)) == 0. **is_symbol_no_mark(m)** — (m & (space|letter|m|n)) == 0. **is_non_crlf_l_p_s(m)** — (m & (crlf|letter|punct_sym)) == 0.
+- **class PieceBatch** — ctor(emit, ctx). push(data, begin, end) → buf_[count_++] = string_view; count_ == 64 → flush(). flush() → count_ > 0 → emit_(ctx_, span(buf_, count_)); count_ = 0. Поля: emit_; ctx_; array<string_view, 64> buf_; count_ = 0.
+- **match_contraction(data, len, pos)** — pos + 1 ≥ len || data[pos] != '\'' → pos. b1 < 0x80: b1 ∈ {s, S, t, T, m, M, d, D} → pos + 2. pos + 2 < len: b2; (b1 ∈ {r, R, v, V}) && b2 ∈ {e, E} → pos + 3; (b1 ∈ {l, L}) && b2 ∈ {l, L} → pos + 3. Иначе pos. b1 == 0xC5 && pos + 2 < len && data[pos+2] == 0xBF → pos + 3. Иначе pos.
+- **scan_letter_mark_run(data, len, cur)** — while cur < len: b < 0x80 → (k_ascii_class[b] & ascii_alpha) == 0 → break; ++cur. Иначе cp = decode_non_ascii; (cp.cls & letter_mark) == 0 → break; cur += cp.len. return cur.
+- **scan_whitespace_end(data, len, pos, first_len, first_cls)** — cur = pos + first_len; last_crlf_end = first_cls & crlf ? cur : pos; prev_start = pos. while cur < len: b < 0x80 → (m & space) == 0 → break; prev_start = cur; ++cur; m & crlf → last_crlf_end = cur. Иначе cp; (cp.cls & space) == 0 → break; prev_start = cur; cur += cp.len. last_crlf_end > pos → return last_crlf_end. cur < len && prev_start > pos → return prev_start. return cur.
+- **scan_contraction_rule(text, out)** — pos = 0; while pos < len: data[pos] == '\'' → c_end = match_contraction; c_end > pos → push(data, pos, c_end); pos = c_end; continue. cp0 = next_cp. (cp0.cls & letter_mark) → end = scan_letter_mark_run(data, len, pos + cp0.len); push; pos = end; continue. has_cp1 = false; cp1. is_prefix(cp0.cls) && pos + cp0.len < len → cp1 = next_cp(pos + cp0.len); has_cp1 = true; (cp1.cls & letter_mark) → end = scan_letter_mark_run(pos + cp0.len + cp1.len); push; pos = end; continue. (cp0.cls & n) → end = pos + cp0.len; push; pos = end; continue. is_symbol_no_mark(cp0.cls) || (cp0.value == ' ' && has_cp1 && is_symbol_no_mark(cp1.cls)) → cur = is_symbol_no_mark(cp0.cls) ? pos + cp0.len : pos + 1 + cp1.len; while cur < len: cp; !is_symbol_no_mark → break; cur += cp.len. while cur < len && (data[cur] == '\r' || '\n') → ++cur. push(data, pos, cur); pos = cur; continue. (cp0.cls & space) → end = scan_whitespace_end(...); push; pos = end; continue. push(data, pos, pos + cp0.len); pos += cp0.len.
+- **struct CaseWordMatch** — {size_t arm1_end = 0; size_t arm2_end = 0}.
+- **match_case_word_from(data, len, start)** — u = start; last_both_end = start. while u < len && data[u] ∈ [A, Z] → ++u. u < len && data[u] ≥ 0x80 → while u < len: cp = next_cp; !(cp.cls & upper) → break; u += cp.len; (cp.cls & lower) → last_both_end = u. e = u; while e < len && data[e] ∈ [a, z] → ++e. e < len && data[e] ≥ 0x80 → while e < len: cp; !(cp.cls & lower) → break; e += cp.len. arm1 = e > u ? e : (last_both_end > start ? last_both_end : start). arm2 = u > start ? e : start. return {arm1, arm2}.
+- **emit_rtl_digits(data, len, pos, first_len, out)** — cur = pos + first_len; count = 1; all_ascii = first_len == 1. while cur < len: b < 0x80 → b ∉ [0, 9] → break; ++cur; ++count. Иначе cp; !(cp.cls & n) → break; cur += cp.len; ++count; all_ascii = false. rem = count % 3; chunk_cps = rem == 0 ? 3 : rem. all_ascii → p = pos; while p < cur: push(data, p, p + chunk_cps); p += chunk_cps; chunk_cps = 3. return cur. Иначе p = pos; while p < cur: end = p; по k < chunk_cps && end < cur: end += next_cp(data, cur, end).len; push(data, p, end); p = end; chunk_cps = 3. return cur.
+- **template <bool k_contractions, bool k_rtl_digits> scan_case_aware_rule(text, out)** — pos = 0; while pos < len: cp0 = next_cp; after0 = pos + cp0.len. word_end = pos. !is_prefix(cp0.cls) → (cp0.cls & letter) → m = match_case_word_from(data, len, pos); word_end = m.arm1_end > pos ? m.arm1_end : m.arm2_end. Иначе (cp0.cls & m) == 0 → after0 < len → m = match_case_word_from(after0); m.arm1_end > after0 → word_end = arm1; иначе m.arm2_end > after0 → word_end = arm2. Иначе (cp0.cls & m != 0) → p1 = after0 < len ? match_case_word_from(after0) : {after0, after0}; p1.arm1_end > after0 → word_end = p1.arm1_end; иначе p0 = match_case_word_from(pos); word_end = p0.arm1_end > pos ? p0.arm1_end : p0.arm2_end.
+  - word_end > pos → k_contractions → word_end = match_contraction(data, len, word_end); push(data, pos, word_end); pos = word_end; continue.
+  - (cp0.cls & n) → k_rtl_digits → pos = emit_rtl_digits(data, len, pos, cp0.len, out). Иначе end = after0; по k ∈ [1, 3) && end < len: cp; !(cp.cls & n) → break; end += cp.len; push(data, pos, end); pos = end. continue.
+  - sym0 = is_symbol(cp0.cls). sym_after_blank = false; sym_cur = after0. !sym0 && cp0.value == ' ' && after0 < len → cp1 = next_cp(after0); is_symbol(cp1.cls) → sym_after_blank = true; sym_cur = after0 + cp1.len. sym0 || sym_after_blank → while sym_cur < len: cp; !is_symbol → break; sym_cur += cp.len. while sym_cur < len && (data[sym_cur] ∈ {\r, \n, /}) → ++sym_cur. push(data, pos, sym_cur); pos = sym_cur; continue.
+  - (cp0.cls & space) → end = scan_whitespace_end(...); push; pos = end; continue.
+  - push(data, pos, after0); pos = after0.
+- **scan_cjk_stage3(data, begin, limit, out)** — pos = begin; while pos < limit: cp0 = next_cp(limit); after0 = pos + cp0.len. (cp0.cls & ascii_punct) && after0 < limit → b1 = data[after0]; b1 < 0x80 && (k_ascii_class[b1] & ascii_alpha) → cur = after0 + 1; while cur < limit: bc ≥ 0x80 || !(ascii_class & ascii_alpha) → break; ++cur; push(data, pos, cur); pos = cur; continue.
+  - (cp0.cls & letter_mark) → end = scan_letter_mark_run(data, limit, after0); push; pos = end; continue.
+  - has_cp1 = false; cp1. is_non_crlf_l_p_s(cp0.cls) && after0 < limit → cp1 = next_cp(after0); has_cp1 = true; (cp1.cls & letter_mark) → end = scan_letter_mark_run(after0 + cp1.len); push; pos = end; continue.
+  - ps0 = (cp0.cls & punct_sym). ps_after_blank = false; ps_cur = after0. !ps0 && cp0.value == ' ' && after0 < limit → !has_cp1 → cp1 = next_cp(after0); has_cp1 = true. (cp1.cls & punct_sym) → ps_after_blank = true; ps_cur = after0 + cp1.len. ps0 || ps_after_blank → while ps_cur < limit: cp; !(punct_sym) → break; ps_cur += cp.len. while ps_cur < limit && (data[ps_cur] ∈ {\r, \n}) → ++ps_cur. push(data, pos, ps_cur); pos = ps_cur; continue.
+  - (cp0.cls & space) → end = scan_whitespace_end; push; pos = end; continue.
+  - push(data, pos, after0); pos = after0.
+- **scan_cjk_stage2_3(data, seg_begin, seg_end, out)** — cur = seg_begin; while cur < seg_end: cp0 = next_cp(seg_end); (cp0.cls & cjk_kana) → end = cur + cp0.len; while end < seg_end: b < 0x80 → break; cp = decode_non_ascii; !(cjk_kana) → break; end += cp.len; push(data, cur, end); cur = end; continue. gap_end = cur + cp0.len; while gap_end < seg_end: b < 0x80 → ++gap_end; continue; cp; (cjk_kana) → break; gap_end += cp.len. scan_cjk_stage3(data, cur, gap_end, out); cur = gap_end.
+- **scan_cjk_numeric_rule(text, out)** — pos = 0; while pos < len: cp0 = next_cp; (cp0.cls & n) → end = pos + cp0.len; по k ∈ [1, 3) && end < len: cp; !(n) → break; end += cp.len; push(data, pos, end); pos = end; continue. gap_end = pos + cp0.len; while gap_end < len: b < 0x80 → b ∈ [0, 9] → break; ++gap_end; continue; cp; (n) → break; gap_end += cp.len. scan_cjk_stage2_3(data, pos, gap_end, out); pos = gap_end.
+
+### Публичные функции
+- **ascii_class_table()** → k_ascii_class.
+- **classify_codepoint(cp)** — 0 ≤ cp < 128 → m = classify_utf8proc_category(cp); [0x09, 0x0D] || 0x20 → |= space; '\r'/'\n' → |= crlf; ' ' → |= blank; '/' → |= slash; is_ascii_punct_cp → |= ascii_punct; A-Z/a-z → |= ascii_alpha; return m. Иначе classify_non_ascii(cp).
+- **scan_pieces(text, rule, emit, ctx)** — пусто → return. PieceBatch batch(emit, ctx). rule: qwen2 → scan_contraction_rule. gpt4_o200k → scan_case_aware_rule<true, false>. tekken_v15 → scan_case_aware_rule<false, true>. cjk_numeric_v1 → scan_cjk_numeric_rule. batch.flush().
+
+### Анонимный неймспейс #2 — чанкинг
+- **is_ascii_alnum_byte(c)** — [0-9A-Za-z]. **is_ascii_graphic_byte(c)** — [0x21, 0x7E].
+- **find_chunk_split(data, len, cur)** — start = cur + k_stable_chunk_bytes; lim1 = min(len, cur + 32 Ki). scan = start − 1; while scan + 1 < lim1: hit = memchr(data + scan, '\\n', lim1 − 1 − scan); null → break. nl = hit − data. p = nl + 1. p < lim1 && is_ascii_alnum_byte(data[p]) → return p. scan = p.
+  - lim2 = len > 1 ? min(len − 1, cur + 48 Ki) : 0. scan = start; while scan < lim2: hit = memchr(data + scan, ' ', lim2 − scan); null → break. p = hit − data. is_ascii_alnum_byte(data[p−1]) && is_ascii_graphic_byte(data[p+1]) → return p. scan = p + 1.
+  - lim3 = min(len, cur + 64 Ki). По p ∈ [start, lim3): (data[p] ∈ {',', '}', ']'}) && is_ascii_alnum_byte(data[p−1]) → return p. return 0.
+
+### void split_ordinary_chunks(seg, base_offset, seg_index, rule, out)
+- seg.empty() → return. rule ∉ {gpt4_o200k, qwen2, cjk_numeric_v1, tekken_v15} → out.push_back(WorkChunk{base_offset, base_offset + seg.size(), seg_index}); return.
+- cur = 0; while cur < len: len − cur ≤ k_stable_chunk_bytes → push {base_offset + cur, base_offset + len}; break. split = find_chunk_split(data, len, cur). split == 0 → push {cur, len}; break. push {cur, split}; cur = split.

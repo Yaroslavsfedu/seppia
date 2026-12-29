@@ -684,8 +684,8 @@
 - [x] src/text/jinja.cpp
 - [x] src/text/jinja.h
 - [x] src/text/limits.h
-- [ ] src/text/pretokenize.cpp
-- [ ] src/text/pretokenize.h
+- [x] src/text/pretokenize.cpp
+- [x] src/text/pretokenize.h
 - [ ] src/text/pyjson.cpp
 - [ ] src/text/pyjson.h
 - [ ] src/text/tokenizer.cpp
