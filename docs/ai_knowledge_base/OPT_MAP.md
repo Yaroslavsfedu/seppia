@@ -214,3 +214,10 @@ HTTP-поток (serve/reactor.cpp, shard_loop) ──handle──▶ engine/sch
 - Апстрим уже-incorporated: SM-aware grid'ы (`pick_persistent_grid`, `eff_sms`, per-device кэши SM), hardware e2m1/e4m3 cvt с fallback (`nvfp4_quant.cuh`), динамический crossover и profitable-гейт (`moe/isa.cpp`), prefill-prefetch (`schedule_prefetch_into`).
 - Остаток резерва (требует nsys/ncu и A/B): кросс-слоевой prefetch промахов во время decode (I1), m-aware `require_profitable` (I4), windowing L2 persist под состояние GDN, rewrite GQA-decode (KV-трафик ÷8).
 - Grid'ы `kv_resident`: SM-aware (ветка `perf/sm-aware-grid-sizing`, commit `9651a08d`).
+
+### Аддендум-2 (тот же день, второй цикл): закрытые пункты и факты хоста
+
+- **Нули в `/v1/stats` — не баг.** Сервер работает в режиме spill `gpu` (`--spill-mode {auto,hybrid,gpu}`, `include/seppia/types.h:184`): в `gpu`-режиме движок `SpillMoe` (crossover/profitability/CPU-miss) не создаётся, поэтому `hit_pct/cpu_misses/crossover_tokens/measured_pcie_gbps` legitimately нулевые; `mode` и слоты берутся из `summarize_spill_stats_plan` (`src/moe/cache_plan.cpp:211`). Гибридный движок — opt-in (`--spill-mode hybrid`), его поляpopulate'ятся только в нём.
+- **Задача I8 (`cudaMemcpyBatchAsync`) уже реализована** в `src/cuda/dma.cpp` (`DmaBatch::copy_async`): CUDART ≥ 13000, wave-планирование, device-alias, note `pageable_h2d`, latched fallback на per-op `cudaMemcpyAsync` с `perf::state().note_engine("dma_batch_fallback")`. Делать нечего.
+- **Fleet-аудит grid'ов завершён:** все decode-ядра attention SM-aware (`decode_m1.cu:515`, `decode_lb.cu:524`, `decode_tc.cu:784` — splits из `facts.sms`; `decode_paged.cu:1056` — work-proportional); `kv_resident` был единственным hardcoded-дефолтом (128 CTA) и исправлен в `perf/sm-aware-grid-sizing` (`9651a08d`). Остатков нет.
+- **Факты хоста (2026-12-30):** PCIe Gen5 x16 активен; `vm.swappiness=100` (рекомендация P5 — 10); `HugePages_Total=0` (P5 — 2M-страницы под pinned-арены); probe PCIe = 16 МБ (адекватно); свободной RAM ~3 ГБ из 32 — машина в дефиците, тяжёлые сборки/профилирование только по отдельному окну.
