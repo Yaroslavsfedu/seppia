@@ -3342,3 +3342,67 @@ HTTP-сервер: маршрутизация fast/async, auth (API key/admin ke
   - out = html_template. Slot "<!--SEPPIA_I18N-->": найден → replace; иначе "</head>" → insert перед; иначе insert в 0.
   - "<html lang=\"en\"" найден → replace на "<html lang=\"<resolved>\"".
   - return out.
+
+## src/serve/media.h (129 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от image/image.h, seppia/engine.h, STL.
+
+### Функция
+- **bool fetch_remote_image_bytes(uri: string_view, deadline: steady_clock::time_point, cancel: CancelToken, out: vector<uint8>&, error_out: string&)**.
+
+### enum class ImageSourceKind : uint8
+- {data_uri = 0, base64 = 1, raw_bytes = 2}.
+
+### Структуры
+- **ImageCacheConfig** — {enabled = true; max_entries = 64; max_bytes = 64 MiB}.
+- **ImageCacheStats** — {entries = 0; bytes = 0; hits/misses/evictions/bypasses: uint64 = 0}.
+- **CachedImage** — {width_px = 0; height_px = 0; token_count = 0; pixel_hash: uint64 = 0; digest: PromptImageDigest{}; rgb: shared_ptr<const vector<uint8>>}.
+
+### class ImageCache
+- explicit ImageCache(ImageCacheConfig config = {}) noexcept; copy deleted.
+- CachedImage decode_data_uri(uri, limits, tenant_ns = 0); decode_base64(b64, limits, tenant_ns = 0); decode_bytes(bytes, limits, tenant_ns = 0).
+- void set_enabled(bool) noexcept; bool is_enabled() const noexcept; void clear() noexcept; ImageCacheStats stats() const noexcept.
+- Приватно:
+  - **Key** — {tenant_ns: uint64 = 0; kind: ImageSourceKind = data_uri; payload_sha256: array<uint64, 4>{}; payload_bytes: size_t = 0; max_tokens/max_side_px: int = 0; max_pixels: int64 = 0; max_decoded_bytes: size_t = 0; tile_px/grid_tile_px/grid_row_extra_tokens/grid_image_extra_tokens/grid_min_pixels/grid_max_tokens/grid_max_side_px: int = 0; resize_policy: image::ResizePolicy = area_u8; alpha_bg: image::AlphaBg = checkerboard}. operator== default.
+  - **KeyHash** — size_t operator()(const Key&) const noexcept.
+  - **Node** — {Key key; CachedImage value; size_t bytes = 0}.
+  - static Key make_key(kind, payload, limits, tenant_ns) noexcept; static CachedImage wrap_decoded(image::Image) noexcept... (без noexcept в исходнике).
+  - template <class DecodeFn> CachedImage get_or_decode(kind, payload, limits, tenant_ns, DecodeFn&&) noexcept... (без noexcept).
+  - clear_locked() noexcept; evict_to_fit_locked(incoming_bytes) noexcept; active_locked() const noexcept.
+  - Поля: mutable mutex mu_; ImageCacheConfig config_{}; list<Node> lru_; unordered_map<Key, list<Node>::iterator, KeyHash> index_; size_t cached_bytes_ = 0; uint64 hits_/misses_/evictions_/bypasses_ = 0.
+
+## src/serve/media.cpp (246 строк)
+
+Удалённая загрузка изображений по URL + LRU-кеш декодированных изображений. Неймспейс seppia::serve. Зависит от core/{log,math,url}.h, engine/kv_pool.h.
+
+### bool fetch_remote_image_bytes(uri, deadline, cancel, out, error_out)
+- cancel.is_requested() → false. now = steady_clock::now(); now ≥ deadline → error_out = "image URL fetch deadline exceeded"; false.
+- remaining_ms = duration_cast<milliseconds>(deadline − now). fetch_options.timeout_ms = clamp<int64>(remaining_ms, 1, INT_MAX); fetch_options.cancel = cancel.
+- try: fetched = url::fetch(uri, fetch_options). cancel.is_requested() → false. out = move(fetched.body); true.
+- catch exception: cancel.is_requested() → false. !log::is_zdr() → log::warn "serve: image URL fetch rejected: <what>". error_out = "failed to fetch image URL". false.
+
+### Анонимный неймспейс
+- **as_bytes(text)** — span<const uint8>{reinterpret_cast(data), size}.
+
+### ImageCache
+- **ctor(config)** — config_ = config.
+- **KeyHash::operator()(k)** — h = splitmix64(uint64(kind) ^ (uint64(payload_bytes) << 8) ^ splitmix64(tenant_ns)). По 4 словам payload_sha256: h = splitmix64(h ^ word). Затем splitmix64(h ^ uint64(uint32(max_tokens))); аналогично max_side_px, max_pixels, max_decoded_bytes, tile_px, grid_tile_px, grid_row_extra_tokens, grid_image_extra_tokens, grid_min_pixels, grid_max_tokens, grid_max_side_px; и (uint64(resize_policy) | (uint64(alpha_bg) << 8)). return size_t(h).
+- **make_key(kind, payload, limits, tenant_ns)** — Key{tenant_ns, kind, payload_sha256 = sha256_bytes(payload), payload_bytes = payload.size(), max_tokens/max_side_px/max_pixels/max_decoded_bytes/tile_px из limits, grid_* из limits.grid, resize_policy = limits.grid.resize_policy, alpha_bg = limits.grid.alpha_bg}.
+- **wrap_decoded(img)** — out.width/height_px; token_count = img.tokens(); pixel_hash = img.hash; rgb = make_shared<const vector<uint8>>(move(img.rgb)). img.grid.tile_px > 0 && width > 0 && height > 0 → out.digest = PromptImageDigest{grid = img.grid, sha256 = compute_image_rgb_digest(width, height, *rgb, img.grid), valid = true}. return out.
+- **active_locked()** — config_.enabled && !log::is_zdr() && max_entries > 0 && max_bytes > 0.
+- **clear_locked()** — index_.clear(); lru_.clear(); cached_bytes_ = 0.
+- **evict_to_fit_locked(incoming_bytes)** — while !lru_.empty() && (lru_.size() ≥ max_entries || cached_bytes_ > max_bytes − incoming_bytes): back = lru_.back(); index_.erase(back.key); cached_bytes_ −= back.bytes; pop_back; ++evictions_.
+- **get_or_decode(kind, payload, limits, tenant_ns, decode_fn)**:
+  1. Под mu_: !active_locked() → (!lru_.empty() → clear_locked()); ++bypasses_; bypass = true. bypass → return wrap_decoded(decode_fn()).
+  2. key = make_key(...). Под mu_: !active_locked() → clear + ++bypasses_ + bypass = true; иначе index_.find(key): найдено → lru_.splice(begin, it->second); ++hits_; return value. Иначе ++misses_.
+  3. bypass → return wrap_decoded(decode_fn()).
+  4. decoded = wrap_decoded(decode_fn()). entry_bytes = decoded.rgb ? rgb->size() : 0.
+  5. Под mu_: !active_locked() → clear; return decoded. entry_bytes > max_bytes → return decoded. Повторный find(key) → splice + return value.
+  6. evict_to_fit_locked(entry_bytes). lru_.push_front(Node{key, decoded, entry_bytes}). try index_.emplace(lru_.front().key, lru_.begin()) catch → pop_front; throw. cached_bytes_ += entry_bytes. return decoded.
+- **decode_data_uri(uri, limits, tenant_ns)** — get_or_decode(data_uri, as_bytes(uri), ..., [&]{ image::decode_data_uri(uri, limits) }).
+- **decode_base64(b64, limits, tenant_ns)** — get_or_decode(base64, as_bytes(b64), ..., [&]{ raw = image::decode_base64(b64); view = raw; image::decode(view, limits) }).
+- **decode_bytes(bytes, limits, tenant_ns)** — get_or_decode(raw_bytes, bytes, ..., [&]{ image::decode(bytes, limits) }).
+- **set_enabled(enabled)** — под mu_: config_.enabled = enabled; !enabled → clear_locked().
+- **is_enabled()** — под mu_: active_locked().
+- **clear()** — под mu_: clear_locked().
+- **stats()** — под mu_: {entries = lru_.size(), bytes = cached_bytes_, hits, misses, evictions, bypasses}.
