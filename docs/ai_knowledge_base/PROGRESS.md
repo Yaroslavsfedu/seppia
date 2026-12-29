@@ -447,8 +447,8 @@
 - [x] src/models/common/spill/quant_scalar.cpp
 - [x] src/models/common/step_graph.cpp
 - [x] src/models/common/step_graph.h
-- [ ] src/models/common/vision.h
-- [ ] src/models/common/vision/host.cpp
+- [x] src/models/common/vision.h
+- [x] src/models/common/vision/host.cpp
 - [ ] src/models/common/vision/kernels/device.cuh
 - [ ] src/models/common/vision/kernels.h
 - [ ] src/models/common/vision/kernels/vit_merger.cu
