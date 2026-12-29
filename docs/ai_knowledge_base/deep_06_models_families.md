@@ -5931,3 +5931,45 @@ Slot-версии PLE-ядер для batched decode: dilated conv (deferred/com
 - **make_mtp_drafter(rt, kind, settings, max_ctx_tokens)** — kind == hybrid || (kind == mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0) → state = make_unique<MtpState>; max_steps = state->max_steps_; placeholder_id = image_token_id(); ops = make_mtp_ops; destroy_fn = ops.destroy_self; ops.destroy_self = null; HybridConfig hcfg{allow_stochastic_suffix = true, min_t1_suffix_len = 8, d1_t1_min_conf = 0.45, suffix_max_tokens = max_tokens_explicit ? min(max_steps, k_suffix_max_tokens) : k_suffix_max_tokens, kind}; name = "Qwen4 MTP drafter" (mtp) / "Qwen4 MTP + Suffix drafter" (hybrid); drafter = make_unique<SuffixHybridDrafter<MtpHost>>(name, "seppia.qwen4.hybrid_mtp.v1", hcfg, settings, max_ctx_tokens, placeholder_id, ops, max_ctx_tokens, rt.stream()); drafter->inner().ops().destroy_self = destroy_fn; state.release(); state_ptr->bind_host(&drafter->inner()); return drafter. Иначе → make_unique<MtpDrafter>(rt, settings, max_ctx_tokens).
 - **resize_mtp_drafter_ctx(drafter, fitted_ctx_tokens)** — drafter null → return. host = dynamic_cast<MtpDrafter*> → &host(); dynamic_cast<spec::MtpHost*> → direct; dynamic_cast<SuffixHybridDrafter<MtpHost>*> → &inner(). host null || ops.self null → return. state->fitted_ctx_tokens_ = max(16, fitted). slot_pool().initialized() && slot_count() > 1 → host->init_slots(slot_count(), 0, rt_.stream()).
 
+## src/models/qwen4/ple.h (215 строк)
+
+Публичные структуры PLE (per-token n-gram embeddings): параметры, хост-таблица, staging-ring, prefetch-воркер. Неймспейс seppia::models::qwen4. Зависит от weights/io/checkpoint.h, weights/host_table.h, models/qwen4/arch.h, seppia/model_config.h, seppia/weights.h.
+
+### struct PleParams
+- Поля: layer_idx = k_ple_layer; ngram_size = k_ple_ngram_size; heads_per_ngram = k_ple_heads_per_ngram; n_heads = k_ple_n_heads; head_dim = k_ple_head_dim; embed_dim = k_ple_embed_dim; conv_k = k_ple_conv_k; eos_token_id = 248044; image_token_id = 248056; multipliers (array<uint64, k_max_ple_ngram>); head_vocab_sizes/head_offsets (array<uint32, k_max_ple_heads>); total_rows (uint64).
+- Статические фабрики: **dimensions(cfg) → PleParams** (только размерности); **from_config(cfg, seed = 42, ple_index = 0)** (детерминированные multipliers/размеры из конфига); **from_bundle(cfg, bundle)** (из чекпоинта: реальные total_rows и т.п.).
+
+### struct PleTableSource
+- shards (vector<const TensorInfo*>); scale (const TensorInfo*); bytes (size_t).
+- **find(bundle, layer_idx) → PleTableSource** — поиск PLE-шардов в bundle для слоя; **rows(head_dim) → optional<uint64>** — вычисление числа строк из head_dim.
+
+### Свободные функции
+- **hash_tokens(params, tokens, prev_tokens, out_rows, tree_parents = {}) noexcept** — хост-хеширование n-грамм в индексы строк таблицы (CPU-версия ple_hash_row_id; tree_parents — для speculative tree).
+- **storage_row_bytes(storage, cols) → size_t** — байт на строку хранилища по кванту и числу колонок.
+- PleIoMode = weights::HostTableIoMode; PleCacheStats = weights::HostTableCacheStats.
+- **select_ple_host_io_mode(table_bytes, avail_ram_bytes = nullopt) → PleIoMode noexcept** — выбор ram/direct/mmap по объёму таблицы и доступной RAM.
+- **select_ple_cache_bytes(table_bytes, requested, avail_ram_bytes = nullopt) → size_t** — объём RAM-кэша direct-IO.
+
+### struct PleStagingSlotState
+- host_in_flight = false; dev_in_use = false; tree_spec_d2h_pending = false; staged_tree_rows = 0; staged_unique_rows = 0; staged_deduped = false.
+
+### class PleStagingRing
+- k_slots = 2 (двойная буферизация staging PLE). slots_[2]; active_slot_ = 0; prefetch_slot_ = 0.
+- reset(); active_slot(); next_slot() = 1 − active_slot_; slot(idx) (idx & 1).
+- acquire_prefetch_slot() — возвращает prefetch_slot_ и инвертирует его (alternating).
+- mark_tree_spec_d2h_queued/has_tree_spec_d2h_pending/mark_tree_spec_d2h_ready(slot_idx).
+- mark_host_in_flight/is_host_in_flight/mark_host_done(slot_idx).
+- mark_dev_in_use/is_dev_in_use/mark_dev_consumed(slot_idx).
+- activate_slot(slot_idx, tree_rows = 0, unique_rows = 0, deduped = false).
+- **drain_all(drain_slot)** — template: по s ∈ {0, 1}: если tree_spec_d2h_pending || host_in_flight || dev_in_use → drain_slot(s, slot_state); slot_state = {}; active_slot_ = prefetch_slot_ = 0.
+
+### class PleHostTable
+- copy deleted; move default. Поля: params_; storage_ = bf16; fp8_scale_ = 1.0; table_ (weights::HostTable).
+- **load_from_bundle(params, bundle, auto_prefault = true) → bool**.
+- Прокси HostTable: loaded(); is_single_shard(); io_mode(); is_unbuffered_direct(); total_bytes(); copy_all_shards_to(dst); adopt_external_contiguous(data); enable_direct_io(cache_bytes = 0) → enable_direct_io(cache_bytes, "ple_cache_alloc_failed"); has_ram_cache(); ram_cache_bytes(); ram_cache_slots(); cache_stats(); start_prefault(avail_ram_bytes = nullopt); params(); storage(); fp8_scale(); row_bytes(); total_rows(); prefault_done(); prefaulted_bytes(); stop_prefault(); host_table() (const/non-const).
+- gather_rows_raw(row_ids, dst); gather_rows_u64(row_ids, dst) — прямая прокладка строк.
+
+### struct PlePrefetchJob / class PlePrefetchWorker
+- PlePrefetchJob: slot = 0; table (const PleHostTable*); row_ids (vector<int32>); host_dst (byte*); before_gather/after_gather (std::function<void()>).
+- PlePrefetchWorker: copy deleted. submit(job) → worker_.submit(HostTablePrefetchJob{slot, table ? &table->host_table() : null, move(row_ids), host_dst, move(before), move(after)}); wait_slot(slot); cancel_pending(); drain(); cancel_noexcept(); close(). Поле worker_ (weights::HostTablePrefetchWorker).
+
