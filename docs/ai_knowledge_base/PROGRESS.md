@@ -496,18 +496,18 @@
 - [x] src/models/inkling2/inkling2.cpp
 - [x] src/models/inkling2/inkling2.h
 - [x] src/models/inkling2/internal.h
-- [ ] src/models/inkling2/kernels/draft/attention.cu
+- [x] src/models/inkling2/kernels/draft/attention.cu
 - [ ] src/models/inkling2/kernels/draft/block.cu
-- [ ] src/models/inkling2/kernels/draft/device.cuh
+- [x] src/models/inkling2/kernels/draft/device.cuh
 - [ ] src/models/inkling2/kernels/draft/draft.h
-- [ ] src/models/inkling2/kernels/draft/fold.cu
+- [x] src/models/inkling2/kernels/draft/fold.cu
 - [ ] src/models/inkling2/kernels/draft/markov.cu
 - [ ] src/models/inkling2/kernels/draft/ops_dyn.cuh
-- [ ] src/models/inkling2/kernels/draft/rng.cuh
+- [x] src/models/inkling2/kernels/draft/rng.cuh
 - [x] src/models/inkling2/kernels.h
 - [ ] src/models/inkling2/kernels/ops.cuh
 - [ ] src/models/inkling2/kernels/vision/vision.cu
-- [ ] src/models/inkling2/kernels/vision/vision.h
+- [x] src/models/inkling2/kernels/vision/vision.h
 - [ ] src/models/inkling2/load.cpp
 - [x] src/models/inkling2/load_host.cpp
 - [x] src/models/inkling2/load_host.h

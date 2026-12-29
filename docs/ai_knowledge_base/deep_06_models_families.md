@@ -1351,3 +1351,95 @@ Vision-энкодер Inkling2 (загрузка весов + encode). `seppia::
 - **measure_image(height, width) → ImageMemory** — Ctx m = measure(); output = emit_encode_pass(m, null, height, width, null, null); return {output, m.total_bytes()}.
 - **encode(rgb, height, width, q8_ws) → DeviceBuffer** — CHECK rgb != null && height/width > 0; memory = measure_image; out = DeviceBuffer(output_bytes); work = DeviceBuffer(temporary_bytes); Ctx c = Ctx::over(work.data(), work.bytes(), stream_, {}, q8_ws); emit_encode_pass(c, rgb, height, width, (uint16_t*)out.data(), &streamer_); sync_setup(stream_); return out.
 
+## src/models/inkling2/kernels/draft/device.cuh (76 строк)
+
+Общие device-хелперы draft-ядер. `seppia::kernels::draft`. Зависит от cuda/check.h, core/check.h, kernels/common/{convert,dispatch,fp8x,l2,mma,pdl}.cuh, draft/rng.cuh.
+
+- static_assert(sizeof(__nv_bfloat16) == sizeof(uint16_t)); static_assert(sizeof(unsigned long long) == sizeof(uint64_t)).
+- **store_cache(cache, idx, x, is_fp8)** — is_fp8 → ((uint8_t*)cache)[idx] = fp8x::f32_to_e4m3(x); иначе ((uint16_t*)cache)[idx] = f32_to_bf16_bits(x).
+- **pack_bf16x8(const float(&f)[8]) → uint4** — make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]), pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7])).
+- **block_reduce_sum_dyn(v, scratch)** — lane = tid & 31; warp = tid >> 5; num_warps = blockDim.x >> 5; v = warp_reduce_sum(v); __syncthreads(); lane == 0 → scratch[warp] = v; __syncthreads(); total = сумма scratch[0..num_warps); return total.
+- **block_reduce_max_dyn(v, scratch)** — аналогично с warp_reduce_max; best = -INFINITY; best = fmaxf(best, scratch[w]); return best.
+- **require_aligned16(ptr, msg)** — SEPPIA_CHECK(ptr != null && (uintptr)ptr % 16 == 0, msg).
+- **launch_pdl(kernel, grid, block, stream, enable_pdl, args...)** — CUDA_CHECK(pdl_launch(kernel, grid, block, 0, stream, enable_pdl, forward(args)...)).
+
+## src/models/inkling2/kernels/draft/rng.cuh (63 строки)
+
+Philox RNG + Gumbel для draft-ядер. `seppia::kernels::draft`. Только <cuda_runtime.h>, <algorithm>, <bit>, <cmath>, <cstdint>.
+
+- **struct Philox** — static round(c[4], k[2]): p0 = 0xD2511F53 · c[0] (64-bit); p1 = 0xCD9E8D57 · c[2]; hi0/lo0 = p0 >> 32 / p0; hi1/lo1 = p1; c[0] = hi1 ^ c[1] ^ k[0]; c[1] = lo1; c[2] = hi0 ^ c[3] ^ k[1]; c[3] = lo0. static generate(c[4], seed): k = {lo32(seed), hi32(seed)}; 10 раундов round(c, k) + k[0] += 0x9E3779B9, k[1] += 0xBB67AE85.
+- **gumbel_from_bits(k)** — CUDA: z = min(__clzll(k), 40); host: z = min(countl_zero(k), 40). m = float(uint32(k >> (40 − z))) + (z == 40 ? 0.5 : 0). v = m · bit_cast<float>((127 − 24 − z) << 23). e = v < 0.5 ? −log1pf(−v) : −logf(1 − v). return −logf(e).
+- **gumbel(seed, stream_id, a, b)** — c = {lo32(stream_id), hi32(stream_id), a, b}; Philox::generate(c, seed); return gumbel_from_bits((uint64(c[0]) << 32) | c[1]).
+
+## src/models/inkling2/kernels/draft/attention.cu (373 строки)
+
+Блочное attention-ядро draft-модели (split-K по chunk, BF16/FP8 KV). `seppia::kernels::draft`. Зависит от draft/draft.h, core/check.h, draft/device.cuh.
+
+### Анонимный неймспейс
+- k_q_per_kv = k_q_heads / k_kv_heads (= 3); k_queries_per_kv = k_q_per_kv · k_block_tokens (= 24); k_attn_threads = 128; k_scale_log2e = 0.08838834764831845 · 1.4426950408889634 (1/sqrt(128) · log2(e)). static_assert(k_q_per_kv == 3 && k_block_tokens == 8 && k_head_dim == 128 && k_attn_max_chunks ≤ 64).
+- **Fp8TileRegs** — {uint4 k; uint4 v}.
+- **attn_partial_kernel<k_local, k_fp8>** (launch_bounds 128) — (q, k_cache, v_cache, num_keys, chunk_keys, ctx_pos, p, ws_o, ws_ml). Shared: qs[3][8][128] bf16 (align 16); kt[2][tile·128], vt[2][tile·128] bf16; vmask[2] u32. pdl_trigger(); pdl_wait().
+  - chunk = blockIdx.x; g = blockIdx.y; tid; k0 = chunk·chunk_keys; k1 = min(k0 + chunk_keys, num_keys); pos = p->pos; kend = k_local ? k1 : min(k1, pos + k_block_tokens). k0 ≥ kend → по tid < 24: ws_ml[(chunk·k_kv_heads + g)·24 + tid] = float2(−inf, 0); return.
+  - warp = tid >> 5; lane = tid & 31; gl = lane >> 2; t = lane & 3; lm = lane >> 3; lr = lane & 7.
+  - Загрузка Q: по j < 3: idx = tid + 128·j; hh = idx >> 7; r = (idx >> 4) & 7; piece = idx & 15; qv[j] = uint4 load из q + (r·k_q_heads + g·3 + hh)·128 + 8·piece; затем в qs[idx >> 7][(idx >> 4) & 7][8·(idx & 15)]. __syncthreads().
+  - is_head_warp = warp < 3; hw = is_head_warp ? warp : 0; qb[8][2] — ldmatrix_x2(qb[s], &qs[hw][lr][16s + 8·(lm & 1)]).
+  - m_run[2] = {−inf, −inf}; l_run[2] = {0, 0}; oacc[8][4] = 0.
+  - **compute_tile(buf, mask)** — mask == 0 || !is_head_warp → return. sc[4] = 0; по s < 8: ldmatrix_x4(a, &kt[buf][swizzle_chunk<16>(8·(lm & 1) + lr, 2s + (lm >> 1))]); mma_m16n8k16_bf16(sc, a, qb[s]). valid[2] = биты mask (gl, gl + 8). По e < 2: xs[kk] = valid ? sc[2kk + e]·k_scale_log2e : −inf; mt = max; shuffle-max по sh = 4..32; m_new = max(m_run[e], mt); alpha[e] = m_new == m_run ? 1 : (m_run == −inf ? 0 : ex2_approx_ftz(m_run − m_new)); pb16[e][kk] = bf16_bits(valid ? ex2(xs − m_new) : 0); ps += f32(pb16); shuffle-sum ps; l_run[e] = l_run·alpha + ps; m_run[e] = m_new. p0/p1 = упаковка pb16; pf[2] = {movmatrix_x1(p0), movmatrix_x1(p1)}. rescale = any_sync(alpha != 1); по d < 8: rescale → oacc[d] *= {alpha0, alpha1, alpha0, alpha1}; ldmatrix_x4_trans(a, &vt[buf][swizzle_chunk<16>(8·(lm >> 1) + lr, 2d + (lm & 1))]); mma_m16n8k16_bf16(oacc[d], a, pf).
+  - **eval_mask(t0, buf)** — warp == 0: j = t0 + lane; valid_key = lane < tile && j < kend; k_local → valid_key && j < k_window → cp = ctx_pos[j]; valid = cp ≥ 0 && cp < pos && cp ≥ pos − k_window; mask = ballot_sync(valid); lane == 0 → vmask[buf] = mask.
+  - !k_fp8: **issue_bf16(stage, t0)** — по j < 2: idx = tid + 128·j; key_local = idx >> 4; piece = idx & 15; key = t0 + key_local; live = key < kend; at = (live ? key : 0)·k_kv_heads + g)·(2·128) + 16·piece; cp_async16(kt[stage][swizzle_chunk<16>(key_local, piece)], k_cache + at, live ? 16 : 0); cp_async16(vt…, v_cache + at, …); cp_async_commit(). issue_bf16(0, k0); по t0 ∈ [k0, kend) шагом tile: cur = step & 1; has_next → issue_bf16(cur ^ 1, t0 + tile) + cp_async_wait<1> иначе cp_async_wait<0>; eval_mask(t0, cur); __syncthreads(); compute_tile(cur, vmask[cur]); has_next → __syncthreads().
+  - k_fp8: **load_fp8(dst, t0)** — key = t0 + (tid >> 3); piece = tid & 7; live = key < kend; at = ((live ? key : 0)·k_kv_heads + g)·128 + 16·piece; dst.k/v = live ? l2::ld_kv<none>(cache + at, 0) : uint4(0). **store_fp8(src, buf)** — key_local = tid >> 3; piece = tid & 7; unpack_bf16x8: b[2i] = e4m3x2_to_bf16x2(w[i]); b[2i+1] = …(w[i] >> 16); запись в kt/vt[buf][swizzle_chunk<16>(key_local, 2·piece)] и (2·piece + 1). ra/rb = Fp8TileRegs; load_fp8(ra, k0); k0 + tile < kend → load_fp8(rb, k0 + tile). По t0 шагом 2·tile: eval_mask(t0, 0); store_fp8(ra, 0); __syncthreads(); t0 + 2·tile < kend → load_fp8(ra, t0 + 2·tile); compute_tile(0, vmask[0]); t0 + tile < kend → eval_mask(t0 + tile, 1); store_fp8(rb, 1); __syncthreads(); t0 + 3·tile < kend → load_fp8(rb, t0 + 3·tile); compute_tile(1, vmask[1]).
+  - !is_head_warp → return. base = chunk·k_kv_heads + g; qi = k_block_tokens·warp + 2·t. m_run != −inf → по d < 8: at = ws_o + (base·24 + qi)·128 + 16d + gl; at[0] = oacc[d][0]; at[128] = oacc[d][1]; at[8] = oacc[d][2]; at[136] = oacc[d][3]. gl == 0 → ws_ml[(base·24 + qi)·2] = float4(m_run[0], l_run[0], m_run[1], l_run[1]).
+- **attn_combine_kernel** (launch_bounds 128) — (ws_o, ws_ml, chunks, out). Shared: sh_m[2], sh_l[2], f[k_attn_max_chunks]. pdl_trigger/pdl_wait. g = blockIdx.x / 24; qi = blockIdx.x % 24; d = threadIdx.x; warp = d >> 5; lane = d & 31. mc = −inf; lc = 0; d < chunks → ml = ws_ml[(d·k_kv_heads + g)·24 + qi)·2]; mc = ml.x; lc = ml.y. warp < 2 → wm = warp_reduce_max(mc); lane == 0 → sh_m[warp] = wm. __syncthreads(); m = fmax(sh_m[0], sh_m[1]). warp < 2 → fc = (d < chunks && mc != −inf && lc != 0) ? ex2(mc − m) : 0; d < max_chunks → f[d] = fc; wl = warp_reduce_sum(lc·fc); lane == 0 → sh_l[warp] = wl. __syncthreads(); l = sh_l[0] + sh_l[1]. o = 0; по c < chunks: w = f[c]; w != 0 → o = fmaf(ws_o[(c·k_kv_heads + g)·24 + qi)·128 + d], w, o). hh = qi / 8; r = qi % 8; h = g·3 + hh; out[r·k_q_dim + h·128 + d] = bf16_bits(l > 0 ? o / l : 0).
+
+### Публичная функция
+- **block_attention(q_bf16, k_cache, v_cache, num_keys, ctx_pos, is_fp8, p, attn_scratch, out_bf16, stream, enable_pdl)** — CHECK num_keys > 0; CHECK ctx_pos == null || (num_keys == k_window + k_block_tokens && !is_fp8) ("local layers attend to k_window + 8 BF16 keys"); require_aligned16(q/k/v); CHECK p/attn_scratch/out != null. chunks = attention_chunks(num_keys); chunk_keys = k_attn_tile · attention_tiles_per_chunk(num_keys); ws_o = attn_scratch; ws_ml = attn_scratch + chunks·k_kv_heads·24·128; grid = (chunks, k_kv_heads); block = 128. ctx_pos → attn_partial_kernel<true, false>; is_fp8 → <false, true>; иначе <false, false>. Затем attn_combine_kernel<<<(k_kv_heads·24), 128>>>(ws_o, ws_ml, chunks, out_bf16). Оба через launch_pdl с enable_pdl.
+
+## src/models/inkling2/kernels/draft/fold.cu (213 строк)
+
+Свёртка unembed-головы в fold-матрицы (fold_w/fold_b) для Markov-головы. `seppia::kernels::draft`. Зависит от draft/draft.h, core/check.h, draft/device.cuh.
+
+### Анонимный неймспейс
+- k_fold_m = 16; k_fold_n = 64; k_fold_k = 64; k_fold_threads = 128; k_small_splitk = 8. static_assert(k_hidden % 64 == 0 && k_rank % 64 == 0 && k_hidden % 8 == 0 && k_hidden % 256 == 0).
+- **load_unembed_f32(unembed, scales, row, k) → float** — scales == null → bf16_bits_to_f32(((uint16_t*)unembed)[row·k_hidden + k]); иначе q = ((uint8_t*)unembed)[row·k_hidden + k]; f = fp8x::e4m3x2_to_f32x2((uint16)q).x; return round_bf16(f · scales[row]).
+- **load_unembed_fp8_bf16x8(unembed, scales, row, k) → uint4** — q = uint2 load из unembed + row·k_hidden + k; sc = scales[row]; a0..a3 = e4m3x2_to_f32x2(q.x / q.x>>16 / q.y / q.y>>16); return pack_bf16x2(8 значений · sc).
+- **fold_w_bulk_kernel<k_fp8>** (launch_bounds 128, 4) — (unembed, scales, rows, hw, fold_w). Shared: us[2][16·64] bf16; hs[2][64·64] bf16. r0 = blockIdx.x·16; n0 = blockIdx.y·64; tid; warp = tid >> 5; lane = tid & 31; lm = lane >> 3; lr = lane & 7; load_r = tid >> 3; load_c = tid & 7.
+  - **load_stage(stage, k0)** — u_dst = &us[stage][swizzle_chunk<8>(load_r, load_c)]; live = r0 + load_r < rows; k_fp8 → *u_dst = live ? load_unembed_fp8_bf16x8(…) : uint4(0); иначе cp_async16(u_dst, u_src, live ? 16 : 0), u_src = unembed + (r0 + load_r)·k_hidden + k0 + 8·load_c. По j < 4: kr = j·16 + load_r; cp_async16(&hs[stage][swizzle_chunk<8>(kr, load_c)], hw + (k0 + kr)·k_rank + n0 + 8·load_c). cp_async_commit().
+  - c0[4] = c1[4] = 0. k_steps = k_hidden / 64. load_stage(0, 0). По step < k_steps: cur = step & 1; step + 1 < k_steps → load_stage(cur ^ 1, (step + 1)·64) + cp_async_wait<1> иначе cp_async_wait<0>; __syncthreads(); по ks < 4: ldmatrix_x4(a, &us[cur][swizzle_chunk<8>(8·(lm & 1) + lr, 2ks + (lm >> 1))]); ldmatrix_x4_trans(b, &hs[cur][swizzle_chunk<8>(16ks + 8·(lm & 1) + lr, 2·warp + (lm >> 1))]); mma_m16n8k16_bf16(c0, a, b[0], b[1]); mma_m16n8k16_bf16(c1, a, b[2], b[3]); step + 1 < k_steps → __syncthreads().
+  - gl = lane >> 2; lt = lane & 3; col0 = n0 + 16·warp + 2·lt. r0 + gl < rows → dst = fold_w + (r0 + gl)·k_rank + col0; *(uint32*)dst = pack_bf16x2(c0[0], c0[1]); *(uint32*)(dst + 8) = pack_bf16x2(c1[0], c1[1]). r0 + gl + 8 < rows → аналогично c0[2..3], c1[2..3].
+- **fold_w_small_kernel** (launch_bounds 256) — (unembed, scales, hw, fold_w). Shared: red[8][32]. row = blockIdx.x; col = blockIdx.y·32 + (tid & 31); warp = tid >> 5; k_per = k_hidden / 8; k0 = warp·k_per. acc = 0; по k ∈ [k0, k0 + k_per): acc = fmaf(load_unembed_f32(unembed, scales, row, k), bf16_bits_to_f32(hw[k·k_rank + col]), acc). red[warp][tid & 31] = acc; __syncthreads(); warp == 0 → sum = сумма red[0..8)[tid & 31]; fold_w[row·k_rank + col] = bf16_bits(sum).
+- **fold_b_kernel<k_fp8>** (launch_bounds 256) — (unembed, scales, rows, hb, fold_b). row = (blockIdx.x·blockDim.x + tid) >> 5; lane = tid & 31; row ≥ rows → return. acc = 0; по k = 8·lane; k < k_hidden; k += 256: unpack_bf16x8(*(uint4*)(hb + k), h); k_fp8 → unpack_bf16x8(load_unembed_fp8_bf16x8(…), u) иначе unpack_bf16x8(*(uint4*)(unembed + row·k_hidden + k), u); по e < 8: acc = fmaf(u[e], h[e], acc). acc = warp_reduce_sum(acc); lane == 0 → fold_b[row] = bf16_bits(acc).
+
+### Публичная функция
+- **fold_head(unembed, unembed_scales, rows, hw_bf16, hb_bf16, fold_w_bf16, fold_b_bf16, stream)** — rows ≤ 0 → return; require_aligned16(unembed/hw/hb); CHECK fold_w/fold_b != null. is_fp8 = scales != null. rows ≤ 32 → fold_w_small_kernel<<<(rows, k_rank/32), 256>>>; иначе grid = (ceil(rows/16), k_rank/64); dispatch_bool(is_fp8, fold_w_bulk_kernel<fp8><<<grid, 128>>>). cudaGetLastError. b_blocks = (rows·32 + 255)/256; dispatch_bool(is_fp8, fold_b_kernel<fp8><<<b_blocks, 256>>>). cudaGetLastError.
+
+## src/models/inkling2/kernels/vision/vision.h (158 строк)
+
+Интерфейс vision-ядер Inkling2. `seppia::kernels::vision`. Зависит от inkling2/arch.h, seppia/gpu_facts.h, seppia/types.h.
+
+### Константы
+k_layers = 23; k_hidden = 1024; k_heads = 16; k_head_dim = 64; k_patch_px = 20; k_tile_px = 40; k_patch_dim = 1200; k_pos_grid = 32; k_mlp_dim = 4096; k_merged = 4096; k_rope_freqs = 16; k_token_chunk = 2048; k_merge_n_chunk = 1024; k_weight_group = 128; k_ln_eps = 1e-5f.
+
+### Структуры (все trivially_copyable — static_assert)
+- **BlasScratch** — {void* workspace = null; size_t workspace_bytes = 0; gpu::PrefillGemmPath gemm_path = heuristic; int sms = 0}.
+- **AttentionWeights** — {ln_w, ln_b (const float*); wqkv (const void*); wqkv_scale; bqkv; wo; wo_scale; bo; ls_gamma; inv_freq}.
+- **AttentionScratch** — {xb_bf16, w_bf16, gemm_f32, q_bf16, k_bf16, v_bf16}.
+- **MlpWeights** — {ln_w, ln_b, fc, fc_scale, bfc, proj, proj_scale, bproj, ls_gamma}.
+- **MlpScratch** — {xb_bf16, w_bf16, gemm_f32, act_bf16}.
+- **MergeWeights** — {proj_in, proj_in_scale, proj_out, proj_out_scale}.
+- **MergeScratch** — {in_bf16, w_bf16, gemm_f32, mid_bf16}.
+
+### Объявления функций
+- **patchify(rgb, height, width, rows, cols, out_bf16, out_rows, stream)** — нарезка RGB-картинки на патчи → bf16.
+- **embed_assemble(patches_f32, pos_table_f32, cls_f32, rows, cols, h_f32, out_rows, stream, arch = production())** — сборка embeddings (патч + позиция + class).
+- **layernorm(x_f32, w_f32, b_f32, rows, out, out_fp32, stream, arch)** — LayerNorm с выбором выхода f32/bf16.
+- **dequant_weights(w_q, scales, rows, cols, fmt, out_bf16, stream)** — деквантование весов в bf16.
+- **qkv_post(qkv_f32, bias_f32, inv_freq_f32, rows, cols, token_base, token_count, seq_padded, q_bf16, k_bf16, v_bf16, stream, arch)** — bias + RoPE-раскладка q/k/v.
+- **flash_attention(q_bf16, k_bf16, v_bf16, seq_valid, seq_padded, out_bf16, stream, arch)** — flash-attention по валидному префиксу.
+- **bias_act(x_f32, bias_f32, rows, cols, gelu, out_bf16, stream)** — bias + активация (GELU или иная).
+- **bias_scale_residual(y_f32, bias_f32, gamma_f32, rows, h_f32, stream, arch)** — residual: h += gamma · (y + bias).
+- **merge_rows(h_f32, tiles, tile_base, count, out_bf16, stream, arch)** — выборка/объединение строк тайлов.
+- **gemm_bf16(x_bf16, ldx, w_bf16, ldw, y, ldy, y_f32, m, n, k, blas, stream)** — bf16 GEMM через BlasScratch.
+- **attention_block(h_f32, rows, cols, seq_padded, fmt, weights, scratch, blas, stream, arch)** — полный attention-блок слоя (ln → qkv → rope → flash → out-proj → residual+ls_gamma).
+- **mlp_block(h_f32, seq_padded, fmt, weights, scratch, blas, stream, arch)** — MLP-блок (ln → fc → bias_act → proj → residual+ls_gamma).
+- **merge_project(h_f32, tiles, tiles_padded, fmt, weights, scratch, out_bf16, blas, stream, arch)** — epilogue merge (proj_in → proj_out) в bf16-выхлоп.
+
