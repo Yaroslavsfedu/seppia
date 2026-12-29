@@ -616,16 +616,16 @@
 - [ ] src/models/qwen4/qwen4.h
 - [ ] src/models/qwen4/spec.cpp
 - [ ] src/models/qwen4/state.cpp
-- [ ] src/nn/attn.cpp
-- [ ] src/nn/attn.h
-- [ ] src/nn/ctx.h
+- [x] src/nn/attn.cpp
+- [x] src/nn/attn.h
+- [x] src/nn/ctx.h
 - [ ] src/nn/dispatch.cpp
 - [ ] src/nn/dispatch.h
 - [ ] src/nn/embedding.cpp
 - [ ] src/nn/embedding.h
 - [ ] src/nn/head.cpp
 - [ ] src/nn/head.h
-- [ ] src/nn/internal.h
+- [x] src/nn/internal.h
 - [ ] src/nn/linear.cpp
 - [ ] src/nn/linear.h
 - [ ] src/nn/mla.cpp
@@ -636,7 +636,7 @@
 - [ ] src/nn/moe.h
 - [ ] src/nn/norm.cpp
 - [ ] src/nn/norm.h
-- [ ] src/nn/tensor.h
+- [x] src/nn/tensor.h
 - [ ] src/serve/admin.cpp
 - [ ] src/serve/admin.h
 - [ ] src/serve/anthropic.cpp
