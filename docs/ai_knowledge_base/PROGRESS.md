@@ -487,7 +487,7 @@
 - [x] src/models/deepseek/vision.cpp
 - [x] src/models/deepseek/vision.h
 - [x] src/models/deepseek/vision_layout.h
-- [ ] src/models/inkling2/arch.h
+- [x] src/models/inkling2/arch.h
 - [ ] src/models/inkling2/batch.cpp
 - [ ] src/models/inkling2/dspark/forward.cpp
 - [ ] src/models/inkling2/dspark.h
@@ -504,7 +504,7 @@
 - [ ] src/models/inkling2/kernels/draft/markov.cu
 - [ ] src/models/inkling2/kernels/draft/ops_dyn.cuh
 - [ ] src/models/inkling2/kernels/draft/rng.cuh
-- [ ] src/models/inkling2/kernels.h
+- [x] src/models/inkling2/kernels.h
 - [ ] src/models/inkling2/kernels/ops.cuh
 - [ ] src/models/inkling2/kernels/vision/vision.cu
 - [ ] src/models/inkling2/kernels/vision/vision.h
@@ -512,7 +512,7 @@
 - [ ] src/models/inkling2/load_host.cpp
 - [x] src/models/inkling2/load_host.h
 - [ ] src/models/inkling2/names.cpp
-- [ ] src/models/inkling2/names.h
+- [x] src/models/inkling2/names.h
 - [ ] src/models/inkling2/probe.cpp
 - [x] src/models/inkling2/probe.h
 - [x] src/models/inkling2/prompt.cpp
@@ -521,7 +521,7 @@
 - [ ] src/models/inkling2/state.cpp
 - [ ] src/models/inkling2/vision.cpp
 - [x] src/models/inkling2/vision.h
-- [ ] src/models/inkling2/vision_layout.h
+- [x] src/models/inkling2/vision_layout.h
 - [ ] src/models/muse_glimmer/arch.h
 - [ ] src/models/muse_glimmer/batch.cpp
 - [ ] src/models/muse_glimmer/forward.cpp

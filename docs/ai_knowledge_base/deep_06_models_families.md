@@ -778,3 +778,94 @@ k_message_model = "<|message_model|>"; k_message_user = "<|message_user|>"; k_me
 - **read_message_queries_f32(bundle, arch) → vector<float>**.
 - **can_fuse_wproj_segments(bundle, segs) → bool**.
 
+## src/models/inkling2/arch.h (447 строк)
+
+Архитектурные параметры Inkling2 (loop-Transformer с full/sliding-чередованием). `seppia::models::inkling2`. Зависит от core/math.h, kernels/attn/attn.h, seppia/model_config.h.
+
+### Константы
+- **Пределы**: k_max_layers = 64; k_max_visits = 128; k_max_loop_passes = 8.
+- **Production-архитектура**: k_layers = 24; k_loop_start = 6; k_loop_end = 18; k_loop_passes = 3; k_visits = 48; k_full_visits = 8; k_sliding_visits = 40; k_hidden = 2304; k_q_heads = 24; k_kv_heads = 8; k_head_dim = 128; k_kv_dim = kv_heads·head_dim = 1024; k_d_rel = 16; k_rel_extent = 1024; k_window = 1024; k_max_prefill_chunk_tokens = k_prefill_max_tiles·k_prefill_key_tile − k_window; k_default_prefill_chunk_tokens = 2048; k_conv_k = 4; k_inter = 1152; k_experts = 128; k_top_k = 8; k_gate_rank = 64; k_block_layers = 6; k_vocab_padded = 201024; k_vocab_unpadded = 200058; k_logits_stride = align_up(200058, 16); k_num_taps = 4; k_image_placeholder_token_id = 200054 (int32); k_default_spec_threshold = 0.8f; k_logit_softcap = 30.0f; k_page_tokens = 16.
+- **k_decode_widths** = {1, 2, 4, 6, 8}; **k_verify_widths** = {2, 4, 6, 8}; **k_tap_visits** = {5, 23, 41}.
+- **resolve_prefill_chunk_tokens(profile_chunk_tokens, window = k_window)** — eff_win = window > 0 ?: k_window; max_chunk = eff_win < k_window ? max(576, 2·eff_win) : max(1, tiles·key_tile − eff_win); def_chunk = eff_win < k_window ? max_chunk : 2048; req = profile > 0 ?: def_chunk; clamp(req, 1, max_chunk).
+- **is_full_layer(layer)** — layer ∈ {5, 11, 17, 23}.
+- **is_loop_layer(layer)** — layer ∈ [6, 18).
+
+### Visit-план
+- **Visit** — {int layer; int pass}.
+- **k_visit_plan[48]** (lambda-constexpr) — слои [0, 6) pass 0; затем 3 прохода × слои [6, 18); затем слои [18, 24) pass 0. Итого 6 + 36 + 6 = 48.
+- **k_ring_index[48]** — для каждого visit: full-слой → −1 иначе инкремент ring-счётчика.
+- **k_full_index[48]** — full-слой → инкремент full-счётчика иначе −1.
+
+### Сегменты проекции
+- **enum class Seg : int** — {q = 0, gate = 1, rel = 2, sink = 3, k = 4, v = 5, k_dyn = 6, v_dyn = 7, count = 8}.
+- **k_num_segs = 8**; **seg_index(s)**.
+- **k_seg_rows[8]** — {q_heads·head_dim (3072), q_heads·head_dim, q_heads·d_rel (384), q_heads (24), kv_dim (1024), kv_dim, kv_heads·conv_k (32), kv_heads·conv_k}.
+- **k_seg_input[8]** — {0, 0, 0, 0, 1, 2, 1, 2} (вход: 0 = q-путь, 1 = k-путь, 2 = v-путь).
+- **k_seg_begin[9]** — префиксные суммы k_seg_rows.
+- **k_proj_rows_sliding = k_seg_begin[6]** (q+gate+rel+sink+k); **k_proj_rows_full = k_seg_begin[8]**.
+- **num_segs(full)** — full ? 8 : 6; **proj_rows(full)** — full ? полный : sliding.
+
+### struct ArchParams (trivially copyable, non-polymorphic)
+Поля: layers = 24; loop_start = 6; loop_end = 18; loop_passes = 3; block_layers = 6; hidden = 2304; q_heads = 24; kv_heads = 8; head_dim = 128; d_rel = 16; rel_extent = 1024; window = 1024; conv_k = 4; inter = 1152; experts = 128; top_k = 8; gate_rank = 64; vocab_padded = 201024; vocab_unpadded = 200058; logits_stride; image_placeholder_token_id = 200054; visits = 48; full_visits = 8; sliding_visits = 40; array<int, 3> tap_visits = {5, 23, 41}; array<uint8, 64> layer_is_full; array<Visit, 128> visit_plan; array<int, 128> ring_index/full_index; array<int, 8> seg_rows; array<int, 9> seg_begin.
+- constexpr: kv_dim(); q_dim(); loop_layer_count() = max(0, loop_end − loop_start); is_full_layer(layer) (границы + layer_is_full); is_loop_layer(layer); proj_rows(full); seg_begin_of(s); **is_prod()** — все поля == production-константам + layer_is_full == is_full_layer; **to_model_config()** — ModelConfig::inkling2_mini() + все поля; **rebuild_derived()** — seg_rows = {q·hd, q·hd, q·d_rel, q, kv·hd, kv·hd, kv·conv_k, kv·conv_k}; seg_begin префикс; logits_stride = align_up(vocab_unpadded, 16); visit_plan: ls = clamp(loop_start, 0, layers); le = clamp(loop_end, ls, layers); lp = clamp(loop_passes, 1, 8); [0, ls) pass 0; lp проходов [ls, le); [le, layers) pass 0; visits = v; ring/full_index по is_full_layer; full_visits/sliding_visits; tap_visits: production → {5, 23, 41}; visits ≥ 3 → t0 = clamp(block_layers − 1, ≤ visits − 3); t2 = max(t0 + 2, visits − 2); t1 = clamp((t0 + t2)/2, t0 + 1, t2 − 1); иначе {0, visits − 1, visits − 1}.
+- **production()** — ArchParams{} + layer_is_full из is_full_layer + rebuild_derived.
+- **from_config(cfg, swa_pattern = {}, block_layers_override = 0, image_placeholder_override = −1)** — production(); cfg-переопределения (num_layers ≤ 64, hidden, q_heads, kv_heads, head_dim, d_rel, rel_extent, sliding_window → window, inter_size, experts, top_k, gate_rank, vocab_size → vocab_unpadded, vocab_padded ?: unpadded, loop_passes ≤ 8); loop: cfg.loop_end > loop_start → loop_start/loop_end из cfg; иначе layers != 24 → loop_start = layers/4, loop_end = 3·layers/4; block_layers: override > 0 → он; иначе layers != 24 → max(1, layers/4); image_placeholder: override ≥ 0 → он; иначе vocab_unpadded ≤ 200054 → max(0, vocab − 4); layer_is_full: swa_pattern не пуст → pattern[l] ? 0 : 1 (swa_pattern[l] == true → sliding (не full)); иначе layers == 24 && block_layers == 6 → is_full_layer; иначе stride = max(1, block_layers > 1 ?: 2); full = (l + 1) % stride == 0 || l == layers − 1; rebuild_derived.
+
+### struct VisionArch (trivially copyable)
+{layers = 23; hidden = 1024; heads = 16; head_dim = 64; patch_px = 20; tile_px = 40; patch_dim = 1200; pos_grid = 32; mlp_dim = 4096; merged = 4096; rope_freqs = 16; weight_group = 128; llm_hidden = k_hidden}; **is_prod()** — все == production; **production()** — {}.
+
+### Свободные функции
+- **width_slot(m) → int** — 1→0, 2→1, 4→2, 6→3, 8→4, иначе −1.
+- **plan_dspark_ctx_tokens(max_ctx_tokens, usable_vram_bytes, bytes_per_token, align_tokens = 8) → int** — eff_align = align > 0 ?: 8; min_ctx = 2·eff_align; target = max(max_ctx, min_ctx); bytes_per_token == 0 || usable == 0 → target; kv_budget = usable/4; fit_raw = kv_budget/bytes_per_token; fit_raw ≥ target → target; aligned = (fit_raw/eff_align)·eff_align; clamped = max(aligned, min_ctx); return clamped.
+
+## src/models/inkling2/names.h (157 строк)
+
+Имена тензоров Inkling2. `seppia::model` + `seppia::models::inkling2`. Зависит от lora/lora.h, inkling2/arch.h.
+
+### Константы и хелперы
+- `k_gguf_arch = "inkling2_loop"`; `k_legacy_gguf_arch = "inkling2"`; **is_supported_gguf_arch(arch)** — arch == k_gguf_arch; **validate_gguf_arch(arch)**.
+
+### enum class TensorRole : uint8_t
+{embed, embed_norm, final_query, final_norm, unembed, loop_cross_pass_queries, loop_cross_pass_kv_queries, attn_norm, q_input_norm, k_input_norm, v_input_norm, mlp_norm, attn_wproj, attn_wq, attn_wgate, attn_wr, attn_wsink, attn_wk, attn_wv, attn_wk_dyn, attn_wv_dyn, attn_wo, attn_q_scale, attn_r_scale, attn_rel_proj, attn_k_sconv_static, attn_v_sconv_static, attn_k_sconv_weight, attn_v_sconv_weight, attn_sconv_weight, mlp_sconv_weight, router_weight, router_bias, attn_res_query, mlp_res_query, loop_msg_query, loop_attn_down/forget/gain, loop_k_down/forget/gain, loop_v_down/forget/gain, loop_mlp_down/forget/gain, experts_w13, experts_w13_scale, experts_w13_amax, experts_w13_outer_scale_denom, experts_w13_factor, experts_w2, experts_w2_scale, experts_w2_amax, experts_w2_outer_scale_denom, experts_w2_factor}.
+- **is_layer_role(role)** — role ≥ attn_norm.
+
+### Структуры
+- **TensorKey** — {TensorRole role = embed; int layer = −1}; operator== defaulted.
+- **enum class GptqPart : uint8_t** — {qweight, scales, qzeros}.
+- **GptqNames** — {string qweight, scales, qzeros}; operator== defaulted.
+- **GptqKey** — {TensorRole role = unembed; int layer = −1; GptqPart part = qweight}; operator== defaulted.
+
+### Объявления
+- canonical_name/safetensors_name/gguf_name(role, layer = −1 [, arch]); gguf_scale_name(tensor_name); gptq_names(role, layer = −1 [, arch]).
+- parse_canonical/parse_safetensors/parse_gguf(name) → optional<TensorKey>; parse_gptq(name) → optional<GptqKey>.
+- safetensors_to_canonical/gguf_to_canonical/canonical_to_safetensors/canonical_to_gguf(name) → optional<string>.
+- `seppia::models::inkling2`: **lora_expert_key(layer, proj) → string**; **lora_linears(emb_rows, arch = production()) → vector<lora::Linear>**; **lora_aliases(expected_arch = {}, arch) → lora::AliasTable**.
+
+## src/models/inkling2/vision_layout.h (211 строк)
+
+Планировка vision-весов Inkling2. `seppia::models::inkling2`. Зависит от weights/io/checkpoint.h, models/common/vision/layout.h, inkling2/{arch.h, kernels/vision/vision.h}.
+
+### Структуры offsets
+- **VisionPrologueOffsets** — {patch_w, pos, cls, ln_pre_w, ln_pre_b}.
+- **VisionLayerOffsets** — {ln1_w, ln1_b, ln2_w, ln2_b, ls1, ls2, bqkv, bo, bfc, bproj, wqkv, wqkv_scale, wo, wo_scale, fc, fc_scale, proj, proj_scale}.
+- **VisionEpilogueOffsets** — {proj_in, proj_in_scale, proj_out, proj_out_scale}.
+- **VisionLayout** : vision_host::TowerLayout — {VisionArch arch; VisionPrologueOffsets prologue; VisionLayerOffsets layer; VisionEpilogueOffsets epilogue}.
+
+### inline-функции
+- **detect_vision_arch(bundle, expected_llm_hidden = 0) → optional<VisionArch>** — patch = find_first({"model.visual.backbone.embeddings.patch_embedding.weight", "v.patch_embd.weight"}); proj_out = find_first({"model.visual.proj_out.weight", "mm.proj_out.weight", "mm.2.weight"}); нет → nullopt; mat_dims-лямбда (squeeze_trailing_ones(shape, 2); gguf → {shape.back(), произведение остальных}; иначе {shape[0], произведение хвоста}); (v_hidden, v_patch_dim) = mat_dims(patch); (llm_h, v_merged) = mat_dims(proj_out); CHECK v_hidden > 0 && v_patch_dim > 0 && llm_h > 0 && v_merged == 4·v_hidden; expected_llm_hidden > 0 && llm_h != expected → nullopt; va = production(); va.hidden/patch_dim/merged/llm_hidden; va.head_dim = kernels::vision::k_head_dim; hidden % head_dim != 0 → nullopt; va.heads = hidden/head_dim; fc0 = find_first({"model.visual.backbone.layers.0.mlp.c_fc.weight", "v.blk.0.ffn_up.weight"}) (нет → nullopt); (mlp_dim, fc_in) = mat_dims(fc0); fc_in != hidden → nullopt; va.mlp_dim = mlp_dim; n_layers: перебор "model.visual.backbone.layers.N.ln_1.weight" / "v.blk.N.ln1.weight" до первого отсутствия (< 64); ≤ 0 → nullopt; va.layers = n_layers; pos = find_first({"model.visual.backbone.embeddings.position_embedding", "v.position_embd.weight", "v.position_embd"}) (нет → nullopt); pos_elems = произведение shape; % hidden != 0 → nullopt; grid_sq = pos_elems/hidden; grid = round(sqrt(grid_sq)); grid² != grid_sq || grid ≤ 0 → nullopt; va.pos_grid = grid; va.weight_group = (hidden/mlp_dim/merged % 128 == 0) ? 128 : min(hidden, 64).
+- **plan_vision_weights(format, va = production()) → VisionLayout** — format ∈ {int4, mxfp8, nvfp4} → invalid_argument("inkling2 vision does not support int4/mxfp8/nvfp4; use int8, fp8, or bf16"); w.arch = va; w.format = format; has_scales = format != bf16; prologue: patch_w = h·patch_dim·2; pos = pos_grid²·h·4; cls = h·4; ln_pre_w/ln_pre_b = h·4; prologue_bytes; layer: ln1_w/ln1_b/ln2_w/ln2_b/ls1/ls2 = h·4; bqkv = 3h·4; bo = h·4; bfc = mlp_d·4; bproj = h·4; wqkv = matrix(3h, h); wo = matrix(h, h); fc = matrix(mlp_d, h); proj = matrix(h, mlp_d); has_scales → wqkv_scale = 3h·(h/wg)·4; wo_scale = h·(h/wg)·4; fc_scale = mlp_d·(h/wg)·4; proj_scale = h·(mlp_d/wg)·4; layer_stride_bytes; epilogue: proj_in = matrix(merged, merged); proj_out = matrix(llm_h, merged); has_scales → proj_in_scale = merged·(merged/wg)·4; proj_out_scale = llm_h·(merged/wg)·4; epilogue_bytes; finalize(va.layers).
+
+## src/models/inkling2/kernels.h (198 строк)
+
+Динамические CUDA-ядра Inkling2. `seppia::models::inkling2::dyn`. Зависит от kernels/common/slot_input.h, kernels/control/control.h, kernels/dense/dense.h, inkling2/arch.h, seppia/{kv,types,weights}.h.
+
+### Объявления
+- **mix(Mix args, hidden, stream)**; **mix_pair(Mix primary, Mix msg, hidden, stream)**; **gate_inputs(GateRows rows, num_gates, tokens, hidden, gin_bf16, stream)**; **gate_apply(h, msg, f, g, norm_w, tokens, hidden, out_bf16, stream)**; **put_rows(src_bf16, count, hidden, dst_f32, stream)**; **store_tap(src_f32, tokens, hidden, out_bf16, out_stride, stream)**; **static_conv_decode(x_bf16, m, cols, conv_w, conv_state, out_f32, conv_hist_f32, tree_mask, stream)**.
+- **struct AttnPrepArgs** — {proj (void*); proj_is_f32; proj_ld; tokens; pos0; pos_dev (int64*); tree_mask (uint64*); pos_delta (int8*); full; log_scaling; update_conv_state = true; q_scale; r_scale; k_conv; v_conv; conv_k_state; conv_v_state; q_out/rel_out/k_out/v_out (uint16*); ArchParams arch}. **attn_prep(args, stream)**.
+- **attn_ring_update(k_bf16, v_bf16, pos0, pos_dev, tokens, k_ring, v_ring, ring_pos, arch, stream)**; **attn_pack_kv(format, k_bf16, v_bf16, tokens, pos0, pos_dev, k_cache, v_cache, k_sink, v_sink, k_win, v_win, arch, stream)**; **attn_pack_kv_paged(format, k_bf16, v_bf16, tokens, pos0, block_table, max_pages, k_cache, v_cache, k_page_stride_bytes, v_page_stride_bytes, k_sink, v_sink, k_win, v_win, arch, stream)**.
+- **struct AttnEvalArgs** — {q_bf16; rel_bf16; proj; proj_is_f32; proj_ld; rel_proj; k_cache; v_cache; k_sink; v_sink; k_win; v_win; ring_pos; cur_k_bf16; cur_v_bf16; block_table; max_pages; k/v_page_stride_bytes; format = bf16; tokens; pos0; pos_dev; tree_mask; pos_delta; full; out_bf16; arch}. **attn_eval(args, stream)**.
+- **struct AttnPagedStepArgs** — {proj (float*); slots_dev; bucket_slots; max_rows; q_scale; r_scale; rel_proj; k_conv; v_conv; conv_k/v_state_base; conv_slot_stride_elems; k/v_cache; k/v_page_stride_bytes; ring_slot_stride_elems; ring_pos_slot_stride_elems; k/v_sink_base; sink_slot_stride_elems; k/v_win_base; win_slot_stride_elems; kv_stash; conv_k/v_stash; block_tables; max_pages_per_slot; format; kpos_base; full; log_scaling; read_only_verify; tmp_k; tmp_v; out_bf16; arch}. **attn_decode_paged(args, stream)**.
+- **commit_conv_kv_slots(num_visits, max_rows, slots_dev, slot_accepted_dev, bucket_slots, conv_k/v_stash_base, conv_k/v_state_base, conv_slot_stride_elems, kv_dim, stream)**; **commit_sliding_slots(num_rings, max_rows, slots_dev, slot_accepted_dev, bucket_slots, kv_stash_base, k/v_ring_base, kpos_base, ring_slot_stride_elems, ring_pos_slot_stride_elems, arch, stream)**; **commit_full_kv_slots(format, full_visits, max_rows, slots_dev, slot_accepted_dev, bucket_slots, block_tables, max_pages_per_slot, kv_stash_base, k/v_cache (массив), k/v_page_stride_bytes, k/v_sink_base (массив), sink_slot_stride_elems, k/v_win_base (массив), win_slot_stride_elems, arch, stream)**.
+- **verify_save(StatePtrs state, VerifyBackup backup, pos_dev, pos_host, m, arch, stream)**; **verify_rollback(state, backup, hist[4], pos_dev, pos_host, accepted_dev, commit_host, m, arch, stream)**.
+- **compact_kv_full(format, pos0, m, path, path_len, k/v_cache, k/v_sink, k/v_win, arch, stream)**; **compact_kv_rings(pos0, m, path, path_len, k/v_ring, ring_pos, backup_k/v/pos, arch, stream)**; **compact_conv(conv[4], backup[4], hist[4], m, path, path_len, arch, stream)**.
+
