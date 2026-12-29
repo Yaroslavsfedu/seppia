@@ -128,8 +128,8 @@
 - [x] src/engine/kv_pool_vmm.cpp
 - [x] src/engine/kv_state.cpp
 - [x] src/engine/kv_state.h
-- [ ] src/engine/live.cpp
-- [ ] src/engine/live.h
+- [x] src/engine/live.cpp
+- [x] src/engine/live.h
 - [ ] src/engine/loop.cpp
 - [ ] src/engine/loop_decode.cpp
 - [ ] src/engine/loop.h
