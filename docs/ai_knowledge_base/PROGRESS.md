@@ -551,7 +551,7 @@
 - [x] src/models/nemochonk/kernels.h
 - [x] src/models/nemochonk/kernels/vision.cu
 - [x] src/models/nemochonk/kernels/wide_residual.cu
-- [ ] src/models/nemochonk/load.cpp
+- [x] src/models/nemochonk/load.cpp
 - [ ] src/models/nemochonk/load.h
 - [ ] src/models/nemochonk/load_host.cpp
 - [ ] src/models/nemochonk/load_host.h
