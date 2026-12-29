@@ -4538,3 +4538,92 @@ Chat-константы семейства. Зависит от text/chat.h.
 - Анонимный неймспейс: **k_default_template** — Jinja-строка (R"jinja...jinja"): макрос render_content (string / iterable с частями text/image/image_url → "<|vision_start|><|image_pad|><|vision_end|>"/video → "<|video_pad|>"/иначе raise_exception; не-string не-mapping → tojson); макрос render_tools ("# Tools\n\nYou have access to the following functions:\n\n<tools>\n" + tojson каждой tool + "</tools>\n\nIf you choose to call a function ONLY reply in the following format:\n" + пример <tool_call>...); enable_thinking по умолчанию true; tools → system-блок с render_content первого system-сообщения + render_tools + <|im_end|>; иначе system-сообщение → им_start system; цикл по messages: developer → role = system; loop.first && system → пропуск; system/user → им_start role + content + им_end; assistant → reasoning_content/reasoning → "<think>\n...\n</think>\n\n"; tool_calls → "<tool_call>\n<function=NAME>\n" + параметры "<parameter=K>\nV\n</parameter>\n" (string как есть, иначе tojson) + "</function>\n</tool_call>"; tool → "<|im_start|>user\n<tool_response>\n...\n</tool_response><|im_end|>\n"; add_generation_prompt → "<|im_start|>assistant\n" + (enable_thinking false → "<think>\n\n</think>\n\n" else "<think>\n").
 - **chat_dialect()** — static constexpr ChatDialect: name = "chatml"; framing = inline_tags; effort_policy = passthrough; strip_generation_tags = true; require_template = true; add_generation_prompt = true; normalize_content_parts = true; trim_stream_text = true; probe_token = k_im_start; probe_token_alt = k_im_end; turn_open/close/text_channel/thinking_channel/tool_json_channel/tool_text_channel/tool_error_channel = {}; think_open/close = k_think_*; tool_open/close = k_tool_*; required_stops = {k_im_end}; optional_stops = {k_endoftext}; grammar_hard_stops = {}; image_placeholder = k_image_pad; fallback_image_placeholder_id = k_image_placeholder_token_id; fallback_template = k_default_template; tag_tools = {invoke_open = "<function=", invoke_name_close = ">", invoke_close = "</function>", param_open = "<parameter=", param_name_close = ">", param_close = "</parameter>", param_string_true_attr = {}, param_string_false_attr = {}}.
 
+## src/models/qwen35/qwen35.h (7 строк)
+
+**register_family()** — регистрация семейства в models/common/registry.
+
+## src/models/qwen35/qwen35.cpp (711 строк)
+
+Регистрация семейства, конструктор/деструктор Model, decode-вход (set_inputs/run_step/run_greedy_step1/decode_logits), prefill (vision + spill-moe), run_step_graph. Зависит от qwen35.h, internal.h, mtp.h, prompt.h, core/bump.h, cuda/probe.h, core/{check,log,math,perf}.h, cuda/check.h, kernels/dense/dense.h, lora/lora.h, models/common/{registry,vision/layout,reclaim}.h, weights/layout.h.
+
+### Анонимный неймспейс
+- **make_runtime(cfg, edit_plan)** → make_unique<Model>(cfg, move(edit_plan)).
+- **report_cache(w, stream)** — stat_ptrs по lw.moe.cache.is_backed(); model::report_moe_cache_stats("qwen35", stat_ptrs, stream).
+- **hash_edit_plan(plan)** — !is_active() → 0. h = fnv1a64("seppia.qwen35.edit"); hash_combine(h, kind); по активным mlp-visit: hash_combine(h, i); hash_combine(h, steer_vec-ptr). return h.
+- **EncodedImage** — {int begin = 0; int end = 0; cuda::DeviceBuffer emb}.
+
+### register_family()
+- register_factory(ArchFamily::qwen35, &make_runtime).
+
+### Model::Model(cfg, edit_plan)
+- cfg_; model_ = cfg.model.hidden > 0 ? cfg.model : ModelConfig::qwen35_35b_a3b(); edit_plan_; stream_ = OwnedStream::create(true); graphs_enabled_ = cfg.use_cuda_graphs.
+- edit_plan_.is_active(): kind != steer → throw "qwen35: --ablate is not supported on Qwen3.5 models"; активный attn-visit → throw "attention-branch steering is not supported"; mlp-visit has_ablation → throw ablate; has_steer && steer_alpha != 1.0f → throw "only pre-scaled GGUF control vectors are supported".
+- cudaGetDevice(&device_index_). lora_hash_ = lora::hash_files(0, cfg_.loras). edit_plan_hash_. kv_.format = require_kv_format(cfg_.profile.precision.kv). aux_stream_ = create(false). aux_sync_streams_[0]. fork_event_/join_event_ = Event::create(). draft_bg_stream_ = create(false). draft_fork_event_/draft_join_event_. ev_prefill_tok_done_[0/1]. q8_workspace_ = DeviceBuffer(dense::q8_workspace_bytes()); init_q8_workspace(...). num_full_ = full_layer_count(model_). num_gdn_ = gdn_layer_count(model_). verify_widths_ = {1..8}. tap_slot_.assign(num_layers, −1).
+- weights_ = load_weights(cfg_, model_, stream_). lm_head_ = LmHead{w = weights_->lm_head, facts, paths, valid_vocab = model_.vocab_size}. weights_->moe_cache.bind_dispatch_owner(this). spill_moe → set_reservoir(&kv_.reservoir).
+- cfg_.vision_mode != off → cfg_.vision_path ? vision_ = VitMergerEncoder(*vision_path, facts, paths, precision.vision, stream_, resident-mode, VitMergerConfig::standard_27l(), vision_layout) : cfg_.is_vision_explicit → throw "explicit vision mode requested without vision weights".
+- has_s8tc_moe = any layer w13_layout/w2_layout == s8tc_16x256. init_perf_gates(facts, paths, graphs_enabled_, has_s8tc_moe, true).
+
+### ~Model()
+- spill_moe → abort(). clear_all_graphs(). vision_.reset(). clear_l2_access_window(stream_ + aux_stream_). l2_persist_.reset(). По i: prefill_tok_in_flight_[i] && ev → drain_teardown(ev); in_flight = false. prefill_embed_in_flight_ → drain_teardown. slots_.drain_uploads(). draft_bg_stream_/aux_stream_/stream_ → drain_teardown. report_cache(*weights_, stream_).
+
+### Методы
+- **has_native_mtp()** — weights_ && weights_->has_mtp_tensors.
+- **spill_stats()** — weights_ null → {}. summarize_spill_stats(moe_cache, spill_moe.get(), cfg_.memory_plan).
+- **shared_drafter_weights()** — sw.embed = weights_->embed; embed_norm_dev = null; unembed = lm_head; valid_vocab_size; image_placeholder_token_id = ple_image_token_id; embed_on_host. sw.q8_workspace_dev/bytes.
+- **make_native_drafter(kind, settings, max_ctx_tokens)** — !has_native_mtp() → null. make_mtp_drafter(*this, kind, settings, max_ctx_tokens).
+- **bind_drafter(drafter)** — flush_pending_gdn_if_needed. drafter_ = drafter. clear_all_graphs(). tap_slot_.assign(num_layers, −1). num_taps_ = 0; wants_final_h_ = false. drafter && has_taps(): ids = requested_tap_layers(); пусто → wants_final_h_ = true, return. По i: SEPPIA_CHECK(layer_id ∈ [0, num_layers)); SEPPIA_CHECK(tap_slot_[layer_id] < 0) "duplicate target tap layer"; tap_slot_[layer_id] = i. num_taps_ = ids.size(). ensure_taps_capacity(max(k_max_step_rows, batch_logits_rows_), num_taps_).
+- **prefill_chunk_cap()** — prefill_chunk_cap_ > 0 → он. planned = memory_plan.pool.prefill_chunk_tokens > 0 ? он : profile.prefill_chunk_tokens. requested = planned > 0 ? : 2048. return max(1, min(requested, max(1, max_ctx_tokens()))).
+- **can_overlap_draft_ctx_proj(rows)** — !drafter_ || num_taps_ ≤ 0 || !draft_bg_stream_ → false. last_tap = drafter_->last_tap_layer(). return last_tap ≥ 0 && last_tap + 1 < num_layers && drafter_->supports_bg_context_proj(rows).
+- **current_step_flags(paged, draft_ctx_proj)** — paged → k_step_flag_paged; edit_plan_.is_active() → k_step_flag_cvec_steer; draft_ctx_proj → k_step_flag_draft_ctx_proj.
+- **make_step_key(bucket_rows, bucket_slots, head_kind, step_kind, flags)** — fam_bits = (num_taps_ > 0 ? 1 : 0) | (wants_final_h_ ? 2 : 0). StepKey{bucket_rows, bucket_slots, head_kind, step_kind, kv_format = kv_.format, flags, kv_generation = kv_.generation, device_index, active_lora_hash = lora_hash_, edit_plan_hash, family_bits = fam_bits}.
+- **clear_all_graphs()** — step_graphs_.clear(stream_).
+- **set_l2_window_suspended(suspend)** — l2_persist_.set_suspended(suspend, stream_, aux_stream_).
+- **ensure_pool_initialized()** — batch_pool_initialized_ → return. pt = k_kv_page_tokens. pages = ceil_div(max(16, cfg_.max_ctx_tokens), pt). PoolConfig{max_slots = 1, reserved_kv_pages = pages, initial_kv_pages = pages}. init_batch_pool(pool).
+- **ensure_taps_capacity(rows, slots)** — rows/slots ≤ 0 → return. capacity достаточна && dev_taps_ → return. new_rows/new_slots = max(...). bytes = new_rows·new_slots·hidden·2. clear_all_graphs(). taps_arena_.resize(align_up(bytes, k_align), stream_). dev_taps_ = data. capacities обновлены.
+- **stage_embed_if_host(tokens, stream)** — !embed_on_host || пусто → return. row_b = hidden·2. По i: tid = clamp(tokens[i], 0, vocab − 1). cudaMemcpyAsync(dev_embed_stage_ + i·hidden ← base + tid·row_b, row_b, H2D, stream).
+
+### Model::run_step_graph(key, allow_graph, bs, sample_req) → GraphCaptureResult
+- l2_persist_.window_bytes() > 0 → active_slots = (bs && bs->bucket_slots > 1) ? bucket_slots : 1. per_slot_gdn_bytes = (gdn_rec_slot_stride_elems_ + num_gdn_·gdn_conv_slot_stride_elems_)·4. suspend_l2 = active_slots > 1 && active_slots·per_slot_gdn_bytes·10 > facts.l2_bytes·9. set_l2_window_suspended(suspend_l2).
+- mode = StepKind(key.step_kind). is_spec_metric = mode ∈ {solo_verify_only, solo_drafter_mega} || (mode == batch_verify && sample_req && sample_req->is_spec_verify()).
+- run_cfg = StepRunConfig{stream, allow_graph, graphs_enabled, is_spec_metric, is_mega_graph = (mode == solo_drafter_mega), is_batch_tree = (mode == batch_verify && has_step_flag(key, k_step_flag_batch_tree)), q8_workspace(_bytes), spill_moe = weights_->spill_moe.get(), pending_spill_settle_rows = &pending_spill_settle_rows_, next_spill_settle_rows = key.bucket_rows, fallback_note_tag = "decode_graph_fallback", fallback_reason = "qwen35: step graph capture failed"}.
+- return model::run_step_graph(step_graphs_, key, run_cfg, step_io_, dev_step_in_, dev_step_out_, lambda: Ctx::over(decode_scratch_.data(), capacity, stream, {}, {q8_workspace}) → forward_step(c, key, bs)).
+
+### Model::set_inputs(tokens, position)
+- ensure_pool_initialized(). m = tokens.size(). SEPPIA_CHECK(m ∈ [1, k_max_decode_m]) "invalid width". SEPPIA_CHECK(position ≥ 0 && position + m ≤ kv_.max_ctx) "position exceeds max_ctx_tokens". last_input_pos_ = position. last_input_tokens_[i] = tokens[i].
+
+### Model::run_step(m) → const float*
+- ensure_pool_initialized(). SEPPIA_CHECK width. ensure_unpaged_kv_pages(last_input_pos_ + m). flush_pending_gdn_if_needed(stream). step_io_.wait_in_consumed().
+- StepInDev in{}: tokens[0..m) = last_input_tokens_; pos[0] = last_input_pos_; pos[1] = pos[0] + rope_pos_delta_[0]; cur_gdn_bank = pending_gdn_.cur_bank() & 1; active_rows = m; active_slots = 1; draft_src_idx[*] = −1. *step_io_.in_host() = in. stage_embed_if_host(last_input_tokens_[0..m), stream).
+- key = make_step_key(m, 1, dense_logits, linear_decode, current_step_flags(true)). run_step_graph(key, true, null, null). return dev_batch_logits_.
+
+### Model::run_step_eager(m)
+- prev = graphs_enabled_; graphs_enabled_ = false; Restore-guard; run_step(m).
+
+### Model::run_greedy_step1()
+- ensure_pool_initialized(). ensure_unpaged_kv_pages(last_input_pos_ + 1). flush_pending_gdn. wait_in_consumed.
+- in{}: tokens[0]; pos[0/1]; cur_gdn_bank; active_rows = 1; active_slots = 1; draft_src_idx = −1. *in_host = in. stage_embed_if_host(1 токен).
+- fast_greedy = pruned_head_.ready || dense::supports_s8tc_q6k_topk(lm_head, 1, 1). key = make_step_key(1, 1, fast_greedy ? pruned_argmax : dense_logits, linear_decode, current_step_flags(true)). run_step_graph(key, true, null, null).
+
+### Model::decode_logits(token, position) → const float*
+- tok = {token}. set_inputs(tok, position). return run_step(1).
+
+### Model::prefill(req, drafter) → PrefillResult
+- ensure_pool_initialized(). flush_pending_gdn. total = tokens.size(). slot_id = req.slot_id. SEPPIA_CHECK(total > 0) "empty prompt". SEPPIA_CHECK(slot_id ∈ [0, max_slots)).
+- req.start_pos == 0 → reset_slot(slot_id). paged = !page_ids.empty(): paged → SEPPIA_CHECK(start_pos + total ≤ page_ids.size()·k_kv_page_tokens) "prompt exceeds provided page table"; set_slot_pages(slot_id, page_ids). Иначе → SEPPIA_CHECK(start_pos + total ≤ kv_.max_ctx) "prompt exceeds max_ctx_tokens"; ensure_unpaged_kv_pages(start_pos + total).
+- bt = dev_block_tables_ + slot_id·max_pages_per_slot. has_images = !images.empty(). SEPPIA_CHECK(!has_images || vision_) "images provided but vision encoder is not loaded". full_len = start_pos + total. img_pad_id = ple_image_token_id > 0 ? : k_image_placeholder_token_id.
+- **has_images**: active_imgs = filter_active_prompt_images(images, vision_grid(), start_pos, full_len). vis_need = vision_encode_scratch_bytes(active_imgs). ReclaimTargets{stream, vram_floor = inference_vram_floor_bytes(), mode = has_user_vram_limit ? strict_floor : advisory, reservoir = &kv_.reservoir, scratch_arenas = {&prefill_scratch_, null×3}, moe_bank = &moe_cache, spill_moe, pending_spill_settle_rows, model = this, drafter}. vis_loan = reclaim_vram(targets, vis_need). prefill_scratch capacity == 0 → сброс cap/hwm/measured_kv_len. VisionScratchGuard vis_guard(vision_, stream, should_release_vision_scratch(vision_mode, vis_loan.is_armed(), vis_loan.did_reclaim())).
+  - mrope_thw.resize(full_len·3). incremental_imgs = start_pos > 0 && все im.token_pos ≥ start_pos. c_pos = incremental ? start_pos : 0; p = incremental ? start_pos + rope_pos_delta_[slot_id] : 0. img_idx = 0.
+  - Цикл c_pos < full_len: совпал c_pos == images[img_idx].token_pos → im; ny = ceil_div(height_px, k_tile_px); nx = ceil_div(width_px, k_tile_px); n_im = ny·nx. По j < n_im (c_pos + j < full_len): off = (c_pos + j)·3; mrope_thw[off..off+2] = {p, p + j/nx, p + j%nx}. c_pos + n_im > start_pos && c_pos < full_len → cancel → return {null, 0, true}; encoded_imgs.push({begin = c_pos, end = c_pos + n_im, emb = vision_->encode(im.rgb->data(), height_px, width_px, {q8_workspace})}). c_pos += n_im; p += max(nx, ny). Иначе: off = c_pos·3; thw[off..off+2] = {p, p, p}; p++; c_pos++.
+  - rope_pos_delta_[slot_id] = p − full_len. !has_images && start_pos == 0 → rope_pos_delta_[slot_id] = 0.
+- has_images && draft::has_negative_tokens(tokens) → sanitize_tokens(tokens, sanitized, img_pad_id).
+- chunk_cap = prefill_chunk_cap(). spill_moe != null → pending_spill_settle_rows_ > 0 → settle_accepted + сброс. est_chunk = min(total, max(64, chunk_cap)). est_kv_len = start_pos + total. est_scratch = measure_prefill_scratch_bytes(est_chunk, est_kv_len). need_extra = max(0, est_scratch − capacity). stream_bytes_per_tok = hidden·2. spill_guard = spill_moe->begin_prefill(total, need_extra, stream, est_chunk, stream_bytes_per_tok). is_staged() → active_spill_prefill_ = &spill_guard; spill_bind.slot = &active_spill_prefill_; try_available_vram_above_floor(−1, floor) → budget = free + prefill_scratch_.capacity; пока eff_chunk_cap > 128 && measure(min(total, eff_chunk_cap), est_kv_len) > budget → eff_chunk_cap = max(128, eff_chunk_cap / 2). Иначе eff_chunk_cap = min(chunk_cap, min(k_spill_tile_nt, 128 / max(1, top_k))).
+- **Цикл чанков** (done < total): cancel → return {null, done, true}. n = min(eff_chunk_cap, total − done). pos0 = start_pos + done. chunk_toks = sanitized.empty() ? tokens.subspan(done, n) : sanitized + done.
+  - has_images → mb = n·3·4; mrope_arena_.resize(align_up(mb)) при необходимости; cudaMemcpyAsync(mrope_arena_ ← mrope_thw + pos0·3, mb, H2D); mrope_dev = arena.
+  - encoded_imgs не пусты → vis_rows по пересечениям [pos0, pos0 + n) с [ei.begin, ei.end); vis_stage.resize(align_up(rows·row_b)); копирование строк D2D из ei.emb + (lo − begin)·hidden; vis_emb_dev = stage.
+  - slice = PrefillSlotSlice{slot_id, 0, n, pos0, bt}. is_last = done + n == total. spill_decode_chunk = spill_moe && !is_staged(). spill::Window spill_win(spill_decode_chunk ? spill_moe : null, stream). run_prefill_chunk(chunk_toks, {slice, 1}, vis_emb_dev, vis_rows, mrope_dev, is_last && wants_logits, record_taps, drafter). spill_win.commit(). spill_decode_chunk → settle_accepted(n). vis_emb_dev → sync_setup. done += n. log::progress("prefill", ...).
+- has_images → sync_setup; encoded_imgs.clear(). last_logits = wants_logits ? dev_batch_logits_ + slot_id·vocab : null. return {last_logits, done, false}.
+
+### Прочее
+- **copy_logits_to_host(logits_dev, out_host)** — model::copy_logits_to_host(logits_dev, out_host, vocab, stream_).
+- **clear_caches()** — model::clear_runtime_caches(clear_all_graphs, vision_->release_scratch, drafter_, сброс prefill_scratch_hwm_/prefill_measured_kv_len_).
+

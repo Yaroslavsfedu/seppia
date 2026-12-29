@@ -587,8 +587,8 @@
 - [x] src/models/qwen35/probe.h
 - [x] src/models/qwen35/prompt.cpp
 - [x] src/models/qwen35/prompt.h
-- [ ] src/models/qwen35/qwen35.cpp
-- [ ] src/models/qwen35/qwen35.h
+- [x] src/models/qwen35/qwen35.cpp
+- [x] src/models/qwen35/qwen35.h
 - [ ] src/models/qwen35/state.cpp
 - [ ] src/models/qwen4/adapters.cpp
 - [ ] src/models/qwen4/adapters.h
