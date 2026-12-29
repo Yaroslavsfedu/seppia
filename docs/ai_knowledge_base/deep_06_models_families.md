@@ -5703,3 +5703,50 @@ CUDA-ядра qwen4: HC-init broadcast, HC silu-div-inject, pre-mix (wide/prefil
 - **SEPPIA_PLE_HD** — макрос: `__host__ __device__ __forceinline__` под __CUDACC__, иначе `inline`;#undef в конце файла.
 - **resolve_ple_anc(parent, t, anc[3])** — SEPPIA_PLE_HD void noexcept. Разрешает трёхуровневых предков узла t в дереве: cur = t; цикл hop = 1..9: cur ≥ 0 → cur = (cur == 0) ? −1 : parent[cur] (узел 0 — корень, его «родитель» кодируется −1); cur < 0 → --cur (отрицательные индексы = позиции вне дерева, отображаются в состояние conv-слайса через 9 + idx). На hop == 3 → anc[2] = cur; hop == 6 → anc[1] = cur; hop == 9 → anc[0] = cur. Итого anc[0..2] = предки на глубинах 9/6/3 (старший → младший), int8.
 
+## src/models/qwen4/kernels/slots.cu (514 строк)
+
+Slot-версии PLE-ядер для batched decode: dilated conv (deferred/commit) по слотам последовательностей, PLE UVA gather по слотам, QSA idx prep по слотам. Неймспейс seppia::models::qwen4::kernels_q4. Зависит от kernels.h, kernels/ple_dequant.cuh, kernels/ple_tree.h, models/common/hybrid/kernels/device.cuh (find_slot_row, slot_rmsnorm_neox_rope), core/check.h, cuda/check.h, core/math.h, kernels/attn/gqa_common.cuh, kernels/common/{convert,fp8x,pdl,quant_blocks}.cuh, kernels/head/head_device.cuh.
+
+### Константы и хелперы (анонимный неймспейс)
+- k_threads = 256; k_idx_threads = 128; k_ple_uva_warps = 4; k_ple_uva_threads = 128.
+- using hybrid_ops::detail::{find_slot_row, slot_rmsnorm_neox_rope}.
+- **select_slot9(slot, o0..o8)** — дубль из ops.cu: бинарный выбор одного из 9 регистров (slot ≤ 3 → ≤1 ? (0?o0:o1) : (2?o2:o3); ≤5 → (4?o4:o5); ≤7 → (6?o6:o7); иначе o8).
+
+### ple_dilated_conv_deferred_slots_kernel<k_tree> (256 потоков)
+- Аргументы: x_norm, gated_val, conv_w, state_base, state_slot_stride_elems, hc_state, conv_in_stash, slots (kernels::SlotInput*), slot_trees (kernels::TreeSpec*), channels, zero_opaque.
+- c = blockIdx.x·256 + tx; b = blockIdx.y. pdl_wait_fenced(zero_opaque). s = slots[b]; s.slot_id < 0 → pdl_launch_dependents; return. n_tok = 1 + s.draft_tokens; st = state_base + s.slot_id·state_slot_stride_elems.
+- **k_tree == true**: shared s_hist[9 + 8][256] (float), s_par[8] (int8), s_ple_anc[8][3] (int8). nt = min(n_tok, 8). tx == 0: по t < nt: s_par[t] = (t == 0) ? −1 : int8(pdl_load_gpu_relaxed_u8(&ts.parent[t])); по t: resolve_ple_anc(s_par, t, s_ple_anc[t]). __syncthreads. c ≥ channels → pdl_launch_dependents; return. w0..w3 = conv_w[c·4 + 0..3]. По i < 9: s_hist[i][tx] = st[i·ch + c] (unroll). По t < nt: off = (s.offset_rows + t)·ch + c; x_raw = x_norm[off]; conv_in_stash → stash[off] = x_raw; xt = bf16(x_raw); s_hist[9 + t][tx] = xt; a0/a1/a2 = s_hist[s_ple_anc[t][0..2] + 9][tx]; acc = fmaf(w3, xt, fmaf(w2, a2, fmaf(w1, a1, w0·a0))); gv = bf16(gated_val[off]); h = bf16(hc_state[off]); hc_state[off] = bf16_rn(h + gv + silu(acc)).
+- **k_tree == false**: (void)slot_trees; c ≥ channels → return. w0..w3. s0..s8 = st[i·ch + c] (i = 0..8). Цикл t < n_tok: off = (s.offset_rows + t)·ch + c; stash; xt; acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0·s0))); hc_state[off] = bf16_rn(h + gv + silu(acc)); сдвиг s0←s1...s8←xt.
+- В обоих случаях: pdl_launch_dependents.
+
+### ple_dilated_conv_commit_slots_kernel (256 потоков)
+- Аргументы: conv_in_stash, state_base, state_slot_stride_elems, channels, slots, slot_accepted (int32*), slot_commits (kernels::SlotTreeCommit*), zero_opaque.
+- c = blockIdx.x·256 + tid; b = blockIdx.y. pdl_wait_fenced. s = slots[b]; acc = (s.slot_id ≥ 0) ? slot_accepted[b] : 0. s.slot_id < 0 || acc ≤ 0 || acc > 1 + s.draft_tokens || c ≥ channels → pdl_launch_dependents; return.
+- st = state_base + s.slot_id·stride; o0..o8 = st[i·ch + c]. resolve(j): src_i = acc − 9 + j; src_i < 0 → select_slot9(src_i + 9, o0..o8); иначе src_dt = (slot_commits && src_i < k_max_tree_nodes) ? slot_commits[b].path[src_i] : src_i; row = s.offset_rows + src_dt; return bf16(conv_in_stash[row·ch + c]). st[j·ch + c] = resolve(j) для j = 0..8. pdl_launch_dependents.
+
+### ple_hash_slot_row(p, tokens, prev_tokens, tree_parent, row0, dt, head) → uint64
+- Аналог ple_hash_row_id, но с базой row0 и локальным dt: n_prev = ngram_size − 1; target_n = (head / heads_per_ngram) + 2; eos; cur = tokens[row0 + dt]; c0 = cur ≥ 0 ? cur : fallback_token_id; mixed = c0·multipliers[0]. cut = false; node = dt; prev_back = 0. Цикл s ∈ [1, target_n): !cut → node ≥ 0 → node = (tree_parent && node < k_max_tree_nodes) ? tree_parent[node] : node − 1; node ≥ 0 → t = tokens[row0 + node]; иначе ++prev_back; pi = n_prev − prev_back; pi ≥ 0 && prev_tokens → t = prev_tokens[pi]. cs = eos; cut || t < 0 || t == eos → cut = true, cs = eos; иначе cs = t. mixed ^= cs·multipliers[s]. Return (mixed % head_vocab_sizes[head]) + head_offsets[head].
+
+### ple_uva_gather_dequant_slots_kernel<k_fmt> (128 потоков)
+- Аргументы: table (PleUvaView), params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots, max_rows, out_bf16, zero_opaque.
+- k_block_bytes = ple_block_bytes<k_fmt>(); shared smem_blk[4][k_block_bytes]. warp/lane; row_linear = blockIdx.x·4 + warp; total_out_rows = max_rows·params.n_heads.
+- pdl_wait_fenced. row_linear ≥ total → pdl_launch_dependents; return. row_idx = row_linear / n_heads; head = остаток.
+- lane == 0 → b = find_slot_row(slots_dev, bucket_slots, row_idx); __shfl_sync(0xFFFFFFFF, b, 0). b < 0 → pdl_launch_dependents; return.
+- s = slots_dev[b]; prev = slot_prev_tokens_dev ? + s.slot_id·prev_stride_elems : null; tree_parent = slot_trees_dev ? slot_trees_dev[b].parent : null. blocks_per_row = head_dim >> 5; row_bytes = blocks_per_row·k_block_bytes.
+- lane == 0 → row_id = ple_hash_slot_row(params, tokens_dev, prev, tree_parent, s.offset_rows, row_idx − s.offset_rows, head); row_id < total_rows → src_addr = resolve_uva_row_addr(table, row_id, row_bytes). shfl lo/hi → адрес. 0 → pdl_launch_dependents; return.
+- По blk < blocks_per_row: src_blk = src_row + blk·k_block_bytes; по i = lane; i < k_block_bytes; i += 32: smem_blk[warp][i] = src_blk[i]; __syncwarp; dst[blk·32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], lane, params.fp8_scale); __syncwarp. dst = out_bf16 + row_linear·head_dim. pdl_launch_dependents.
+
+### qsa_idx_prep_slots_kernel (128 потоков)
+- Аргументы: qk_src, src_row_stride, q_norm_w, q_out, k_out, slots_dev, slot_trees_dev, bucket_slots, idx_q_heads, idx_kv_heads, q_slots, total_slots, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, zero_opaque.
+- shared smem[4], s_rot[128], s_pos (int64). blk = blockIdx.x; row_idx = blk / total_slots; slot = blk − row_idx·total_slots.
+- pdl_wait_fenced. tid == 0 → b = find_slot_row(slots_dev, bucket_slots, row_idx); b ≥ 0 → si = slots_dev[b]; dt = row_idx − si.offset_rows; pos_off = (slot_trees_dev && dt ∈ [0, k_max_tree_nodes)) ? slot_trees_dev[b].depth[dt] : dt; s_pos = si.seq_tokens + pos_off. Иначе s_pos = −1. __syncthreads. s_pos < 0 → pdl_launch_dependents; return.
+- slot ≥ q_slots → K-копия: kh = slot − q_slots; tid < head_dim → k_out[(row_idx·idx_kv_heads + kh)·head_dim + tid] = qk_src[row_idx·src_row_stride + (idx_q_heads + kh)·head_dim + tid]; pdl_launch_dependents; return.
+- Иначе src = qk_src + row_idx·src_row_stride + slot·head_dim; dst = q_out + (row_idx·idx_q_heads + slot)·head_dim; slot_rmsnorm_neox_rope<128>(src, q_norm_w, dst, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, s_pos, true, smem, s_rot); pdl_launch_dependents.
+
+### Публичные функции
+- **ple_dilated_conv1d_deferred_slots(x_norm, gated_val, conv_w, state_base, state_slot_stride_elems, hc_state, conv_in_stash, slots_dev, bucket_slots, channels, conv_k, dilation, stream, slot_trees_dev)** — bucket_slots ≤ 0 || channels ≤ 0 → return. SEPPIA_CHECK(conv_k == 4 && dilation == 3). grid = (ceil_div(channels, 256), bucket_slots). slot_trees_dev → pdl_launch(ple_dilated_conv_deferred_slots_kernel<true>, grid, 256, 0, stream, pdl_device_enabled(), ..., 0u); иначе <false> с nullptr slot_trees.
+- **ple_dilated_conv1d_commit_slots(conv_in_stash, state_base, state_slot_stride_elems, channels, slots_dev, slot_accepted_dev, bucket_slots, stream, slot_commits_dev)** — bucket_slots ≤ 0 || channels ≤ 0 → return. SEPPIA_CHECK(конкат указателей) "null pointer". grid = (ceil_div(channels, 256), bucket_slots); pdl_launch(ple_dilated_conv_commit_slots_kernel, ..., 0u).
+- **PleUvaSlotsLauncher** — {grid, stream, use_pdl, table, params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems, slots_dev, slot_trees_dev, bucket_slots, max_rows, out_bf16}; operator()<k_fmt> → pdl_launch(ple_uva_gather_dequant_slots_kernel<k_fmt>, grid, 128, 0, stream, use_pdl, ..., 0u).
+- **ple_uva_gather_dequant_slots(storage, table, params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems, slots_dev, bucket_slots, max_rows, out_bf16, stream, slot_trees_dev)** — bucket_slots ≤ 0 || max_rows ≤ 0 → return. SEPPIA_CHECK(table.active() && tokens_dev && slots_dev && out_bf16); по слайсам: slice_ptrs[s] != null; SEPPIA_CHECK(ngram_size ∈ [2, k_max_ple_ngram], n_heads ∈ (0, k_max_ple_heads], heads_per_ngram > 0, head_dim > 0 && % 32 == 0); fp8 → fp8_scale > 0 finite. total_out_rows = max_rows·n_heads; grid = ceil_div(total_out_rows, 4); use_pdl = pdl_device_enabled(). dispatch_ple_uva_storage(storage, PleUvaSlotsLauncher{...}); SEPPIA_CHECK(dispatched).
+- **qsa_idx_prep_slots_bf16(qk_src, src_row_stride, q_norm_w, q_out, k_out, slots_dev, bucket_slots, max_rows, idx_q_heads, idx_kv_heads, head_dim, rotary_dim, eps, rope_theta, prepare_q, copy_k, stream, slot_trees_dev)** — bucket_slots ≤ 0 || max_rows ≤ 0 || (!prepare_q && !copy_k) → return. q_slots = prepare_q ? idx_q_heads : 0; total_slots = q_slots + (copy_k ? idx_kv_heads : 0). neg_2_log2_theta_over_d = rotary_dim > 0 ? −2·log2(theta)/rotary_dim : 0. grid = max_rows·total_slots; pdl_launch(qsa_idx_prep_slots_kernel, grid, 128, 0, stream, pdl_device_enabled(), ..., 0u).
+

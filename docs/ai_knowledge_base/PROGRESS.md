@@ -601,7 +601,7 @@
 - [x] src/models/qwen4/kernels/ops.cu
 - [x] src/models/qwen4/kernels/ple_dequant.cuh
 - [x] src/models/qwen4/kernels/ple_tree.h
-- [ ] src/models/qwen4/kernels/slots.cu
+- [x] src/models/qwen4/kernels/slots.cu
 - [ ] src/models/qwen4/load.cpp
 - [ ] src/models/qwen4/mtp/forward.cpp
 - [ ] src/models/qwen4/mtp.h
