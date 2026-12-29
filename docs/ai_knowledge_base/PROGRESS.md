@@ -593,7 +593,7 @@
 - [x] src/models/qwen4/adapters.cpp
 - [x] src/models/qwen4/adapters.h
 - [x] src/models/qwen4/arch.h
-- [ ] src/models/qwen4/batch.cpp
+- [x] src/models/qwen4/batch.cpp
 - [ ] src/models/qwen4/forward.cpp
 - [ ] src/models/qwen4/internal.h
 - [ ] src/models/qwen4/kernels.h
