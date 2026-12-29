@@ -458,9 +458,9 @@
 - [x] src/models/common/vision/vit_merger.cpp
 - [x] src/models/common/vision/vit_merger.h
 - [x] src/models/common/vision/vit_merger_layout.h
-- [ ] src/models/deepseek/arch.h
-- [ ] src/models/deepseek/deepseek.cpp
-- [ ] src/models/deepseek/deepseek.h
+- [x] src/models/deepseek/arch.h
+- [x] src/models/deepseek/deepseek.cpp
+- [x] src/models/deepseek/deepseek.h
 - [ ] src/models/deepseek/dspark/forward.cpp
 - [ ] src/models/deepseek/dspark.h
 - [ ] src/models/deepseek/dspark/load.cpp
