@@ -418,9 +418,9 @@
 - [x] src/models/common/spec/mtp_ops.h
 - [x] src/models/common/spec/mtp_pool.cpp
 - [x] src/models/common/spec/mtp_pool.h
-- [ ] src/models/common/spec/pending_commits.cpp
-- [ ] src/models/common/spec/pending_commits.h
-- [ ] src/models/common/spec/pending_commits_host.cpp
+- [x] src/models/common/spec/pending_commits.cpp
+- [x] src/models/common/spec/pending_commits.h
+- [x] src/models/common/spec/pending_commits_host.cpp
 - [ ] src/models/common/spec/policy.cpp
 - [ ] src/models/common/spec/policy.h
 - [ ] src/models/common/spec/round.h
