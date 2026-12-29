@@ -598,8 +598,8 @@
 - [x] src/models/qwen4/internal.h
 - [x] src/models/qwen4/kernels.h
 - [x] src/models/qwen4/kernels/hc_cluster.cu
-- [ ] src/models/qwen4/kernels/ops.cu
-- [ ] src/models/qwen4/kernels/ple_dequant.cuh
+- [x] src/models/qwen4/kernels/ops.cu
+- [x] src/models/qwen4/kernels/ple_dequant.cuh
 - [ ] src/models/qwen4/kernels/ple_tree.h
 - [ ] src/models/qwen4/kernels/slots.cu
 - [ ] src/models/qwen4/load.cpp
