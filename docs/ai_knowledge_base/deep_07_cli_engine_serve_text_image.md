@@ -448,7 +448,7 @@ HUD сервера (live-табло): форматирование строк, H
   - "decode" → generated_tokens = field_int("generated").
   - "cancel" → ++cancelled; reset_in_flight.
   - "request" → Pending{reused, prefilled, prefill_s}; prefilled > 0 && prefill_s > 0.05 → rate = prefilled/prefill_s; rate_tok_s_ = EMA 0.5/0.5; in_flight.rate_tok_s. id = field("id"); поиск в recent (обратный) → обновить reused/prefilled/prefill_s; return. pending_.size() ≥ 32 → clear; pending_[id] = p.
-  - "chat" → HudRequest{r.id = field("id"), r.time = os::local_time_hms_ms(), prompt/completion/tok_s/ttft_s, finish (пусто → "none"), accept = last_accept_}. pending_ contiene → reused/prefilled/prefill_s; erase. ++total; finish == "length" → ++truncated. tok_s > 0 → speeds_.push_back; median = sorted[size/2]. recent.push_back; size > 64 → erase begin. reset_in_flight.
+  - "chat" → HudRequest{r.id = field("id"), r.time = os::local_time_hms_ms(), prompt/completion/tok_s/ttft_s, finish (пусто → "none"), accept = last_accept_}. pending_ содержит id → reused/prefilled/prefill_s; erase. ++total; finish == "length" → ++truncated. tok_s > 0 → speeds_.push_back; median = sorted[size/2]. recent.push_back; size > 64 → erase begin. reset_in_flight.
   - Иначе → return.
 
 ### LoadProgressHud
