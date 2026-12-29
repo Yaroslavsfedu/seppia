@@ -358,8 +358,8 @@
 - [x] src/models/common/dflash2_config.h
 - [x] src/models/common/dflash2/forward.cpp
 - [x] src/models/common/dflash2/graph.cpp
-- [ ] src/models/common/dflash2.h
-- [ ] src/models/common/dflash2/internal.h
+- [x] src/models/common/dflash2.h
+- [x] src/models/common/dflash2/internal.h
 - [ ] src/models/common/dflash2/kernels/attn.cu
 - [ ] src/models/common/dflash2/kernels/device.cuh
 - [ ] src/models/common/dflash2/kernels/gemv.cu
