@@ -393,12 +393,12 @@
 - [x] src/models/common/kv_mirror.h
 - [x] src/models/common/kv_resident.cpp
 - [x] src/models/common/kv_resident.h
-- [ ] src/models/common/loader.cpp
-- [ ] src/models/common/loader.h
-- [ ] src/models/common/logprob_capture.cpp
-- [ ] src/models/common/logprob_capture.h
-- [ ] src/models/common/logprob_math.cpp
-- [ ] src/models/common/logprob_math.h
+- [x] src/models/common/loader.cpp
+- [x] src/models/common/loader.h
+- [x] src/models/common/logprob_capture.cpp
+- [x] src/models/common/logprob_capture.h
+- [x] src/models/common/logprob_math.cpp
+- [x] src/models/common/logprob_math.h
 - [ ] src/models/common/model.h
 - [ ] src/models/common/moe_lora.h
 - [ ] src/models/common/probe.h
