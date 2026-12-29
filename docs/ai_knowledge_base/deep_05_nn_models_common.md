@@ -159,3 +159,45 @@ Embedding-примитив. `seppia::nn`. Зависит от nn/{ctx,tensor}.h,
 - **`forward_host(c, span<int32> host_token_ids, Tensor<Bf16> out)`** — shape-проверка; table.format == bf16 (иначе invalid_argument); tokens == 0 || measuring → return; range-проверка id ∈ [0, vocab_size) (out_of_range); table_pinned = is_host_ptr_pinned(table.data); путь 1: tokens == 1 && table_pinned → единственный cudaMemcpyAsync строки; путь 2: !stream_is_capturing → host_embed_stage + ensure_pinned_locked: row_bytes ≤ slab → чанками rows_per_chunk = slab/row_bytes: acquire slot, memcpy строк, copy_h2d_bytes_and_commit; row_bytes > slab → построчно по slab-чанкам; copied = true; путь 3 (fallback): copied = false → perf::state().note("pageable_h2d", …) (если unpinned) + построчный cudaMemcpyAsync; has_norm → rms_norm in-place.
 - **`release_host_embed_staging()`** — release() по всем 16 устройствам.
 
+## src/nn/head.h (86 строк)
+
+LmHead/Sampler примитивы. `seppia::nn`. Зависит от kernels/{blas/blas.h, head/head.h, head/pruned_unembed.h}, nn/{ctx,dispatch,tensor}.h, seppia/{gpu_facts,weights}.h.
+
+- **`enum FastHeadMode : uint8_t`** — pruned_argmax = 0; pruned_topk = 1; s8tc_q6k_topk = 2; exl3_gemv_topk = 3; gemv_topk = 4.
+- **`HeadTopkArgs`** (trivially copyable) — {FastHeadMode mode; int top_k = 1; int32* ids_out; float* vals_out; const pruned::Handle* pruned; const int32* active_k_dev; bool round_bf16_out}.
+- **`LmHead`** (trivially copyable) — {weights::Dense w; const Facts* facts; const Paths* paths; size_t blas_workspace_bytes = k_default_workspace_bytes; float output_multiplier = 1.0f; float softcap = 0.0f; int valid_vocab}; vocab_size() = w.rows; effective_vocab() = valid_vocab > 0 ? : w.rows; in_features() = w.cols; supports_pruned() = pruned::supports_weights(w); operator()(Ctx, Tensor<const Bf16>) → Tensor<float>; forward(Ctx, x, logits); topk(Ctx, x, HeadTopkArgs).
+- **`Sampler`** (trivially copyable) — {kernels::head::SamplingParams params}; static workspace_bytes(max_m); argmax(Ctx, Tensor<const float>, out, stride_elems, ws); sample(Ctx, logits, rng, out, stride, ws); verify(Ctx, target_logits, draft::Proposal, rng, AcceptResult*, stride, VerifyScratch, ws).
+
+## src/nn/head.cpp (446 строк)
+
+Реализация LmHead/Sampler.
+
+### Внутреннее
+- `k_head_vocab_strip_rows = 16384`.
+- **`slice_head_vocab_strip(w, row_off, chunk_rows)`** — optional<Dense>: row_map → row_major-подслайс (row_map + row_off); s8tc_16x32 → tile-адресация (row_off % 16 == 0, cols % 32/qk == 0, без scales/zeros/group; data += (row_off/16)·row_tile_bytes); иначе weights::slice_rows(w, row_off, chunk_rows, true).
+
+### LmHead::forward(c, x, logits)
+Shape-проверка; x.empty() || vocab ≤ 0 → return; facts/paths resolve; x_aligned16; path = pick_head_path(allow_mxfp8_lt = blas::supports_mxfp8_gemm()); finalize_logits = apply_logit_softcap при multiplier != 1 || softcap > 0 (не measuring). Цикл switch по path (после measuring-проверок — continue с переприоритизацией):
+- **mxfp8_lt**: m_pad = align_up(rows, 16); alloc x_fp8 (m_pad×in), x_sc_ws (mxfp8_swizzled_scale_bytes), y_bf16, blas_ws; measuring → allow_mxfp8_lt = false, continue; quantize_mxfp8_rows; blas::mxfp8_gemm успеха → bf16_to_f32 + finalize + return; иначе perf note "mxfp8_gemm_fallback", allow_mxfp8_lt = false, continue.
+- **exl3_gemv**: exl3_gemv_scratch_bytes; exl3_gemv(x, rows, w, logits, …).
+- **block_gemm_120a**: y_bf16 + block_gemm_120a_scratch_bytes; block_gemm_120a → bf16_to_f32.
+- **mx_mma**: mx_mma_scratch_bytes; MxMmaWorkspace; mx_mma_bf16 → bf16_to_f32.
+- **fp8_a16**: fp8_a16_scratch_bytes; fp8_a16_f32 (прямой вывод в logits).
+- **gemv**: dense::gemv (прямой вывод, c.q8_ws).
+- **small_gemm_q8_strip**: strip_rows = min(rows, k_small_gemm_max_m); small_gemm_q8_scratch_bytes; по стрипам small_gemm_bf16 + bf16_to_f32.
+- **mx_mma_strip**: strip_rows = min(rows, k_mx_mma_max_m); mx_ws = max по чанкам; по стрипам mx_mma_bf16 + bf16_to_f32.
+- **gemv_strip**: по k_max_decode_m-чанкам gemv.
+- **bf16_dequant**: need_dequant = format != bf16 || row_map; use_vocab_strip = need_dequant && vocab > 16384 && slice доступен; dequant_rows_n = strip ? 16384 : vocab; w_dequant/x_aligned/blas_ws; !x_aligned16 → cudaMemcpyAsync D2D; vocab-strip: по 16384-строковым срезам dequant_rows + bf16_gemm (perf note "head_dequant_fallback"); иначе полный dequant_rows + bf16_gemm.
+
+### LmHead::topk(c, x, args)
+shape-проверка; x.empty() || effective_vocab ≤ 0 || top_k ≤ 0 → return; scope. По mode:
+- **s8tc_q6k_topk**: s8tc_q6k_topk_scratch_bytes; dense::s8tc_q6k_topk(…, top_k == 1 ? nullptr : vals_out, …); apply_logit_softcap на vals при необходимости.
+- **exl3_gemv_topk**: n_blocks = exl3_gemv_topk_blocks(w, eff_vocab); stage_vals/stage_ids (rows × n_blocks·top_k); exl3_gemv_scratch_bytes(…, eff_vocab); exl3_gemv_topk; topk_merge(stage…, n_blocks, top_k, output_multiplier, softcap, ids_out, vals_out ?: dummy, null row_map).
+- **gemv_topk**: n_blocks = gemv_topk_blocks(eff_vocab); gemv_topk; topk_merge.
+- **pruned_argmax/pruned_topk**: k_strip_rows = pruned::k_max_batch_rows (32); need_wide_ws = max_chunk > k_max_rows (8) → workspace_bytes(max_chunk, eff_vocab, in_features); pruned handle ready (SEPPIA_CHECK); по стрипам 32 строки: argmax(…, eff_vocab) или topk(…, round_bf16_out, active_k_dev); apply_logit_softcap на vals.
+
+### Sampler методы
+- **argmax** — empty → return; bind_scratch(workspace_bytes(rows)); stride = stride_elems > 0 ? : cols; kernels::head::argmax.
+- **sample** — то же + kernels::head::sample(params, rng).
+- **verify** — empty → return; live = bind_scratch; vsc.probs_f32 == null && temperature > 0 → alloc verify_probs_bytes + verify_resid_bytes в vsc; !live → return; kernels::head::verify_accept(…, vsc, …).
+

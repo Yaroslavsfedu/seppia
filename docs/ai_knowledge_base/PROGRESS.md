@@ -623,8 +623,8 @@
 - [x] src/nn/dispatch.h
 - [x] src/nn/embedding.cpp
 - [x] src/nn/embedding.h
-- [ ] src/nn/head.cpp
-- [ ] src/nn/head.h
+- [x] src/nn/head.cpp
+- [x] src/nn/head.h
 - [x] src/nn/internal.h
 - [ ] src/nn/linear.cpp
 - [ ] src/nn/linear.h
