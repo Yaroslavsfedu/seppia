@@ -131,7 +131,7 @@
 - [x] src/engine/live.cpp
 - [x] src/engine/live.h
 - [x] src/engine/loop.cpp
-- [ ] src/engine/loop_decode.cpp
+- [x] src/engine/loop_decode.cpp
 - [ ] src/engine/loop.h
 - [ ] src/engine/loop_tier.cpp
 - [ ] src/engine/memory_map.cpp
