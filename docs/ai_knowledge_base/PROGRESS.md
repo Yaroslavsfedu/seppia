@@ -535,13 +535,13 @@
 - [x] src/models/muse_glimmer/names.h
 - [x] src/models/muse_glimmer/probe.cpp
 - [x] src/models/muse_glimmer/probe.h
-- [ ] src/models/muse_glimmer/prompt.cpp
-- [ ] src/models/muse_glimmer/prompt.h
-- [ ] src/models/muse_glimmer/state.cpp
-- [ ] src/models/muse_glimmer/vision.cpp
-- [ ] src/models/muse_glimmer/vision.h
-- [ ] src/models/muse_glimmer/vision_layout.cpp
-- [ ] src/models/muse_glimmer/vision_layout.h
+- [x] src/models/muse_glimmer/prompt.cpp
+- [x] src/models/muse_glimmer/prompt.h
+- [x] src/models/muse_glimmer/state.cpp
+- [x] src/models/muse_glimmer/vision.cpp
+- [x] src/models/muse_glimmer/vision.h
+- [x] src/models/muse_glimmer/vision_layout.cpp
+- [x] src/models/muse_glimmer/vision_layout.h
 - [ ] src/models/nemochonk/arch.h
 - [ ] src/models/nemochonk/batch.cpp
 - [ ] src/models/nemochonk/decode.cpp
