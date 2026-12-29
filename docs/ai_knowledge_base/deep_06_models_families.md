@@ -4732,3 +4732,49 @@ Chat-константы семейства. Зависит от text/chat.h.
 - **kv_memory_stats()** — !initialized → {}. arena_b = kv_vmm_ ? 0 : kv_arena_.capacity. kv_.kv_memory_stats(arena_b, arena_b).
 - **vision_encode_scratch_bytes(images)** — measure_vision_request(images, vision_.get()).
 
+## src/models/qwen4/adapters.h (19 строк)
+
+LoRA-адаптеры семейства qwen4. Зависит от weights/io/checkpoint.h, lora/lora.h, seppia/model_config.h.
+- k_lora_fold_scratch_bytes = 32 MiB (size_t).
+- **has_hf_linear(bundle, weight_name) → bool**.
+- **open_adapters(bundle, model, files, embed_host) → lora::Stack**.
+
+## src/models/qwen4/adapters.cpp (329 строк)
+
+Реализация LoRA-алиасов qwen4. Зависит от adapters.h, core/checked.h, models/common/adapter_stage.h, weights/exl3.h, models/common/footprint.h, weights/layout.h, models/qwen4/arch.h.
+
+### has_hf_linear
+- has_dense_weight(bundle, name) || has_exl3_module(bundle, lora::strip_weight_suffix(name)).
+
+### Анонимный неймспейс
+- k_layer_full = 1 << 0; k_layer_gdn = 1 << 1.
+- **AdapterDims** — {num_layers, full_iv, q_rows, kv_rows, gdn_qkv_dim, gdn_val_dim, gdn_v_heads, idx_q_rows, hc_lowrank}.
+- **build_alias_table(bundle, is_gguf, hf_prefix, embed_name, head_name, d) → lora::AliasTable**:
+  - t.bundle/is_gguf/hf_prefix/num_layers. layer_kinds[il] = is_full_attn(il, full_iv) ? k_layer_full : k_layer_gdn.
+  - hc_up/hc_dn: gguf → "output_hc_up.weight"/"output_hc_down.weight"; hf → hf_prefix + "hyper_connection_mixer.input_mix_weight_{up,down}.weight".
+  - globals: lm_head/output → head_name; embed_tokens/token_embd → embed_name; output_hc_up + hyper_connection_mixer.input_mix_weight_up → hc_up; output_hc_down + ..._down → hc_dn (все layer 0, fuse false).
+  - add_rules(aliases, gguf_n, hf_n, mask, fused = {}, fused_off = 0, fuse_gguf = true, fuse_hf = false) — LayerAliasRule по каждому alias.
+  - Правила full-слоя: attn_q/self_attn.q_proj → attn_q.weight / self_attn.q_proj.weight, fused attn_qkv.weight off 0; attn_k → off q_rows; attn_v → off q_rows + kv_rows; attn_output/self_attn.o_proj; indexer.q_proj/self_attn.indexer.q_proj → indexer.q_proj.weight / self_attn.indexer.index_qk_proj.weight (mask full); indexer.k_proj → тот же fused index_qk_proj, fused_off = idx_q_rows, fuse_gguf = false, fuse_hf = true.
+  - Правила GDN-слоя: attn_qkv/linear_attn.in_proj_qkv → attn_qkv.weight / linear_attn.in_proj_qkv.weight, fused attn_qkv_gate.weight off 0; attn_gate/linear_attn.in_proj_z → attn_gate.weight / in_proj_z.weight, fused attn_qkv_gate off gdn_qkv_dim; linear_attn.in_proj_qkvz → gguf/hf "" fused attn_qkv_gate off 0; ssm_beta/linear_attn.in_proj_b → ssm_beta.weight / in_proj_b.weight, fused ssm_beta_alpha off 0; ssm_alpha/in_proj_a → fused ssm_beta_alpha off gdn_v_heads; ssm_out/linear_attn.out_proj → ssm_out.weight / out_proj.weight.
+  - Shared-expert (mask 0): ffn_gate_shexp/mlp.shared_expert.gate_proj/mlp.gate_proj → ffn_gate_shexp.weight / mlp.shared_expert.gate_proj.weight; ffn_up_shexp (alias mlp.up_proj); ffn_down_shexp (alias mlp.down_proj); ffn_gate_inp_shexp/mlp.shared_expert_gate.
+  - add_hc(g_pfx, h_pfx): fused = gp + "_down_inject.weight". _up → gp_up.weight / hp.input_mix_weight_up.weight (mask 0). _down → gp_down.weight / hp.input_mix_weight_down.weight, fused off 0. _inject → gp_inject.weight / hp.block_inject_weight.weight, fused off hc_lowrank. Вызовы: add_hc("hc_attn", "attn_hyper_connection"); add_hc("hc_ffn", "mlp_hyper_connection").
+  - add_expert(aliases, leaf): LayerAliasRule{alias, gguf_name = leaf, hf_name = leaf, force_gguf_prefix = true}. Вызовы: ffn_gate_exps/mlp.experts.gate_proj/mlp.experts.w1 → ffn_gate_exps.weight; ffn_up_exps (mlp.experts.w3); ffn_down_exps (mlp.experts.w2).
+- **collect_dense_linears(bundle, is_gguf, hf_prefix, embed_name, head_name, d, model, is_embed_host) → vector<lora::Linear>**:
+  - hidden/vocab; hc_count = model.hc_count > 0 ? : k_hc_count; hc_dim = hc_count·hidden; q_heads/head_dim; idx_kv_heads = indexer_kv_heads > 0 ? : k_idx_kv_heads; idx_hd; sh_inter; ple_embed_dim = ple_embed_dim > 0 ? : k_ple_embed_dim.
+  - out.reserve(num_layers·16 + 8). !is_embed_host || head_name == embed_name → {embed_name, vocab, hidden}. head_name != embed_name → {head_name, vocab, hidden}.
+  - HC globals: gguf → {output_hc_up.weight, hc_dim, hc_lowrank}, {output_hc_down.weight, hc_lowrank, hc_dim}; hf → hyper_connection_mixer.input_mix_weight_{up,down}.
+  - По слою il: gp = "blk.<il>."; hp = hf_prefix + "layers.<il>.". add_hc lambda: gguf → p + "_up.weight" (hc_dim, hc_lowrank); contains(p + "_down_inject.weight") → {p_down_inject.weight, hc_lowrank + hc_count, hc_dim} else {p_down.weight, hc_lowrank, hc_dim} + {p_inject.weight, hc_count, hc_dim}. hf → input_mix_weight_up/down + block_inject_weight.
+  - full_attn слой: gguf → contains(attn_qkv.weight) → {attn_qkv, q_rows + 2·kv_rows, hidden} else q/k/v отдельно; {attn_output, hidden, q_heads·head_dim}; {indexer.q_proj.weight, idx_q_rows, hidden}; {indexer.k_proj.weight, idx_kv_heads·idx_hd, hidden}. hf → q/k/v_proj; o_proj; indexer.index_qk_proj (idx_q_rows + idx_kv_heads·idx_hd, hidden).
+  - GDN-слой: gguf → contains(attn_qkv_gate.weight) → {attn_qkv_gate, gdn_qkv_dim + gdn_val_dim, hidden} else {attn_qkv, gdn_qkv_dim} + {attn_gate, gdn_val_dim}; contains(ssm_beta_alpha.weight) → {ssm_beta_alpha, 2·gdn_v_heads} else ssm_beta/ssm_alpha; {ssm_out, hidden, gdn_val_dim}. hf → in_proj_qkv/z/b/a; out_proj.
+  - il == ple_layer_idx → gguf && contains(ple_key.weight) → {ple_key.weight, hc_dim, ple_embed_dim} + {ple_value.weight, hidden, ple_embed_dim}; hf && has_hf_linear(ple.key_proj.weight) → ple.key_proj/ple.value_proj.
+  - Shared-expert: gguf → ffn_{gate,up,down}_shexp + ffn_gate_inp_shexp (1, hidden); hf → mlp.shared_expert.{gate,up,down}_proj + shared_expert_gate.
+  - model.experts > 0 → moe_inter = inter_size > 0 ? : k_moe_inter; {ffn_gate_exps.weight, moe_inter, hidden, 0, false, experts}; {ffn_up_exps.weight, ...}; {ffn_down_exps.weight, hidden, moe_inter, 0, false, experts}.
+
+### open_adapters(bundle, model, files, embed_host) → lora::Stack
+- gguf = container == gguf. prefix = gguf ? "" : probe_hf_prefix(bundle). !gguf && prefix.empty() && !has_hf_linear("embed_tokens.weight") && !contains("layers.0.input_layernorm.weight") → prefix = "model.".
+- embed = gguf ? "token_embd.weight" : prefix + "embed_tokens.weight". head = output_weight_name(gguf, prefix, embed, has_hf_linear).
+- gdn_k/gdn_v/gdn_hd с fallback; gdn_heads = checked::add(checked::mul(2, gdn_k), gdn_v). idx_q/idx_hd с fallback.
+- dims = AdapterDims{num_layers, full_iv = full_attn_interval > 0 ? : k_full_interval, q_rows = narrow(mul(2, mul(q_heads, head_dim))), kv_rows = narrow(mul(kv_heads, head_dim)), gdn_qkv_dim = narrow(mul(gdn_heads, gdn_hd)), gdn_val_dim = narrow(mul(gdn_v, gdn_hd)), gdn_v_heads, idx_q_rows = narrow(mul(idx_q, idx_hd)), hc_lowrank = model.hc_lowrank > 0 ? : k_hc_lowrank}.
+- aliases = build_alias_table(...). bundle.gguf() → aliases.expected_arch = kv_string("general.architecture").
+- linears = collect_dense_linears(...). return lora::open(files, linears, &aliases).
+
