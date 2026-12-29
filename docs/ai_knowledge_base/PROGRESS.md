@@ -666,7 +666,7 @@
 - [x] src/serve/responses.cpp
 - [x] src/serve/router.cpp
 - [x] src/serve/router.h
-- [ ] src/serve/routes.h
+- [x] src/serve/routes.h
 - [ ] src/serve/telemetry.cpp
 - [ ] src/serve/telemetry.h
 - [ ] src/serve/trace.cpp

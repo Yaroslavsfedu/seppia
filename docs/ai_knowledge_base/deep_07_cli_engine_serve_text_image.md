@@ -4204,3 +4204,57 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
   - void start_drain() noexcept; void close() noexcept.
 - **private**: struct PendingSwapScope; struct OpScope. find_slot_locked(id); pin_all_slots(ready_only); try_reserve_ram_park_locked(vram_bytes, avail_bytes); unreserve_ram_park_locked(bytes); commit_parked_slot(slot, handle&, vram_bytes, reserved); free_parked_bytes_locked(bytes); complete_unload(slot, handle&, reserved_bytes = 0); detach_drained_handle(slot, cancel, timeout_s, abort_on_drain, next_state, handle_out); make_handle(spec, created, engine, fmt) const; has_conflicting_pending_swap_locked(slot) const; active_resident_count_locked() const; cards_busy_locked(devices, self_id) const; plan_victims_locked(target, victims_out); wait_slot_drained(slot, cancel = {}, timeout_s = nullopt); evict_or_park_victim(victim, force_unload, cancel = {}, timeout_s = nullopt); wake_all_slot_drains_locked(); watchdog_loop(); mem_avail_bytes() const; for_each_ready_handle(id, fn, cancel = {}, timeout_s = nullopt); reload_with_loras_serialized(slot, loras, cancel = {}, timeout_s = nullopt); apply_max_batch_override(Engine&) const.
 - Поля: opts_; factory_; bool supports_vmm_park_ = false; mutable mutex router_mu_; shared_ptr<condition_variable> router_cv_; condition_variable ops_cv_; vector<shared_ptr<ModelSlot>> catalog_; StringMap<shared_ptr<ModelSlot>> by_id_; unordered_map<int, string> card_owner_; unordered_map<string, int> pending_swaps_; uint64 lru_clock_ = 0; size_t ram_park_reserved_bytes_ = 0; atomic<int> max_queue_{64}; atomic<int> max_batch_override_{0}; atomic<size_t> parked_total_bytes_{0}; atomic<bool> drain_abort_{false}; int in_flight_ops_ = 0; bool draining_/closing_/closed_ = false; mutex watchdog_mu_; condition_variable watchdog_cv_; bool stop_watchdog_ = false; thread watchdog_thread_.
+
+## src/serve/routes.h (345 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Таблица HTTP-маршрутов. Зависит от serve/protocol.h.
+
+### Константы
+- **k_admin_route_max_body_bytes = 65536**; **k_inference_route_max_body_bytes = 32 MiB**.
+
+### enum class RouteId : uint8
+- livez = 0, ready, readyz, health, openapi, web_ui_root, web_ui_index, hud, admin_ui, models_list_v1, models_list_legacy, model_card_v1, model_card_legacy, chat_completions, completions, responses, messages, messages_count_tokens, stats, stats_history, logs, metrics, admin_events, admin_requests, admin_request_cancel, admin_drain, admin_resume, admin_cache_flush, admin_cache_park, admin_models_load, admin_models_unload, admin_models_sleep, admin_models_wake, admin_lora_load, admin_lora_unload, admin_limits.
+- **k_route_count = RouteId::admin_limits + 1** (36).
+
+### enum class PathMatch : uint8
+- {exact = 0, model_card_id, admin_request_cancel}.
+
+### Маски
+- **MethodMask = uint8**: k_method_get = 1<<0, k_method_head = 1<<1, k_method_post = 1<<2, k_method_patch = 1<<3, k_method_options = 1<<4.
+- **ListenerMask = uint8**: k_public_mode_a = 1<<0, k_public_mode_b = 1<<1, k_admin_mode_b = 1<<2.
+- **k_public_only = a | b**; **k_public_and_admin = a | b | admin_b**; **k_mode_a_and_admin = a | admin_b**.
+
+### enum class AuthMode : uint8 — {none = 0, public_key, admin_key}.
+### enum class ExecLane : uint8 — {fast = 0, fast_get_async_mut, async_chat, async_admin, async_sse}.
+
+### struct RouteSpec
+- {RouteId id = livez; string_view pattern; PathMatch match = exact; MethodMask methods = 0; ListenerMask listeners = 0; AuthMode auth = none; ExecLane lane = fast; ApiProtocol protocol = chat_completions; size_t max_body_bytes = 0; bool allow_during_drain = true; bool zdr_redacts_body = false; bool in_openapi = true}. static_assert(is_trivially_copyable_v<RouteSpec>).
+
+### k_http_routes (array<RouteSpec, 36>)
+- livez /livez GET public_only none fast; ready /ready; readyz /readyz; health /health; openapi /openapi.json; web_ui_root /; web_ui_index /index.html — все GET, public_only, none, fast, in_openapi = true.
+- hud /hud GET mode_a_and_admin none fast. admin_ui /admin GET admin_mode_b none fast.
+- models_list_v1 /v1/models GET public_and_admin public_key fast in_openapi = true; models_list_legacy /models GET public_and_admin public_key fast in_openapi = false.
+- model_card_v1 /v1/models/{model_id} GET model_card_id public_only public_key fast; model_card_legacy /models/{model_id} — same, in_openapi = false.
+- chat_completions /v1/chat/completions POST public_only public_key async_chat chat_completions 32MiB allow_during_drain = false zdr_redacts_body = true.
+- completions /v1/completions POST — async_chat, legacy_completions. responses /v1/responses POST — async_chat, openai_responses. messages /v1/messages POST — async_chat, anthropic_messages. messages_count_tokens /v1/messages/count_tokens POST — async_chat, anthropic_messages.
+- stats /v1/stats GET public_and_admin public_key fast. stats_history /v1/stats/history GET mode_a_and_admin public_key fast zdr_redacts_body = true. logs /v1/logs GET mode_a_and_admin public_key fast zdr_redacts_body = true. metrics /metrics GET mode_a_and_admin public_key fast.
+- admin_events /admin/events GET admin_mode_b admin_key async_sse zdr_redacts_body = true. admin_requests /admin/requests GET admin_key fast 64KiB allow_during_drain = true zdr_redacts_body = false. admin_request_cancel /admin/requests/{request_id}/cancel POST admin_request_cancel admin_key fast 64KiB allow_during_drain = true.
+- admin_drain /admin/drain POST admin_key async_admin 64KiB allow_during_drain = true zdr = true. admin_resume /admin/resume POST async_admin zdr = false. admin_cache_flush /admin/cache/flush, admin_cache_park /admin/cache/park, admin_models_load/unload/sleep/wake /admin/models/{load,unload,sleep,wake}, admin_lora_load /admin/lora/load, admin_lora_unload /admin/lora/unload — все POST admin_key async_admin 64KiB allow_during_drain = true zdr = true.
+- admin_limits /admin/limits GET|PATCH admin_key fast_get_async_mut 64KiB allow_during_drain = true zdr = true.
+
+### detail::validate_http_routes() constexpr
+- По i: r.id != i → false. pattern пуст || front() != '/' → false. methods == 0 || listeners == 0 → false. true. static_assert(detail::validate_http_routes()).
+
+### constexpr хелперы
+- **ListenerMask listener_mask_for(has_admin_listener, is_admin_listener)** — !has_admin_listener → k_public_mode_a. is_admin_listener → k_admin_mode_b; иначе k_public_mode_b.
+- **MethodMask method_mask_of(method)** — GET/HEAD/POST/PATCH/OPTIONS → бит; иначе 0.
+- **optional<string_view> match_route_path(spec, path)** — exact: path == pattern → optional({}); иначе nullopt. model_card_id: brace = find('{'); prefix = substr(0, brace); !path.starts_with(prefix) → nullopt. id = path.substr(prefix.size()); id пуст || id ∈ {\"load\", \"unload\"} → nullopt; return id. admin_request_cancel: open/close = find('{')/find('}'); prefix/suffix; !starts_with(prefix) || !ends_with(suffix) → nullopt; path.size() ≤ prefix+suffix → nullopt; return substr(prefix.size(), size − prefix − suffix).
+- **struct RouteMatch** — {const RouteSpec* route = null; string_view param}.
+- **RouteMatch match_route(path, has_admin_listener, is_admin_listener)** — mask = listener_mask_for(...). По k_http_routes: (spec.listeners & mask) == 0 → continue. match_route_path → RouteMatch{&spec, *param}. Иначе {}.
+- **RouteMatch match_route_any(path)** — то же без проверки listeners.
+- **bool route_needs_key(route)** — route.auth != none.
+- **bool route_allows_method(route, method, is_admin_listener)** — bit = method_mask_of(method); bit == 0 → false. bit == HEAD → !is_admin_listener && (methods & GET). bit == OPTIONS → !is_admin_listener. Иначе (methods & bit) != 0.
+- **bool route_is_fast(route, method, is_admin_listener)** — !route_allows_method → false. lane fast → true; fast_get_async_mut → method == \"GET\"; async_* → false.
+- **string_view allow_header_for(route, is_admin_listener, cors_enabled)** — admin: methods == GET|PATCH → \"GET, PATCH\"; methods == POST → \"POST\"; иначе \"GET\". Публичный: (methods & POST) → cors ? \"POST, OPTIONS\" : \"POST\"; иначе cors ? \"GET, HEAD, OPTIONS\" : \"GET, HEAD\".
+- **ApiProtocol route_protocol_for_path(path)** — m = match_route_any(path); return m.route ? m.route->protocol : chat_completions.
+- **const string& openapi_spec_json();** (объявление, реализация в openapi.cpp).
