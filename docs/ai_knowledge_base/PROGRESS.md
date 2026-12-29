@@ -562,7 +562,7 @@
 - [x] src/models/nemochonk/names.h
 - [x] src/models/nemochonk/nemochonk.cpp
 - [x] src/models/nemochonk/nemochonk.h
-- [ ] src/models/nemochonk/prefill.cpp
+- [x] src/models/nemochonk/prefill.cpp
 - [ ] src/models/nemochonk/probe.cpp
 - [ ] src/models/nemochonk/probe.h
 - [ ] src/models/nemochonk/prompt.cpp
