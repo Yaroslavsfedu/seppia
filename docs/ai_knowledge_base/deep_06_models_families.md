@@ -3524,3 +3524,45 @@ MTP-драфтер Nemochonk (draft-модель: один transformer-блок 
 20. **out_norm**: onorm_ti = find_canon_or("mtp.shared_head_norm.weight", {bp + "nextn.shared_head_norm.weight", mp + "norm.weight", "language_model.mtp.norm.weight", ml + "norm.weight", lml + "norm.weight", bp + "output_norm.weight"}). != null → out_norm = upload_f32(hidden). Иначе out_norm = rt.weights().output_norm.
 21. !heap.is_fallback() → heap.trim(). w->hash = math::hash_combine(rt.model_hash(), cfg.depth). return w.
 
+## src/models/nemochonk/names.h (38 строк)
+
+Маппинг имён тензоров Nemochonk. `seppia::models::nemochonk`. Зависит от models/nemochonk/arch.h.
+
+- **MappedKey** — {string canonical; bool is_scale = false; bool is_ignored = false; bool is_mtp = false; bool is_vision = false; int block_idx = -1; int expert_idx = -1}.
+- **is_ignored_safetensors_key(key) → bool** (noexcept).
+- **is_bf16_excluded_from_mxfp8(canonical_key, is_gdp_block = false, gdp_layer_lacks_gate_scales = true) → bool** (noexcept).
+- **map_safetensors_key(key, sched) → optional<MappedKey>**.
+- **build_safetensors_key_map(keys, sched) → unordered_map<string, string>**.
+- **gguf_block_key(block_idx, suffix) → string**.
+- **is_mtp_key(key, trunk_blocks = -1) → bool** (noexcept).
+- **is_vision_key(key) → bool** (noexcept).
+
+## src/models/nemochonk/names.cpp (335 строк)
+
+Реализация маппинга имён. `seppia::models::nemochonk`. Зависит от names.h, charconv.
+
+### Анонимный неймспейс
+- **parse_prefix_index(s, prefix, out_idx, out_rest) → bool** — !starts_with(prefix) → false. remove_prefix; dot = s.find('.'); npos || dot == 0 → false. from_chars(s, s + dot, val); ec != {} || ptr != s + dot || val < 0 → false. out_idx = val; out_rest = s.substr(dot + 1).
+- **map_block_rest(bid, rest, is_mtp, is_scale, expert_idx) → string** — pfx = is_mtp ? "mtp.blk.0." : "blk.<bid>.". base = rest. Суффиксы: ".qscale_weight"/".weight_scale" → is_scale = true, remove_suffix. Иначе по {".trellis", ".suh", ".svh", ".mcg", ".mul1"}: exl3_suf = suf, remove_suffix.
+  - map_exact(src, dst): rest == src → pfx + dst; иначе nullopt. Точные маппинги: attention_connection.reader.read_logit → hc_attn_read.weight; attention_connection.writer.write_logit → hc_attn_write.weight; attention_connection.writer.discount.retention_logit → hc_attn_mix.weight; ffn_connection.reader/writer/... → hc_ffn_read/write/mix.weight; shortcut_moe_reader.read_logit → hc_moe_read.weight; attention_norm.weight → attn_norm.weight; ffn_norm.weight → ffn_norm.weight; shortcut_moe_pre_norm.weight → ffn_pre_exp_norm.weight; routed_expert_norm.weight → ffn_routed_norm.weight; attention.decay.A_log → ssm_a.weight; attention.decay.dt_bias → ssm_dt.bias; attention.o_norm.weight → ssm_norm.weight; attention.{q,k,v}_conv1d.weight → ssm_{q,k,v}_conv1d.weight; attention.indexer.q_input_norm.weight/bias → indexer.q_norm.weight/bias; attention.indexer.k_norm.weight/bias → indexer.k_norm.weight/bias; router_biases → exp_probs_b.bias.
+  - map_linear(src_base, dst_base): exl3_suf непуст → base == src_base → pfx + dst_base + exl3_suf; иначе nullopt. is_scale → base == src_base → pfx + dst_base + ".qscale". Иначе rest == src_base + ".weight" → pfx + dst_base + ".weight". Пары: attention.wq/wk/wv/wo/wo_gate/w_decay/w_beta → attn_q/attn_k/attn_v/attn_output/attn_gate/ssm_alpha/ssm_beta; attention.indexer.wq_b/wk/weights_proj → indexer.attn_q_b/indexer.attn_k/indexer.proj; ffn.ffn.w1/w2 → ffn_up/ffn_down; feed_forward.w1/w2 → ffn_up/ffn_down; gate → ffn_gate_inp; routed_expert_down_proj/up_proj → ffn_latent_down/ffn_latent_up; shared_experts.w1/w2 → ffn_up_shexp/ffn_down_shexp.
+  - parse_prefix_index(rest, "experts.", eidx, erest) → expert_idx = eidx; erest == "w1.weight" → pfx + "experts.<eidx>.w1.weight"; "w1.weight_scale" → is_scale + ...; "w2.weight"/"w2.weight_scale" аналогично; по suf {".trellis", ".suh", ".svh", ".mcg", ".mul1"}: erest == "w1" + suf / "w2" + suf → pfx + "experts.<eidx>.w1/w2" + suf. Иначе {}.
+
+### Публичные функции
+- **is_ignored_safetensors_key(key)** — key.ends_with(".qscale_act") || key.find(".image_tokens_fake_quantizer") != npos.
+- **is_bf16_excluded_from_mxfp8(canonical_key, is_gdp_block, gdp_layer_lacks_gate_scales)** — "token_embd.weight"/"output.weight" → true. Содержит "ffn_latent_down"/"ffn_latent_up" → true. "indexer.attn_k"/"indexer.proj" → true. "ffn_gate_inp" → true. "conv1d" → true. is_gdp_block && gdp_layer_lacks_gate_scales && содержит attn_q/attn_k/attn_v/attn_output/attn_gate/ssm_alpha/ssm_beta → true. Иначе false.
+- **map_safetensors_key(key, sched) → optional<MappedKey>**:
+  - is_ignored → {canonical = {}, is_ignored = true}.
+  - "tok_embeddings.weight"/"mm_embeddings.tok_embeddings.weight" → {token_embd.weight}. "output.weight" → {output.weight}. "output.qscale_weight" → {output.qscale, is_scale}.
+  - По suf {".trellis", ".suh", ".svh", ".mcg", ".mul1"}: key == "output" + suf → {output + suf}; key == "mtp_linear" + suf → {mtp.eh_proj + suf, is_mtp}.
+  - "norm.weight" → {output_norm.weight}. "wide_residual_readout.read_logit" → {hc_head_read.weight}.
+  - "mtp_linear.weight" → {mtp.eh_proj.weight, is_mtp}. "mtp_linear.qscale_weight" → {mtp.eh_proj.qscale, is_scale, is_mtp}. "mtp_norm_e.weight" → {mtp.enorm.weight, is_mtp}. "mtp_norm_h.weight" → {mtp.hnorm.weight, is_mtp}. "mtp_norm.weight" → {mtp.shared_head_norm.weight, is_mtp}.
+  - starts_with("mtp_layers.0.") → rest = key.substr(13); map_block_rest(0, rest, true, is_scale, eidx); пусто → nullopt; {canonical, is_scale, is_mtp = true, block_idx = 0, expert_idx}.
+  - vis = key; starts_with("mm_embeddings.") → remove_prefix. vis == "vision_language_adapter.w_in.weight" || "vision_language_projection.0.weight" → {vision.adapter.w_in.weight, is_vision}. w_out.weight / projection.2.weight → {vision.adapter.w_out.weight, is_vision}. "pre_mm_projector_norm.weight" → {vision.pre_mm_norm.weight, is_vision}. "patch_merger.merging_layer.weight" → {vision.patch_merge.weight, is_vision}. starts_with("vision_encoder.") → {"vision." + vis, is_vision}.
+  - parse_prefix_index(key, "layers.", sublayer, rest) → sublayer < 0 || ≥ sched.sublayer_to_block.size() → invalid_argument "sublayer index out of range". bid = sublayer_to_block[sublayer]; map_block_rest(bid, rest, false, is_scale, eidx); пусто → nullopt; {canonical, is_scale, block_idx = bid, expert_idx}.
+  - Иначе nullopt.
+- **build_safetensors_key_map(keys, sched)** — out.reserve(keys.size()). По k: mapped = map_safetensors_key; !has_value || is_ignored → continue. emplace(canonical, k); !inserted → invalid_argument "duplicate mapped tensor key '<canonical>' from '<existing>' and '<k>'". return out.
+- **gguf_block_key(block_idx, suffix)** — "blk." + to_string(block_idx) + "." + suffix.
+- **is_mtp_key(key, trunk_blocks)** — starts_with "mtp_"/"mtp." → true. find(".nextn.") != npos → true. trunk_blocks ≥ 0 && parse_prefix_index(key, "blk.", b, rest) && b ≥ trunk_blocks → true. Иначе false.
+- **is_vision_key(key)** — starts_with {vision_encoder., mm_embeddings.vision_encoder., mm_embeddings.patch_merger., mm_embeddings.pre_mm_projector_norm., patch_merger., pre_mm_projector_norm., vision_language_adapter., vision_language_projection., v., mm.}.
+
