@@ -2632,3 +2632,83 @@ Device/host-хелперы head-ядер: RNG (splitmix64), Gumbel-выборк�
 
 Ключевые инварианты точности: оценка est — нижняя bound-конструкция (sign-кванты + OLS-коэффициенты a0..a3 + радиусы r2/r3/r4 с k_rad_pad); порог thresh_raw отсечён на k_bound_eps·h_norm + 1e-4·|mu_h| + mu_h ниже точного best — выжившие кандидаты пересчитываются точно (exact dot по bf16-входу и оригинальным весам), поэтому результат точен, а pruning только сокращает работу.
 
+## src/kernels/head/pruned_unembed.h (345 строк)
+
+Публичный API pruned-unembed индекса: константы, Index/Workspace/Stats, sizing-функции, build/argmax/topk. `seppia::kernels::head::pruned`.
+
+### Константы
+`k_min_hidden = 512`; `k_k_tile_hidden = 8192`; `k_max_rows = 8`; `k_max_batch_rows = 32`; `k_max_top_k = 64`; `k_k_tile_count = k_k_tile_hidden/256 = 32`; `k_max_ctas = 512`; `k_align_bytes = 256`. `k_header_bytes` (inline constexpr) — align_up(sizeof(float)·(6·32 + 3·32·512 + 32·64) + sizeof(u64)·32 + sizeof(i32)·(32 + 32·512 + 32·64) + sizeof(u32)·16, 256).
+
+### enum MmaMode : uint8_t
+`auto_select = 0`; `b1_xor = 1`; `s8 = 2`.
+
+### constexpr-функции
+- **`default_pass1_ctas(sms, mma_mode)`** — sms ≤ 0 → 164; n = (b1_xor && sms·2 > 164) ? sms : sms·2; min(n, k_max_ctas).
+- **`default_mma_mode(cc_major)`** — cc_major ≥ 10 → s8, иначе b1_xor.
+- **`is_supported_cols(cols)`** — cols ≥ 512 && cols % 256 == 0.
+- **`supports_format(fmt, layout)`** — s8tc_16x32: {q4_0, q5_0, q8_0, q3_k, q4_k, q5_k, q6_k, iq4_nl, iq4_xs}; row_major: {bf16, fp8, int8, int4, q4_0, q5_0, q8_0, q2_k, q3_k, q4_k, q5_k, q6_k, iq4_nl, iq4_xs, mxfp4, nvfp4, mxfp8, mxfp8_block32}; остальные форматы и layout — false.
+- **`supports_layout(w)`** — rows > 0 && is_supported_cols && row_map == null && supports_format && (nvfp4 || global_scale == 1) && (format != int4 || group_elems == 128).
+- **`supports_weights(w)`** — data != null && supports_layout; s8tc → scales == null; int4 → scales != null; q8_0 → true; иначе spec.needs_scales ? scales != null : scales == null.
+- **`index_bytes(rows, cols = 2304)`** — IndexBytes: plane01 = align_up(v16·2·(cols/32)·4, 256) (v16 = align_up(rows,16)); plane2 = plane3 = align_up(v·(cols/32)·4, 256); meta01 (float2) = m2 = align_up(v·8, 256); meta2 = m1 = align_up(v·4, 256); meta3 (float4) = m4 = align_up(v·16, 256); r2_w/r3_w = rw = align_up(v·4, 256); mu = align_up(cols·4, 256); mu_acc = align_up(cols·8, 256); total = p01 + 2·p1 + m4 + m2 + m1 + 2·rw + mu_b + acc_b. Невалидные размеры → пустой.
+- **`b_planes_bytes(cols)`** — htiles = cols/256; eff = max(htiles, 32); align_up(32·2·eff·32·2·4, 256).
+- **`workspace_bytes(max_m, rows, cols = 8192)`** — est = align_up(max_m·rows·4, 256); surv_rows = surv_masks = align_up(3·rows·4, 256); topk_vals/ids = align_up(max_m·512·64·4, 256); сумма + k_header_bytes + b_planes_bytes. Невалидно → 0.
+- **`reserve_bytes(rows, cols = 2304)`** — index.total + workspace(k_max_rows).
+- **`Allocation`** — {rows; index_bytes; workspace_bytes}; total_bytes() = сумма.
+- **`allocation(head, vocab_rows)`** — rows = min(head.rows, vocab_rows); при валидном supports_layout.
+- **`reserve_bytes(head, vocab_rows)`** — allocation().total_bytes().
+- **`bind_index(base, bytes, rows, cols = 2304, sms = 0, mma_mode = auto)`** — IndexBytes; при !base || total == 0 || bytes < total → пустой Index; линейная раскладка plane01 → plane2 → plane3 → meta01 → meta2 → r2_w → r3_w → meta3 → mu → mu_acc (каждый по своему размеру из IndexBytes); pass1_ctas = (sms > 0 && mma_mode != auto) ? default_pass1_ctas : 0; mma_mode записан.
+
+### Структуры (trivially copyable, static_assert)
+- **`Index`** — {plane01, plane2, plane3 (uint32*); meta01, meta2 (float*); r2_w, r3_w (uint32*); meta3 (float*); mu (float*); mu_acc (double*); rows; cols; pass1_ctas; topk_ctas; device = −1; mma_mode; format; layout}.
+- **`Workspace`** — {void* scratch; size_t scratch_bytes}.
+- **`Handle`** — {Index; Workspace; weights::Dense weights; bool ready}.
+- **`Stats`** — {surv2_rows; surv3_rows; surv4_rows; total_rows (uint32)}.
+
+### Функции (extern)
+- **`build(w, idx, stream)`** — построение индекса (см. pruned_unembed.cu часть 4).
+- **`argmax(x_bf16, m, w, idx, out, ws, stream, stats_dev = null, softcap = 30.0f, max_prob_out = null, vocab_limit = 0)`**.
+- **`topk(x_bf16, m, top_k, w, idx, ids_out, vals_out, ws, stream, stats_dev = null, round_bf16_out = true, active_k_dev = null)`**.
+
+## src/kernels/head/radix.cu (697 строк)
+
+Radix-select top-k/top-p/min-p truncation + online-softmax статистики + сэмплирование (Gumbel-max). `seppia::kernels::head`. Использует head_device.cuh (float_order_key через transform_logit, k_block = 1024, k_fast = 256, k_fast_parts = 256, finish_nparts, fast_max/fast_sum, block_max/block_sum/block_argmax, gumbel).
+
+### Внутренние структуры и хелперы (анонимный неймспейс)
+- **`SingleSelect`** — {uint32 hist[256]; u64 mass[256]; uint32 prefix; int nocut} — состояние single-CTA radix-проходов.
+- **`pass_mask(shift)`** — shift == 24 → 0; иначе ~((1 << (shift + 8)) − 1) (маска уже определённых бит).
+- **`online_merge(z, m, s)`** — онлайн max/sum: z > m → s = (m > −inf ? s·exp(m − z) : 0) + 1; m = z; иначе s += exp(z − m).
+- **`online_reduce_block(m, s, out_m, out_s)`** — warp shfl_xor-мердж (16..1), затем smem sm_m/sm_s[k_fast_warps], thread 0: bm = max, bs = Σ s·exp(m − bm).
+- **`finalize_online_stats(b, parts, m, s, part_m, part_s, done, red, zmax, sum)`** — online_reduce_block → __stcg part_m/part_s[b] → finish_nparts (последний CTA) → zmax = fast_max по part_m, sum = fast_sum по part_s·exp(mk − zmax).
+- **`radix_run_add(bin, delta, h, run_bin, run)`** — run-encoding: при смене bin — atomicAdd(h[run_bin], run); счётчик гистограммы ведётся «потоком».
+- **`kth_key_single(row, vocab, softcap, inv_softcap, inv_t, k, s)`** — single-CTA radix top-k: 4 прохода (shift 24..0 по 8 бит): гистограмма 256 бинов по float_order_key(transform_logit) при (key & mask) == prefix; thread 0: спуск с бина 255, remaining −= hist[b] пока hist[b] < remaining; prefix |= b << shift. Возвращает kth-ключ.
+- **`top_p_key_single(row, vocab, …, kth, zmax, inv_sum, limit, s)`** — single-CTA radix top-p: по бинам накапливается fixed_mass(exp(z − zmax)·inv_sum) для key ≥ kth; спуск: пока above + mass[b] ≤ limit → above += mass[b]; если ни один бин не превысил limit → nocut = 1, вернуть kth.
+
+### Ядро dist_single_cta_kernel<k_mode>
+`__launch_bounds__(k_block)`; grid = rows (один CTA на строку); k_mode 0 = выбор токена, 1 = probs. smem: Reduce red; SingleSelect sel.
+1. kth = (0 < top_k < vocab) ? kth_key_single : 0.
+2. zmax = block_max(transform_logit); невалиден (−inf/NaN) → mode 0: out = −1; mode 1: probs = 0.
+3. min_thr = min_p_order_key(zmax, min_p).
+4. sum = block_sum(exp(z − zmax) по key ≥ kth); inv_sum.
+5. thr = max(kth, min_thr); при top_p < 1 && valid_sum: limit = (u64)(top_p·k_mass_one); p_thr = top_p_key_single; nocut == 0 → thr = max(p_thr, min_thr).
+6. Mode 0: score = z + gumbel(seed, counter, r, v) по ключам ≥ thr; block_argmax → out (best == INT_MAX → −1). Mode 1: kept = block_sum по thr-ключам; pr[v] = (valid && key ≥ thr) ? (exp(z − zmax)/sum)/kept : 0.
+
+### for_each_part_write
+**`for_each_part_write(row, pr, vocab, parts, b, fn)`** — запись probs: 16-байт-выровненные row и pr → float4-путь (chunk4 = ceil(v4/parts); хвост у b == parts − 1); иначе скалярный путь.
+
+### Ядра split-пути (grid = (parts, rows), k_fast = 256 потоков)
+- **`softmax_stats_kernel`** — онлайн (m, s) по части строки (use_div_temp ? x/temperature : transform_logit); finalize_online_stats; thread 0: part.zmax/sum[r], qstats_out[2r], [2r+1] (draft q-статистика).
+- **`softmax_write_kernel`** — pr[v] = valid ? (z > −inf ? exp(z − zmax)/sum : 0) : 0.
+- **`trunc_init_kernel`** — grid = rows, 256 потоков: hist/mass[r] = 0; thread 0: prefix = 0, remaining = top_k, above = 0, kth/min_thr/thr = 0, nocut = 0, kept = 1.
+- **`kth_pass_kernel`** — один radix-проход (shift): гистограмма в smem h[256] (radix_run_add), atomicAdd в st.hist[r]; finish_nparts; thread 0: спуск по hist (ldcg + stcg 0), st.remaining/prefix; shift == 0 → st.kth = st.thr = p.
+- **`trunc_stats_kernel`** — онлайн (m, s) только по ключам ≥ kth (иначе только обновление m при z > m); finalize; thread 0: valid → zmax/sum/min_thr = min_p_order_key, thr = max(kth, min_key), prefix = 0; !valid → nocut = 1, kept = 0.
+- **`mass_pass_kernel`** — radix-проход по массе: nocut → return; q = fixed_mass(exp(z − zmax)·inv_sum) по ключам ∈ [kth, prefix-совпадающим]; atomicAdd в st.mass; finish_nparts; thread 0: above += h[d] пока вписывается в limit; !hit → nocut = 1, thr = max(kth, min_key); иначе prefix |= d << shift, shift == 0 → thr = max(p, min_key).
+- **`trunc_kept_kernel`** — thr ≤ kth → return; k = Σ exp(z − zmax)/sum по ключам ≥ thr; warp+block-редукция → __stcg sts[b]; finish_nparts; thread 0: st.kept = fast_sum.
+- **`trunc_write_kernel`** — pr[v] = valid && key ≥ thr ? (exp(z − zmax)/sum)/kept : 0.
+
+### Хост-функции
+- **`top_k_active(p, vocab)`** — p.top_k > 0 && < vocab. **`min_p_active(p)`** — p.min_p > 0. **`plain_sampling(p, vocab)`** — !top_k_active && top_p ≥ 1 && !min_p_active.
+- **`launch_truncation(in, rows, vocab, stride, softcap, inv_t, p, need_stats, wv, stream)`** — parts = fast_parts_for(rows); grid = (parts, rows); trunc_init_kernel<<<rows, 256>>>; top_k_active → 4 × kth_pass_kernel (shift 24..0); need_stats || top_p < 1 || min_p_active → trunc_stats_kernel; top_p < 1 → limit = (u64)(top_p·k_mass_one), 4 × mass_pass_kernel.
+- **`detail::launch_qstats(draft_logits, rows, vocab, stride, temperature, ws, qstats_out, stream)`** — eff_temp = max(temperature, k_min_sampling_temperature); softmax_stats_kernel с use_div_temp = true (inv_t = 1/eff_temp, softcap = 0).
+- **`sampling_probs(logits, rows, vocab, stride, params, probs, ws, stream)`** — проверки (rows ≥ 0, vocab > 0, stride ≥ vocab; temperature > 0; null); rows == 0 → return; eff_temp/inv_t/softcap/inv_softcap; rows ≤ k_split_fast_max_rows → split-путь: plain_sampling → softmax_stats + softmax_write; иначе launch_truncation(need_stats = true) + (top_p < 1 || min_p) → trunc_kept + trunc_write. Иначе dist_single_cta_kernel<1><<<rows, k_block>>>.
+- **`sample(logits, rows, vocab, stride, params, rng, out, ws, stream)`** — проверки; rows == 0 → return; is_greedy_params → argmax; rows ≤ k_split_fast_max_rows → split-путь: !plain_sampling → launch_truncation(need_stats = false), thr = wv.trunc.thr; launch_select_gumbel_logit(logits, rows, vocab, stride, softcap, inv_t, rng.seed, rng.counter++, thr, wv, out, stream). Иначе dist_single_cta_kernel<0><<<rows, k_block>>>(…, rng.seed, rng.counter++, out, null).
+

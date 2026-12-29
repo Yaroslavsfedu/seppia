@@ -281,8 +281,8 @@
 - [x] src/kernels/head/head.h
 - [x] src/kernels/head/penalties.cu
 - [x] src/kernels/head/pruned_unembed.cu
-- [ ] src/kernels/head/pruned_unembed.h
-- [ ] src/kernels/head/radix.cu
+- [x] src/kernels/head/pruned_unembed.h
+- [x] src/kernels/head/radix.cu
 - [ ] src/kernels/head/select.cu
 - [ ] src/kernels/head/slots.cu
 - [ ] src/kernels/head/topk_lm_head.cu
