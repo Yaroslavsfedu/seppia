@@ -673,8 +673,8 @@
 - [x] src/serve/trace.h
 - [x] src/text/channels.cpp
 - [x] src/text/channels.h
-- [ ] src/text/chat.cpp
-- [ ] src/text/chat.h
+- [x] src/text/chat.cpp
+- [x] src/text/chat.h
 - [ ] src/text/chat_internal.h
 - [ ] src/text/chat_stream.cpp
 - [ ] src/text/chat_tool.cpp
