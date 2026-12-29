@@ -490,7 +490,7 @@
 - [x] src/models/inkling2/arch.h
 - [x] src/models/inkling2/batch.cpp
 - [x] src/models/inkling2/dspark/forward.cpp
-- [ ] src/models/inkling2/dspark.h
+- [x] src/models/inkling2/dspark.h
 - [x] src/models/inkling2/dspark/load.cpp
 - [x] src/models/inkling2/forward.cpp
 - [x] src/models/inkling2/inkling2.cpp
@@ -513,7 +513,7 @@
 - [x] src/models/inkling2/load_host.h
 - [x] src/models/inkling2/names.cpp
 - [x] src/models/inkling2/names.h
-- [ ] src/models/inkling2/probe.cpp
+- [x] src/models/inkling2/probe.cpp
 - [x] src/models/inkling2/probe.h
 - [x] src/models/inkling2/prompt.cpp
 - [x] src/models/inkling2/prompt.h
