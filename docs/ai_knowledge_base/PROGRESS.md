@@ -28,8 +28,8 @@
 - [x] src/cli/doctor_core.cpp
 - [x] src/cli/doctor.cpp
 - [x] src/cli/doctor.h
-- [ ] src/cli/history.cpp
-- [ ] src/cli/history.h
+- [x] src/cli/history.cpp
+- [x] src/cli/history.h
 - [ ] src/cli/hud.cpp
 - [ ] src/cli/hud.h
 - [ ] src/cli/main.cpp

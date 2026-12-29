@@ -350,3 +350,59 @@
 - **probe_doctor_model(path) → DoctorModelReport** (реализация в doctor_core.cpp).
 - **collect_doctor_report(device = 0, model_path = {}) → DoctorReport** (реализация в doctor.cpp).
 
+## src/cli/history.cpp (611 строк)
+
+Чтение агентской истории (opencode DB/storage, Claude JSONL) для suffix-корпуса: парсинг duration/count/ISO8601, редaction секретов, извлечение сниппетов. Неймспейс seppia::cli::history. Зависит от cli/history.h, core/os.h, core/json.h, nlohmann/json, charconv, chrono.
+
+### Анонимный неймспейс — константы и предикаты
+- k_redacted = "[REDACTED]"; k_blob = "[BLOB]"; k_min_blob_bytes = 128; k_max_line_bytes = 8 MiB; k_ms_per_minute = 60000; k_ms_per_day = 86400000.
+- Предикаты: is_digit/is_alpha/is_alnum/is_word (alnum + '_' + '-')/is_b64 (word + '+' + '/' + '=')/is_upper_alnum/is_space (' ' | '\t')/is_bearer (b64 + '.' + '~')/is_value (bearer + '!' + '@' + '%').
+- **run(s, i, pred)** — длина последовательности pred-символов с позиции i.
+- **is_mixed_alnum(s)** — есть и цифры, и буквы.
+- **Prefix** — {head (sv), body (bool(*)(char)), min_body}. k_prefixes: sk- (word, 20), hf_ (alnum, 20), ghp_/gho_/ghs_/ghu_/ghr_ (alnum, 20), github_pat_ (word, 20), xoxa-/xoxb-/xoxp-/xoxr-/xoxs- (word, 10), AIza (word, 30).
+- k_keys = {secret_access_key, client_secret, private_key, access_key, api_key, api-key, apikey, password, passwd, secret, token}.
+- **match_prefix(s, i)** — по k_prefixes: starts_with(head) → body-run ≥ min_body → head.size() + n; иначе 0.
+- **match_aws(s, i)** — "AKIA"/"ASIA" + ровно 16 upper_alnum → 20; иначе 0.
+- **match_jwt(s, i)** — 3 части: части 0/1 должны начинаться с "eyJ"; каждая ≥ 8 word-символов; разделители '.'; иначе 0. return j − i.
+- **match_pem(s, i)** — "-----BEGIN " ... "PRIVATE KEY" ... "-----END " ... "-----"; без END → s.size() − i; иначе tail_end + 5 − i.
+- **match_data_url(s, i)** — starts_with_icase "data:"; до ',' или '\n' (лимит i + 105); должно заканчиваться ";base64"; затем b64-run > 0 → длина; иначе 0.
+- **match_bearer(s, i)** — starts_with_icase "bearer" + пробелы + ≥ 8 bearer-символов → {head = 6 + gap, len}; иначе {0, 0}.
+- **match_key(s, i)** — по k_keys (starts_with_icase): следующий символ не word; опциональная кавычка; пробелы; '=' или ':'; опциональный второй '='; пробелы; кавыченное значение (≤ 256, ≥ 6 символов, без пробелов/табов/translateк, не начинается с $ { < %, при длине < 8 обязан содержать цифру) → {start − i, len}; иначе некавыченное значение: ≥ 6 is_value-символов + mixed_alnum → {j − i, n}. Иначе {0, 0}.
+- **days_from_civil(y, m, d)** — алгоритм Howard Hinnant (era/yoe/doy/doe → дни от 1970-01-01).
+- **digits(s, at, n, out)** — n цифр подряд → out; иначе false.
+- **split_number(text, what)** — trim пробелов; from_chars int64; ошибка/отрицательное → invalid_argument "invalid <what>: '<text>'"; return {n, остаток}.
+- **scaled(n, unit, text, what)** — переполнение → invalid_argument "<what> too large".
+- **string_field(j, key)** — object && string → значение; иначе "".
+- **compact_json(j)** — dump(-1, ' ', false, error_handler::replace).
+- **parse_json_object(text)** — try_json_checked или discarded.
+- **tool_text(name, input)** — input null → name; иначе name + " " + compact_json.
+- **newest_first(snippets)** — stable_sort по time_ms убыв.
+- **Sqlite** — таблица указателей C-API: open/prepare/bind/step/text/bytes/int64/finalize/close; column_text(stmt, col). k_sqlite_ok = 0; k_sqlite_row = 100; k_sqlite_readonly = 1. **resolve(lib, name, fn)** — library_symbol → fn. **load_sqlite()** — open_library({libsqlite3.so.0, libsqlite3.so, libsqlite3.dylib, /usr/lib/libsqlite3.dylib, winsqlite3.dll, sqlite3.dll}); все 9 символов разрешены → Sqlite; иначе nullopt. **sqlite()** — static optional.
+- **Handle** — RAII {ptr, release(fn)}; деструктор → release(ptr).
+- **utf8(path)** — u8string → string.
+- **children(dir, dirs)** — directory_iterator (skip_permission_denied); dirs ? is_directory : is_regular_file; sort.
+- **is_stale(file, filter)** — mtime; age > now_ms() − cutoff_ms + k_ms_per_day → true.
+
+### Публичные функции
+- **parse_duration_ms(text)** — split_number("duration"); unit: ms → 1; s → 1000; m → 60000; h → 3600000; d → 86400000; w → 60480000; иначе invalid_argument "invalid duration: ... (use e.g. 90d, 12h, 45m, 2w)". scaled.
+- **parse_count(text)** — split_number("count"); unit пусто → 1; k/K → 1000; m/M → 1e6; g/G/b/B → 1e9; иначе invalid_argument "invalid count: ... (use e.g. 16M, 500k)". scaled.
+- **parse_iso8601_ms(s) → optional<int64>** — YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH[:]MM]; месяцы [1,12], дни [1,31], часы ≤ 23, минуты ≤ 59, секунды ≤ 60; fraction до 2 цифр (scale 100 → 10); offset в минутах. days_from_civil → secs = days·86400 + h·3600 + mi·60 + sec − offset_min·60; return secs·1000 + frac. Любое несоответствие → nullopt.
+- **now_ms()** — system_clock epoch в мс.
+- **scrub(s, redactions) → string** — по позиции i: boundary = i == 0 || !is_alnum(s[i−1]). boundary → match_pem → match_jwt → match_prefix → match_aws (первый непустой → "[REDACTED]", hits++). Иначе match_bearer → head сохраняется + "[REDACTED]". Иначе match_key → head + "[REDACTED]". Иначе match_data_url → "[BLOB]". Затем: i ≥ plain_until && is_b64(s[i]) && предыдущий не b64 → run b64; n ≥ 128 && mixed_alnum → "[BLOB]"; иначе plain_until = i + n. Иначе посимвольно. redactions → hits.
+- **parse_claude_line(line, filter) → vector<Snippet>** — line.size() > 8 MiB || не содержит "\"assistant\"" → {}. j = parse_json_object; object && type == "assistant". ts = parse_iso8601_ms(timestamp); нет || ts < cutoff → {}. message object → content: string → Snippet{ts, content, ""}; array → по блокам: type == "text" → text; "thinking" && filter.thinking → thinking; "tool_use" && filter.tools → tool_text(name, input) с tool = name. erase_if text.empty().
+- **parse_opencode_part(part_json, filter) → optional<Snippet>** — object; type == "text" → synthetic == false, text = text; "reasoning" && thinking → text; "tool" && tools → tool = tool; input из state.input → text = tool_text. text.empty() → nullopt.
+- **opencode_root()** — XDG_DATA_HOME ? XDG/opencode : home/.local/share/opencode.
+- **claude_root()** — home/.claude/projects.
+- **sqlite_available()** — sqlite() != null.
+- **read_opencode_db(db, filter) → optional<vector<Snippet>>** — api null || !is_regular_file → nullopt. open(readonly). prepare "SELECT m.data, p.data, m.time_created FROM part p JOIN message m ON m.id = p.message_id WHERE m.time_created >= ?1 ORDER BY m.time_created DESC, p.id ASC". bind(1, cutoff). step == 100: msg = column_text(0); смена msg → assistant = role == "assistant"; !assistant → skip; parse_opencode_part(column_text(1)) → time_ms = int64(2) → out. newest_first.
+- **read_opencode_storage(storage, filter)** — по session-каталогам (children(storage/"message", dirs)): по .json-файлам: msg = parse_json_object(read_text); role != "assistant" → skip; created = time.created; created < cutoff → skip; id = msg.id ?: stem; по children(storage/"part"/id): .json → parse_opencode_part → time_ms = created → out. newest_first.
+- **read_opencode(root, filter)** — read_opencode_db(root/"opencode.db") ? *db : read_opencode_storage(root/"storage").
+- **read_claude(projects, filter)** — по project-каталогам: по .jsonl-файлам (!is_stale): построчно parse_claude_line → out. newest_first.
+
+## src/cli/history.h (46 строк)
+
+`#pragma once`. Неймспейс seppia::cli::history.
+- **Filter** — {cutoff_ms (int64, 0), tools = true, thinking = false}.
+- **Snippet** — {time_ms (int64), text, tool}.
+- Объявления: parse_duration_ms(text) → int64; parse_count(text) → int64; parse_iso8601_ms(text) → optional<int64>; now_ms() → int64; scrub(text, redactions = nullptr) → string; parse_claude_line(line, filter) → vector<Snippet>; parse_opencode_part(part_json, filter) → optional<Snippet>; opencode_root()/claude_root() → path; sqlite_available() → bool; read_opencode_db(db, filter) → optional<vector<Snippet>>; read_opencode_storage(storage, filter) → vector<Snippet>; read_opencode(root, filter) → vector<Snippet>; read_claude(projects, filter) → vector<Snippet>.
+
