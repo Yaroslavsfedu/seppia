@@ -614,7 +614,7 @@
 - [x] src/models/qwen4/prompt.h
 - [x] src/models/qwen4/qwen4.cpp
 - [x] src/models/qwen4/qwen4.h
-- [ ] src/models/qwen4/spec.cpp
+- [x] src/models/qwen4/spec.cpp
 - [ ] src/models/qwen4/state.cpp
 - [x] src/nn/attn.cpp
 - [x] src/nn/attn.h
