@@ -2735,3 +2735,58 @@ n_workers = clamp(worker_count, 1, k_max_pool_workers); DRAM-проба: Aligned
 - **`static create(cfg, facts, setup_stream, reservoir = null)`**; **layer_gpu_view(layer_index)**; **begin_window(compute_stream)**; **record_layer_ring(layer_index, rows, ids_dev, remapped_ids_dev, x_bf16_dev, moe_stream, enable_pdl, record_log = true)**; **record_layer_merge(layer_index, rows, ids_dev, wts_dev, out_f32_dev, is_per_slot_output, next_dense_weight, next_dense_bytes, moe_stream, enable_pdl, record_done_event = true)**; **after_graph_launch(compute_stream)**; **settle_accepted(accepted_rows)**; **begin_prefill(prompt_tokens, need_scratch_bytes, compute_stream, chunk_tokens = 0, per_token_state_bytes = 0) → PrefillGuard**; **abort()**; **recover(compute_stream)**; **set_kv_lend_bytes(target_lent_bytes, compute_stream)**; **cache_view(startup = false)**; **fill(stream)**; **finalize_floor_slots()**; **fence_lending(stream = null)**; **commit_slots(counts, stream)**; **set_reservoir(reservoir)**; **stats()**.
 - Приватно: restore_slots(counts, stream, reservoir); lend_slots(view, counts, stream, reservoir); struct Impl; unique_ptr<Impl>.
 
+## src/models/common/spill/quant.h (349 строк)
+
+Квантованные matvec-примитивы CPU. `seppia::models::detail::quant`. Зависит от core/convert.h, weights/iq_grids.h, spill/host.h, seppia/weights.h; MSVC x86 — xmmintrin.h.
+
+### Внутреннее (анонимный неймспейс)
+- **`act_kind_for(fmt, prefer_bf16 = false) → ActMode`** (constexpr) — caps = format_spec(fmt).caps; cpu_vnni_q8_0 → q8_0; cpu_vnni_q8_k → q8_k; exl3 → exl3_had128; bf16/mxfp4 → prefer_bf16 ? a16 : f32; иначе f32.
+- **`is_int_vnni_format(fmt) → bool`** (constexpr) — act_kind ∈ {q8_0, q8_k}.
+
+### Структуры
+- **`BlockQ8_0`** (static_assert sizeof == 40, trivially copyable) — {float d; int16 bsum; int16 pad; int8 qs[32]}.
+- **`BlockQ8_K`** (sizeof == 292) — {float d; int8 qs[256]; int16 bsums[16]}.
+- **`ActivationView`** (trivially copyable) — {ActMode kind = f32; const float* f32; const uint16* bf16; const BlockQ8_0* q8_0; const BlockQ8_K* q8_k; int row_stride_elems}.
+- **`QuantMatvecArgs`** (trivially copyable) — {QuantFormat format = q4_0; const uint8* w_data; const void* w_scale; const uint16* w_svh; float factor = 1; int row_begin/row_end/total_rows/cols; uint8 exl3_bits; ActivationView act; int nt = 1; float* y_out; int y_stride}.
+- **`make_e4m3_f32_lut() → array<float, 256>`** (constexpr) — fp8_e4m3_to_f32 по байтам; инстанс **k_e4m3_f32_lut**; **k_exl3_had_scale = 0.08838834764831845f**; **k_prefetch_bytes = 256**.
+- **`prefetch_t0(ptr)`** — __builtin_prefetch(ptr, 0, 3) / _mm_prefetch T0.
+- **`store_tile<NR, NT>(args, r0, t0, acc[NR][NT])`** — lr = r0 − row_begin; по dt: dst = y_out + (t0 + dt)·y_stride + lr; dst[dr] = acc[dr][dt]·factor.
+- **`BlockQ8_0Driver<BlockDot>`** — {block_bytes, qk = 32, dot_fn}; operator()<NR, NT>(r0, t0, args): nblocks = cols/qk; row_bytes = nblocks·block_bytes; q8_per_blk = qk/32; wp[dr] = w_data + (r0 + dr)·row_bytes; acc[NR][NT] = {}; по b: prefetch wp[dr] + boff + 256; по dr/dt: xb = q8_0 + (t0 + dt)·x_stride + b·q8_per_blk; acc += dot_fn(blk, xb); store_tile.
+- **`BlockQ8_KDriver<BlockDot>`** — аналогично, nblocks = cols/256, блок BlockQ8_K.
+- **`load_u16/load_u32(p)`** — memcpy-загрузка.
+- **`decode_k4_scale_min(j, scales, sc, m)`** — j < 4: sc = scales[j] & 63; m = scales[j + 4] & 63; иначе sc = (scales[j + 4] & 0xF) | ((scales[j − 4] >> 6) << 4); m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4) ( packing K-квантов).
+- **`q3_k_scale_at(scales, is) → int`** — 4 ветки распаковки 6-битных scale (is < 4 / < 8 / < 12 / иначе); return us − 32.
+- **`fshr_u32(lo, hi, shift) → uint32`** (constexpr) — s = shift & 31; s == 0 → lo; (lo >> s) | (hi << (32 − s)).
+- **`exl3_extract_lane_states<K>(tile, lane, st[8])`** (template, K ∈ {2,3,4}) — K == 2: p = lane >> 1; cur/prev = tile[p]/tile[(p + 15) & 15]; comb = (lane & 1) ? cur : fshr(cur, prev, 16); st[i] = (comb >> (14 − 2i)) & 0xFFFF. K == 3: wb = 3·(lane >> 2); r = lane & 3; w_cur/w_prev с зацикливанием; v_lo/v_hi по r (fshr 8/16/24 или w_cur/w_prev); st[0..1] = fshr(v_lo, v_hi, 21/18) & 0xFFFF; st[2..7] = (v_lo >> (15 − 3i)) & 0xFFFF. K == 4: a/b = tile[(lane + 31) & 31]/tile[lane]; s = fshr(b, a, 20); st[0..2] = (s >> 8/4/0) & 0xFFFF; st[3..7] = b >> 16/12/8/4/0 & 0xFFFF.
+- **`exl3_decode_mcg_state(s) → float`** — x = ((s·k_exl3_mcg_mult) & 0x8FFF8FFF) ^ 0x3B603B60; lo/hi = f16(x & 0xFFFF / x >> 16); return f16_to_f32(f32_to_f16(lo + hi)).
+- **`run_matvec_rows_tile<kSubNt>(args, t0, kernel)`** — kSubNt == 1: 4-строчный → 2-строчный → 1-строчный проходы kernel<NR, 1>; иначе пары kernel<2, kSubNt> + хвост kernel<1, kSubNt>.
+- **`run_matvec_rows<kMaxSubNt>(args, kernel)`** — kMaxSubNt ∈ {4, 8}; row_begin ≥ row_end || nt ≤ 0 → return; по t0 += kMaxSubNt: sub_nt = min(kMaxSubNt, nt − t0); switch sub_nt → run_matvec_rows_tile<1..4 (и 5..8 при kMaxSubNt == 8)>.
+
+### Объявления (реализации в quant_scalar.cpp / quant_avx2.cpp / quant_avx512.cpp)
+quantize_row_q8_0_scalar/q8_k_scalar/fwht128_row_scalar/matvec_scalar; x86: quantize_row_q8_0_avx2/q8_k_avx2/fwht128_row_avx2/matvec_avx2/matvec_vnni; quantize_row_q8_0_avx512/q8_k_avx512/fwht128_row_avx512/matvec_avx512(args, use_bf16 = false).
+
+## src/models/common/spill/quant_avx2.cpp (610 строк)
+
+x86-only. `seppia::models::detail::quant`. AVX2-квантованные matvec + квантизация activations. Зависит от spill/quant_avx2_int.h, immintrin.h.
+
+### Внутреннее (анонимный неймспейс)
+- **`hsum_ps(__m256) → float`** — горизонтальная сумма (как в avx2.cpp).
+- **`decode_e4m3_8_avx2(__m128i raw8) → __m256`** — 8×FP8-E4M3 → f32: b = cvtepu8_epi32; sign = (b & 0x80) << 24; mag = b & 0x7F; norm = (mag << 20) + 0x3C000000; sub_f = cvt(mag)·(1/512); is_sub = mag < 8; is_nan = mag == 0x7F → 0x7FC00000; u = blendv(norm, sub_f, is_sub) → blendv(u, NaN, is_nan); return sign | u.
+- **`fwht128_inplace_avx2(float* v)`** — Fast Walsh-Hadamard 128 точек: внутри-регистра stage (permute 0xB1 + xor s1; permute 0x4E + xor s2; permute2f128 0x01 + xor s4) для 16×__m256; затем butterfly step = 1..8: r[i+j] = a + b; r[i+j+step] = a − b; store.
+- **`decode_mcg8_avx2(st[8], out[8])`** — MCG-декод: prod = st·k_exl3_mcg_mult (mullo); x = (prod & 0x8FFF8FFF) ^ 0x3B603B60; lo32/hi32 → packus → permute4x64(3,1,2,0) → cvtph ×2 → sum → cvtps_ph(round) → store 8 float.
+- **`Bf16Avx2Kernel<NR, NT>`** — w = bf16-матрица (uint16); по c += 8: prefetch wp + c + 128; xv[dt] = loadu(act.f32 + ...); raw = loadu_si128(wp + c); wv = cvtepu16_epi32 → slli 16 (bf16 → f32 биты); vacc = fma(wv, xv, vacc); хвост scalar; hsum → store_tile.
+- **`Fp8Avx2Kernel<NR, NT>`** — fp8 (E4M3) + per-row float scale: raw8 = loadl_epi64(wp + c); wv = decode_e4m3_8_avx2; fma; хвост через k_e4m3_f32_lut; acc *= scales[r0 + dr] (null → 1.0); store_tile.
+- **`Fp8BlockAvx2Kernel<NR, NT>`** — fp8_block: col_blocks = cols >> 7; sp[dr] = scales + (r >> 7)·col_blocks; по cb: bacc[NR][NT] = 0; по k ∈ [0, 128) += 16: x0/x1 (2×__m256); raw = loadu_si128(wp + c0 + k); w0/w1 = decode_e4m3_8_avx2(raw / raw >> 8); bacc = fma(w0, x0) + fma(w1, x1); vacc = fma(bacc, set1(sp[dr][cb]), vacc); hsum → store_tile.
+- **`Mxfp8Avx2Kernel<kBlock32><NR, NT>`** — mxfp8 (E4M3 + E8M0- scale): nblocks = cols >> 5; sc_row = kBlock32 ? r >> 5 : r; sp[dr] = scales + sc_row·nblocks; по b: x0..x3 (4×__m256); sc = set1(k_e8m0_lut[sp[dr][b]]); raw0/raw1 = loadu_si128(wp + c0 / +16); w0..w3 = decode_e4m3_8_avx2; p0 = fma(w1, x1, mul(w0, x0)); p1 = fma(w3, x3, mul(w2, x2)); vacc = fma(p0 + p1, sc, vacc); hsum → store_tile.
+- **`Nvfp4Avx2Kernel<NR, NT>`** — NVFP4 (E2M1 + E4M3 scale на 16): nblocks = cols >> 4; row_bytes = nblocks·8; lut = k_mxfp4_s8_lut; по b: raw8 = loadl_epi64(wp + boff); lo_n/hi_n = mask/unpacklo → interleaved → s8 = shuffle_epi8(lut, ...); w0/w1 = cvt; sc = set1(0.5·k_e4m3_f32_lut[sp[dr][b]]); prod = fma(w1, x1, mul(w0, x0)); vacc = fma(prod, sc, vacc); hsum → store_tile.
+- **`matvec_exl3_avx2_k<K>(args)`** (template K ∈ {2,3,4}) — EXL3 (MCG-сжатые веса + HAV): k_tw = 8·K; w_u32; kt = cols >> 4; nb_stride = kt·8·k_tw; strip_begin/end = row_begin/end >> 7; vscale = set1(k_exl3_had_scale·factor); по t0 += k_spill_tile_nt: y_had[tile][128] = {}; по nb (strip): strip_ptr = w_u32 + nb·nb_stride; по k < kt: k0 = k << 4; по wn < 8: tile = strip_ptr + (k·8 + wn)·k_tw; prefetch tile + k_tw; по lane < 32: exl3_extract_lane_states<K>(tile, lane, st); decode_mcg8_avx2(st, wv); n_lo = wn·16 + (lane >> 2); n_hi = n_lo + 8; k_lo = k0 + 2·(lane & 3); k_hi = k_lo + 8; по dt: y_had[dt][n_lo] += wv[0]·xp[k_lo] + wv[1]·xp[k_lo+1] + wv[2]·xp[k_hi] + wv[3]·xp[k_hi+1]; y_had[dt][n_hi] += wv[4..7]·...; по dt: fwht128_inplace_avx2(y_had[dt]); dst = y_out + (t0 + dt)·y_stride + lr0; по i += 8: yv = load_ps; sv = w_svh ? cvtph(loadu(w_svh + row0 + i)) : 1.0; storeu(dst + i, yv·sv·vscale).
+- **`has_nonfinite_8(__m256) → bool`** — (u & 0x7F800000) == 0x7F800000 → movemask != 0.
+- **`hmax_ps(__m256) → float`** — горизонтальный max.
+- **`quantize_16_avx2(v0, v1, vinv_d) → __m128i`** — i0/i1 = cvtps_epi32(clamp(v·vinv, ±127)); packs_epi32 ×2 → packs_epi16 (16×i8).
+
+### Публичные функции
+- **`quantize_row_q8_0_avx2(src, cols, dst)`** — full_blocks = cols/32; по блоку 32: v0..v3; any nonfinite → d = 0, qs = 0; amax = hmax(max(|v|)); k_min_amax = 1e-30; valid = finite && amax ≥ 1e-30; d = amax/127; inv_d = 127/amax; невалиден → нулевой блок; q0/q1 = quantize_16_avx2; store 2×__m128i; d; bsum = hsum_epi8_16(q0) + hsum_epi8_16(q1); pad = 0; остаток cols % 32 → quantize_row_q8_0_scalar.
+- **`quantize_row_q8_k_avx2(src, cols, dst)`** — nblocks = cols/256; по блоку 256: vmax по 32__m256 (nonfinite → флаг); amax = nonfinite ? 0 : hmax(vmax); valid; d = amax/127; inv_d; невалиден → d = 0, qs/bsums = 0; по g < 16: v0/v1 = loadu(x + g·16 / +8); q = quantize_16_avx2; store; bsums[g] = hsum_epi8_16(q); d.
+- **`fwht128_row_avx2(src, suh, cols, dst)`** — по c0 += 128: suh != null → out = xv·cvtph(suh) (по 8); иначе memcpy 128·4; fwht128_inplace_avx2(out); out *= k_exl3_had_scale.
+- **`matvec_avx2(args)`** — avx2_int::dispatch_int_matvec<avx2> (q8_0/q8_k/int-форматы) → true → return; иначе switch format: bf16 → run_matvec_rows<4>(Bf16Avx2Kernel); fp8 → Fp8Avx2Kernel; fp8_block → Fp8BlockAvx2Kernel; mxfp8 → Mxfp8Avx2Kernel<false>; mxfp8_block32 → Mxfp8Avx2Kernel<true>; nvfp4 → Nvfp4Avx2Kernel; exl3 → matvec_exl3_avx2_k<2/3/4> по exl3_bits; все прочие форматы → return (ничего).
+

@@ -440,10 +440,10 @@
 - [x] src/models/common/spill/host.cpp
 - [x] src/models/common/spill/host.h
 - [x] src/models/common/spill_moe.h
-- [ ] src/models/common/spill/quant_avx2.cpp
+- [x] src/models/common/spill/quant_avx2.cpp
 - [ ] src/models/common/spill/quant_avx2_int.h
 - [ ] src/models/common/spill/quant_avx512.cpp
-- [ ] src/models/common/spill/quant.h
+- [x] src/models/common/spill/quant.h
 - [ ] src/models/common/spill/quant_scalar.cpp
 - [ ] src/models/common/step_graph.cpp
 - [ ] src/models/common/step_graph.h
