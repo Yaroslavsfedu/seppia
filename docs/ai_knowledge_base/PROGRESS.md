@@ -471,9 +471,9 @@
 - [x] src/models/deepseek/expert_layout.h
 - [x] src/models/deepseek/forward.cpp
 - [x] src/models/deepseek/forward.h
-- [ ] src/models/deepseek/kernels/dspark.cu
-- [ ] src/models/deepseek/kernels/engram.cu
-- [ ] src/models/deepseek/kernels/vision.cu
+- [x] src/models/deepseek/kernels/dspark.cu
+- [x] src/models/deepseek/kernels/engram.cu
+- [x] src/models/deepseek/kernels/vision.cu
 - [ ] src/models/deepseek/load.cpp
 - [ ] src/models/deepseek/load.h
 - [ ] src/models/deepseek/names.cpp

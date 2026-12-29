@@ -365,3 +365,82 @@ Move-only обёртка над weights::HostTable: **load_from_shards(params, b
 - **measure_scratch_bytes(weights, facts, paths, max_chunk_tokens, max_ctx_tokens = 0, max_step_rows = k_step_batch_tokens, kv_resident_active = false)** — CHECK max_chunk_tokens > 0; empty_edit; probe(t, last_row_only) → Ctx::measure + ForwardArgs{tokens = t, max_ctx_tokens, compute_logits = true, logits_last_row_only, record_taps = true} + emit_forward(measure) + kv_resident_active → alloc_ws(KvResident::k_transient_prefill_stage_budget_bytes); return total_bytes; step_rows = max(dense::k_max_decode_m, max(1, max_step_rows)); peak = probe(step_rows, false); по g ∈ nn::prefill_measure_grid(max_chunk_tokens): peak = max(peak, probe(g, g > step_rows)); return peak.
 - **run_forward(c, weights, state, edit_plan, facts, paths, args)** — emit_forward(c, weights, &state, edit_plan, facts, paths, args).
 
+## src/models/deepseek/kernels/dspark.cu (354 строки)
+
+CUDA-ядро DSpark-драфтера. `seppia::models::deepseek::dk`. Зависит от dspark.h, core/check.h, cuda/check.h, kernels/common/convert.cuh, cuda_bf16.h, cuda_runtime.h, math_constants.h.
+
+### Device-хелперы
+- **splitmix64(x)** (device forceinline → uint64) — x += 0x9E3779B97F4A7C15; x = (x ^ (x >> 30))·0xBF58476D1CE4E5B9; x = (x ^ (x >> 27))·0x94D049BB133111EB; return x ^ (x >> 31).
+- **uniform_open01(seed, pos, idx)** → float — h = splitmix64(seed ^ (pos·0x9E3779B97F4A7C15) ^ idx); u24 = (h >> 40) & 0xFFFFFF; return (u24 + 0.5)·(1/16777216) (открытый интервал (0, 1)).
+
+### Ядра
+- **fill_block_tokens_kernel(anchor_dev, noise_token, block_size, out_tokens)** (global, launch_bounds 32) — tid ≥ block_size → return; out_tokens[tid] = tid == 0 ? *anchor_dev : noise_token (якорь + noise-токены).
+- **add_main_hidden_bf16_kernel(dst, src, count)** (global, 256) — idx = blockIdx·256 + tid; dst[idx] = bf16(f32(dst[idx]) + f32(src[idx])) (in-place сложение).
+- **copy_markov_feat_kernel(prev_tok_dev, w2_bf16, vocab, rank, out_feat)** (global, 256) — d = blockIdx·256 + tid < rank; tok = *prev_tok_dev; tok ∈ [0, vocab) → out_feat[d] = w2[tok·rank + d] иначе 0.
+- **markov_adjust_logits_kernel(logits, feat, w1_bf16, vocab, rank)** (global, 256) — smem s_feat[512]: загрузка feat (grid-stride 256); syncthreads; row = blockIdx·256 + tid < vocab; w_row = w1 + row·rank; acc = Σ fmaf(f32(w_row[d]), s_feat[d]) по d < rank; logits[row] += acc.
+- **eval_conf_pre_norm_kernel(hcout, markov_feat, conf_w, hidden, markov_dim, n_out, out_conf)** (global, 256) — r = blockIdx < n_out; smem sm[8]; sum = Σ fmaf(f32(h_row[d]), f32(__ldg(conf_w + d))) по d шагами 256; markov_feat → + Σ fmaf(f32(m_row[d]), f32(__ldg(conf_w + hidden + d))); warp_reduce_sum; lane 0 → sm[warp]; syncthreads; warp 0: tot = lane < 8 ? sm[lane] : 0; shuffle-xor 4/2/1; lane 0 → out_conf[r] = sigmoid(tot) = 1/(1 + expf(−tot)).
+- **sample_sparse_gumbel_kernel(logits, vocab, row_idx, k_sparse, temperature, seed, pos, out_tok, out_ids, out_probs)** (global, 256) — smem sm_val/sm_idx[256], top_val/top_idx[64], s_max/s_sum; k = min(k_sparse, 64); inv_t = temperature > 1e-6 ? 1/temperature : 1; проход 1: local_max по logits (NaN-фильтр), block-reduce max (sm_val, s = 128..1) → s_max = gmax; проход 2: local_sum = Σ expf((v − gmax)·inv_t), block-reduce sum → s_sum = max(sum, 1e-30), inv_sum = 1/s_sum; k итераций top-k: block-поиск max (пропуск уже выбранных top_idx[prev]), tie-break по меньшему индексу; tid 0 → top_val/top_idx[rank]; вывод: tid < k → out_ids[row·k_sparse + tid] = idx; out_probs = expf((top_val − gmax)·inv_t)·inv_sum; tid 0: temperature ≤ 1e-6 → out_tok = top_idx[0] (или 0); иначе Gumbel-top: по i < k: u = uniform_open01(seed, pos + row_idx, top_idx[i]); g = (top_val[i] − gmax)·inv_t − log(−log(u)); best_g/best_t → out_tok[row_idx] = best_t.
+- **copy_tap_rows_to_ring_kernel(src, ring, start_slot, n_rows, row_elems, ring_slots)** (global, 256) — r = blockIdx < n_rows; slot = (start_slot + r) % ring_slots; grid-stride копирование строки src → ring[slot].
+- **copy_ring_to_linear_kernel(ring, dst, start_slot, n_rows, row_elems, ring_slots)** (global, 256) — обратное: ring[slot] → dst[r].
+- **remap_expert_indices_kernel(local_idx, active_map, count, global_idx)** (global, 256) — i < count → global_idx[i] = active_map[local_idx[i]].
+
+### Хост-функции (namespace dk)
+- **fill_block_tokens(anchor_dev, noise_token, block_size, out_tokens_dev, stream)** — CHECK 0 < block_size ≤ 32; kernel<<<1, 32>>>; getLastError.
+- **add_main_hidden_bf16(embed_bf16, main_h_bf16, count, stream)** — count ≤ 0 → return; grid = ⌈count/256⌉.
+- **markov_adjust_logits(logits_f32, prev_tok_dev, w1_bf16, w2_bf16, vocab, rank, out_feat_bf16, stream)** — CHECK vocab > 0 && 0 < rank ≤ 512; copy_markov_feat_kernel<<<⌈rank/256⌉, 256>>> + markov_adjust_logits_kernel<<<⌈vocab/256⌉, 256>>>.
+- **eval_conf_pre_norm(hcout_pre_norm_bf16, markov_feat_bf16, conf_w_bf16, hidden, markov_dim, n_out, out_conf_f32, stream)** — n_out ≤ 0 → return; kernel<<<n_out, 256>>>.
+- **sample_sparse_gumbel(logits_f32, vocab, row_idx, k_sparse, temperature, seed, pos, out_tok_dev, out_sparse_ids_dev, out_sparse_probs_dev, stream)** — CHECK vocab > 0 && 0 < k_sparse ≤ 64; kernel<<<1, 256>>>.
+- **copy_tap_rows_to_ring(src_taps, ring_buf, start_slot, n_rows, row_elems, ring_slots, stream)** — n_rows ≤ 0 → return; kernel<<<n_rows, 256>>>.
+- **copy_ring_to_linear(ring_buf, dst_buf, start_slot, n_rows, row_elems, ring_slots, stream)** — аналогично.
+- **remap_expert_indices(local_idx, active_map, count, global_idx, stream)** — count ≤ 0 → return; grid = ⌈count/256⌉.
+
+## src/models/deepseek/kernels/engram.cu (394 строки)
+
+CUDA-ядро Engram-деквантизации и fuse-gate. `seppia::models::deepseek::ek`. Зависит от engram.h, core/check.h, core/convert.h, cuda/check.h, kernels/common/{convert,fp8x,quant_blocks}.cuh, cuda_{bf16,fp16,fp8,runtime}.h.
+
+### Ядра де-квантизации (global, 256; row = blockIdx.x; d = tid шагами 256)
+- **dequant_engram_bf16_kernel(src, total_rows, head_dim, dst)** — прямое копирование bf16.
+- **dequant_engram_fp8_e8m0_kernel(src, ...)** — row_bytes = head_dim + head_dim/32; exp_b = __ldg(rptr + head_dim + (d >> 5)); sc = ue8m0_to_f32(exp_b); v = e4m3x2_to_f32x2(__ldg(rptr + d)).x·sc; dst = bf16(v) (MXFP8: e4m3 mantissa + e8m0 scale на 32-элементный блок).
+- **dequant_engram_mxfp4_kernel(src, ...)** — n_blk = head_dim/32; row = n_blk·17 байт; blk = d >> 5; sub = d & 31; bp = rptr + blk·17; sc = ue8m0_to_f32(__ldg(bp)); packed = __ldg(bp + 1 + (sub & 15)); nib = sub < 16 ? packed & 0xF : packed >> 4; dst = bf16(e2m1_nibble_to_f32(nib)·sc).
+- **dequant_engram_iq4_nl_kernel(src, ...)** — blocks = BlockIQ4_NL[n_blk]; sc = quant_f16_to_f32(b.d); packed = b.qs[sub & 15]; nib = sub < 16 ? & 0xF : >> 4; dst = bf16(iq4nl_value(nib)·sc).
+- **dequant_engram_q5_k_kernel(src, ...)** — n_blk = head_dim/256; blk_idx = d >> 8; sub = d & 255; d_all = f16(bp[0..2]); dmin = f16(bp[2..4]); j = sub >> 5; decode_k4_scale_min(j, bp + 4, sc, mn); pair = sub >> 6; in_pair = sub & 63; lo_hi = in_pair >> 5; l = in_pair & 31; qbyte = __ldg(bp + 48 + pair·32 + l); q4 = lo_hi == 0 ? & 0xF : >> 4; hm = 1 << (pair·2 + lo_hi); q5 = q4 | ((__ldg(bp + 16 + l) & hm) ? 16 : 0); v = d_all·sc·q5 − dmin·mn.
+- **dequant_engram_q6_k_kernel(src, ...)** — n_blk = head_dim/256; d_all = f16(bp[208..210]); half = sub >> 7; in_half = sub & 127; quad = in_half >> 5; l = in_half & 31; ql_off = half·64 + (quad & 1)·32 + l; ql = quad < 2 ? & 0xF : >> 4; qh = (__ldg(bp + 128 + half·32 + l) >> (quad·2)) & 3; q = (ql | (qh << 4)) − 32; sc_idx = half·8 + quad·2 + (l >> 4); sc = i8(__ldg(bp + 192 + sc_idx)); v = d_all·sc·q.
+
+### Ядро gate
+- **fuse_engram_gate_kernel<StreamT>(x_stream, kv_proj, wg_f32, image_mask, tokens, hc_count, hidden, rms_eps)** (global, 256; grid = (tokens, hc_count)) — tok = blockIdx.x; c = blockIdx.y; image_mask[tok] != 0 → return (image-токены пропускаются); smem sm_x/sm_k/sm_dot[8]; xc = x_stream + (tok·hc_count + c)·hidden; kc = kv_proj + tok·(hc_count + 1)·hidden + c·hidden; val = kv_proj + tok·stride + hc_count·hidden (value-строка); wg = wg_f32 ? wg_f32 + c·hidden : null; по d шагами 256: xv = f32(xc[d]) (float или bf16 по StreamT); kv = f32(kc[d]); wv = wg ? __ldg(wg + d) : 1; sx += xv·xv; sk += kv·kv; sdot += (xv·wv)·kv; warp_reduce_sum ×3 → smem → warp-0 shuffle-редукция (off 4..1) → tot_x/tot_k/tot_d (broadcast lane 0); inv_h = 1/hidden; rstd_x = rsqrtf(tot_x·inv_h + rms_eps); rstd_k аналогично; dot_c = rstd_x·rstd_k·sqrt(inv_h)·tot_d; signed_sqrt = copysign(sqrt(max(|dot_c|, 1e-6)), dot_c); gate = sigmoid(signed_sqrt); по d: xc[d] = fma(gate, f32(val[d]), f32(xc[d])) (back to f32 или bf16).
+
+### Прочие ядра
+- **repeat_streams_bf16_kernel(embed, streams, tokens, hidden, hc_count)** (global, 256; tok = blockIdx) — src = embed + tok·hidden; по d шагами 256: v = src[d]; по c < hc_count: streams[(tok·hc_count + c)·hidden + d] = v.
+- **init_pre_mix_f32_kernel(pre_mix, tokens, hc_count)** (global, 256) — idx < tokens·hc_count; pre_mix[idx] = (idx % hc_count == 0) ? 1.0 : 0.0 (one-hot первая строка).
+- **add_steer_bf16_kernel(x, steer, tokens, hidden)** (global, 256; tok = blockIdx) — row[d] = bf16(f32(row[d]) + __ldg(steer + d)).
+- **write_tap_slice_bf16_kernel(src, dst, tokens, hidden, tap_idx, num_taps)** (global, 256; tok = blockIdx) — d_row = dst + (tok·num_taps + tap_idx)·hidden; копирование строки.
+
+### Хост-функции (namespace ek)
+- **dequant_rows(raw_dev, tokens, total_heads, head_dim, storage, out_bf16, stream)** — CHECK shape (tokens ≥ 0, total_heads > 0, head_dim > 0); tokens == 0 → return; CHECK non-null; total_rows = tokens·total_heads; grid = total_rows; switch storage: bf16 → bf16_kernel; fp8_e8m0/i8/u8 → fp8_e8m0_kernel; mxfp4 → mxfp4_kernel; iq4_nl → iq4_nl_kernel; q5_k → q5_k_kernel; q6_k → q6_k_kernel; default → CHECK false ("unsupported storage"); getLastError.
+- **fuse_gate(x_f32, kv_proj_bf16, wg_f32, image_mask, tokens, hc_count, hidden, rms_eps, stream)** — CHECK; tokens == 0 → return; CHECK non-null; grid(tokens, hc_count); fuse_engram_gate_kernel<float>.
+- **fuse_gate_bf16(...)** — то же с fuse_engram_gate_kernel<__nv_bfloat16>.
+- **repeat_streams_bf16(embed_bf16, streams_bf16, tokens, hidden, hc_count, stream)** — tokens ≤ 0 → return; grid = tokens.
+- **init_pre_mix_f32(pre_mix_f32, tokens, hc_count, stream)** — tokens ≤ 0 → return; grid = ⌈total/256⌉.
+- **add_steer_bf16(x_bf16, steer_f32, tokens, hidden, stream)** — tokens ≤ 0 || steer null → return; grid = tokens.
+- **write_tap_slice_bf16(src_bf16, dst_taps_bf16, tokens, hidden, tap_idx, num_taps, stream)** — tokens ≤ 0 → return; grid = tokens.
+
+## src/models/deepseek/kernels/vision.cu (242 строки)
+
+CUDA-ядро vision-энкодера DeepSeek (SigLIP-подобный ViT). `seppia::models::deepseek::vk`. Зависит от vision.h, core/check.h, cuda/check.h, kernels/common/convert.cuh, cuda_bf16.h, cuda_runtime.h.
+
+### Ядра
+- **patchify_rgb_gray_pad_kernel(rgb, src_h, src_w, patch_size, grid_h, grid_w, out, hpos, wpos)** (global, 256) — patch = blockIdx < grid_h·grid_w; py = patch/grid_w; px = patch − py·grid_w; tid 0 → hpos[patch] = py, wpos[patch] = px; patch_elems = 3·patch_size²; area = patch_size²; dst = out + patch·patch_elems; по idx шагами 256: c = idx/area; rem = idx − c·area; dy = rem/patch_size; dx = rem − dy·patch_size; y = py·patch_size + dy; x = px·patch_size + dx; pix = (y < src_h && x < src_w) ? rgb[(y·src_w + x)·3 + c] : 127 (паддинг серым); norm = (pix·(1/255) − 0.5)·2; dst[idx] = bf16(norm).
+- **vit_attention_bf16_kernel(q, k, v, tokens, heads, head_dim, qkv_stride, scale, out)** (global, launch_bounds 64; grid = (tokens, heads)) — online-softmax attention на 64 потока (head_dim = 64): tok = blockIdx.x; h = blockIdx.y; d = tid; active = d < head_dim; smem s_dot[2]; qh = q + tok·qkv_stride + h·head_dim; qv = active ? f32(qh[d]) : 0; m_run = −1e30; l_run = 0; o_run = 0; по j < tokens: kh/vh = k/v + j·qkv_stride + h·head_dim; partial = active ? qv·f32(kh[d]) : 0; warp_reduce_sum; lane 0 → s_dot[warp]; syncthreads; s = (s_dot[0] + s_dot[1])·scale; m_new = max(m_run, s); alpha = expf(m_run − m_new); p = expf(s − m_new); o_run = o_run·alpha + (active ? p·f32(vh[d]) : 0); l_run = l_run·alpha + p; m_run = m_new; syncthreads. Финал: active → inv_l = l_run > 0 ? 1/l_run : 0; dst[d] = bf16(o_run·inv_l).
+- **vit_swiglu_bf16_kernel(gu, tokens, inter, out)** (global, 256; tok = blockIdx) — gptr = gu + tok·2·inter; uptr = gptr + inter; по i шагами 256: g = f32(gptr[i]); u = f32(uptr[i]); dst[i] = bf16((g/(1 + expf(−g)))·u) (SiLU(gate)·up).
+- **vit_spatial_merge_3x3_kernel(in, grid_h, grid_w, hidden, llm_h, llm_w, out)** (global, 256; out_tok = blockIdx < llm_h·llm_w) — oy = out_tok/llm_w; ox = out_tok − oy·llm_w; dst = out + out_tok·9·hidden; по sub < 9: dy = sub/3; dx = sub − dy·3; iy = oy·3 + dy; ix = ox·3 + dx; valid = iy < grid_h && ix < grid_w; sdst = dst + sub·hidden; по d шагами 256: sdst[d] = valid ? src[d] : 0 (склейка 3×3 патчей в 9·hidden строку; выходящие за сетку → нули).
+- **vit_gelu_bf16_kernel(in, count, out)** (global, 256) — idx = blockIdx·256 + tid < count; x = f32(in[idx]); y = 0.5·x·(1 + erff(x·0.7071067811865475)) (exact GELU); out[idx] = bf16(y).
+- **vit_pack_image_tokens_kernel(merged, llm_h, llm_w, llm_hidden, img_start, img_newline, img_end, out)** (global, 256; tok = blockIdx) — total = llm_h·(llm_w + 1) + 2; tok == 0 → img_start; tok == total − 1 → img_end; иначе inner = tok − 1; r = inner/(llm_w + 1); c = inner − r·(llm_w + 1); src = c == llm_w ? img_newline : merged + (r·llm_w + c)·llm_hidden; по d шагами 256: dst[d] = src ? src[d] : 0 (сборка последовательности <img-start> + строки с <newline> + <img-end>).
+
+### Хост-функции (namespace vk)
+- **patchify_rgb_gray_pad(rgb_dev, src_h, src_w, patch_size, grid_h, grid_w, patches_bf16, hpos_out, wpos_out, stream)** — CHECK n_patches > 0 && patch_size > 0; kernel<<<n_patches, 256>>>.
+- **vit_attention_bf16(q_bf16, k_bf16, v_bf16, tokens, heads, head_dim, out_bf16, stream)** — CHECK tokens > 0 && heads > 0 && head_dim == 64; grid(tokens, heads), 64 потока; qkv_stride = 3·heads·head_dim; scale = 1/√head_dim.
+- **vit_swiglu_bf16(gate_up_bf16, tokens, inter, out_bf16, stream)** — CHECK tokens > 0 && inter > 0; kernel<<<tokens, 256>>>.
+- **vit_spatial_merge_3x3(in_bf16, grid_h, grid_w, hidden, out_bf16, stream)** — CHECK grid_h/w/hidden > 0; llm_h = (grid_h + 2)/3; llm_w = (grid_w + 2)/3; kernel<<<llm_h·llm_w, 256>>>.
+- **vit_gelu_bf16(in_bf16, count, out_bf16, stream)** — count ≤ 0 → return; grid = ⌈count/256⌉.
+- **vit_pack_image_tokens(merged_bf16, llm_h, llm_w, llm_hidden, img_start_bf16, img_newline_bf16, img_end_bf16, out_bf16, stream)** — total = llm_h·(llm_w + 1) + 2; kernel<<<total, 256>>>.
+
