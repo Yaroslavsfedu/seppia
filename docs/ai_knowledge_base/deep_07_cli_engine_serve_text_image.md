@@ -213,3 +213,75 @@
 - **int serve(int argc, char** argv)**; **int bench(...)**; **int ppl(...)**; **int validate(...)**; **int warmup(...)**; **int suffix_build(...)**; **int doctor(...)**; **int plan(...)**.
 - **int run_gpu_plan_dry_run(const Options& options, bool as_json = false, const std::filesystem::path& json_out_path = {})** — dry-run план памяти GPU/RAM/NVMe без загрузки весов.
 
+## src/cli/bench_suite.cpp (846 строк)
+
+Реализация bench-сюитов llm-serving-bench v3.3: скачивание/кэш JSONL, парсинг suite/lengths, прогон short/code/agent/long, отчёты (текст + JSON). Неймспейс seppia::bench. Зависит от cli/bench_suite.h, core/os.h, core/json.h; Windows: windows.h; POSIX: sys/wait.h, unistd.h.
+
+### Анонимный неймспейс
+- **parse_positive_int(sv, ctx)** — parse::number<int>; ≤ 0 → fail "must be a positive integer".
+- **percentile_90(xs)** — sort; idx = min(size − 1, 0.9·size); xs[idx].
+- **mean_of(xs)** / **stddev_of(xs)** — выборочное стандартное отклонение (n − 1); < 2 → 0.
+- **weighted_decode_tok_s(decode_tokens, decode_s)** — tokens > 0 && s > 0 → tokens/s; иначе 0.
+- **avg_tpv(accepted, rounds)** — rounds > 0 → (accepted + rounds)/rounds; иначе 0.
+- **file_ready(path)** — exists && regular_file && file_size > 0 (error_code).
+- **required_files(mask)** — run_short → "short.jsonl"; run_code → "code.jsonl"; run_agent → "agent.jsonl"; run_long → "long.jsonl".
+- **all_ready(dir, files)** — all_of file_ready(dir/f).
+- **_WIN32**: utf8_to_wide (MultiByteToWideChar CP_UTF8); quote_win_arg (кавычки + эскейп \ и ").
+- **download_curl(url, dst)** — _WIN32: CreateProcessW(curl.exe -fsSL --retry 3 -o dst url) + WaitForSingleObject + код выхода ≠ 0 → runtime_error "failed to download ... (curl.exe exit N; check network or pass --bench-dir)". POSIX: fork + execvp("curl", ...) + waitpid (EINTR-цикл); WIFEXITED && WEXITSTATUS != 0 → runtime_error.
+- **PromptRun** — {GenerateStats stats; std::string text}.
+- **run_rendered(engine, fmt, rendered, max_tokens, cfg, seed) → PromptRun** — cap = max_tokens_override > 0 ? override : max_tokens. sampling{temperature, seed}. out_ids через engine.generate(Prompt{rendered.ids}, cap, sampling, stop, collect). comp = fmt.parse(out_ids, rendered.prefill_ids); text = comp.content; пусто && out_ids не пуст → tokenizer().decode_lossy(out_ids). return {stats, text}.
+- **run_messages(engine, fmt, messages, max_tokens, cfg, seed)** — chat_opts.reasoning_effort = cfg.effort; rendered = fmt.render(messages, {}, chat_opts); run_rendered.
+- **read_jsonl<JsonT>(path, on_row)** — ifstream; строки: trim пусто → skip; on_row(parse::json_checked<JsonT>(line)). Открытие не удалось → runtime_error "cannot open benchmark file".
+- **read_short_file(path)** — по строкам: {id (value, ""), category (at), prompt (at), max_tokens (value, 256)}.
+- **read_agent_file(path)** — {id, max_tokens (256), messages: [{role, content}]}.
+- **read_long_file(path)** — ordered_json: {id, domain, question (at), answer (value ""), context (at), max_tokens (256), choices: items → (k, v)}; sort choices по key.
+- **format_tpv(spec_rounds, avg_tpv)** — rounds ≤ 0 → "-"; иначе "%.2f".
+- **calibrate_tok_per_char(fmt, item, effort)** — count_tokens(chars): long_prompt(item, chars) → render → ids.size(). hi_chars = min(context.size(), 12000); lo_chars = min(context.size(), 4000). hi > lo → diff = count(hi) − count(lo); diff > 0 → diff/(hi − lo). Иначе 0.3.
+- **format_window_label(tokens)** — совпадение с k_default_windows → label; иначе to_string(tokens).
+
+### Публичные функции
+- **cache_dir(explicit_dir)** — explicit непуст → explicit. env LLM_SERVING_BENCH_CACHE непуст → путь. home пуст → runtime_error "HOME is not set; pass --bench-dir or set LLM_SERVING_BENCH_CACHE". Иначе home/.cache/llm-serving-bench.
+- **ensure_suite(explicit_dir, mask = {false,true,true,true,true}, downloader = {}) → path** — files = required_files(mask); dir = cache_dir; files.empty() → dir. explicit пуст && env пуст && !all_ready(dir) → cwd all_ready? → cwd. create_directories(dir). fetch = downloader ?: download_curl. По name: dst = dir/name; file_ready → skip. tmp = dir/(name + ".part." + pid). url = k_base_url + "/" + name. remove(tmp); fetch(url, tmp); !file_ready(tmp) → throw "downloaded empty file"; atomic_replace(tmp, dst, true); catch → remove(tmp); throw. return dir.
+- **parse_suite(spec) → SuiteMask** — lower = ascii_lower(trim). пусто/"v3"/"all" → {false, true, true, true, true}. "smoke" → {true, false×4}. Иначе по частям split(','): "short"/"code"/"agent"/"long" → флаг; "v3"/"all" → все 4; иначе invalid_argument "unknown suite '<part>' (choose from v3, all, smoke, short, code, agent, long)". Все false → "empty --suite specification".
+- **parse_lengths(spec) → vector<WindowSpec>** — пусто → все k_default_windows. По частям: up = ascii_upper(part); совпадение с label → WindowSpec{label, tok}. Иначе up.size() > 1 && back == 'K' → k = positive_int(up[0..n)); k > 2097151 → "value overflow"; WindowSpec{up, k·1024}. Иначе tokens = positive_int(part); WindowSpec{format_window_label(tokens), tokens}. Пусто → "empty --lengths specification".
+- **load_suite(dir, mask)** — run_short → read_short_file(dir/"short.jsonl"); run_code → "code.jsonl"; run_agent → read_agent_file("agent.jsonl"); run_long → read_long_file("long.jsonl").
+- **long_prompt(item, budget_chars) → string** — ctx = item.context; budget > 0 && ctx.size() > budget → half = budget/2; ctx = ctx[0..half) + ctx[end−half..end) (голова+хвост). choices: "\n(" + k + ") " + v. Возврат: "Please read the following text and answer the question below.\n\n<text>\n" + ctx + "\n</text>\n\nWhat is the correct answer to this question: " + question + "\nChoices:" + choices + "\n\nFormat your response as follows: \"The correct answer is (insert answer here)\"."
+- **parse_answer(text) → string** — k_prefix = "correct answer is "; pos = find; npos → "". i = pos + len; text[i] == '(' → ++i. text[i] ∈ 'A'..'D' → строка из 1 символа; иначе "".
+- **run_short(engine, fmt, prompts, cfg) → ShortResult** — by_cat: unordered_map category → vector<const ShortPrompt*>; order: первый порядок появления; limit ≤ 0 || size < limit → push. По категориям: по промптам msgs = [{user, prompt}]; run = run_messages(max_tokens, cfg, seed = idx); ttft_ms = ttft_s·1000; generated > 1 && decode_s > 0 → dec_tokens += generated − 1; dec_s += decode_s; rounds/accepted += spec. ShortCategoryStats{category, prompt_count, decode_tok_s = weighted, avg_tokens_per_verify = avg_tpv, ttft_median_ms = median, ttft_p90_ms = percentile_90, spec_rounds, spec_accepted_tokens}. printf "%-18s %3d prompts  decode %6.1f tok/s" + (spec ? "  %4.2f tok/verify") + "  TTFT %6.1f ms\n". Итог: decode_tok_s/avg_tpv/median/p90 по всем.
+- **run_agent(engine, fmt, sessions, cfg) → AgentResult** — n_sessions = limit > 0 ? min(size, limit) : size. По сессиям: prefix = массив messages до текущего; по каждому user-сообщению: run = run_messages(prefix, max_tokens, seed = si·64 + user_turn). user_turn == 0 → first_ttfts; иначе followup_ttfts + prompt_tokens/reused_tokens. dec_tokens/dec_s/spec accumulation; turn_count++; user_turn++. followup_reused_ratio = prompt_tokens > 0 ? reused/prompt : 0. printf "agent sessions     %d turns  decode %6.1f tok/s  follow-up TTFT %6.1f ms  reuse %.1f%%\n".
+- **run_long(engine, fmt, item, cfg) → LongResult** — windows = cfg.windows.empty() ? parse_lengths({}) : cfg.windows. max_ctx; tok_per_char = calibrate_tok_per_char; corpus_chars; ran_full_corpus = false; full_corpus_tokens = 0. По окнам: w.tokens ≤ 0 || (max_ctx > 0 && > max_ctx) → fitted = false, status = "does not fit". target_prompt = w.tokens > 2048 ? w.tokens − 2048 : w.tokens/2. budget_chars = max(1, lround(target_prompt/tok_per_char)). exceeds_corpus = corpus_chars > 0 && budget_chars ≥ corpus_chars. exceeds && ran_full_corpus → status = "exceeds corpus (<N> tok)". exceeds (первый раз) → warning в stderr "window <label> (<N> target tokens) exceeds loaded long corpus; running full corpus once...". n_runs = w.tokens ≤ 32768 ? max(1, cfg.runs) : max(1, min(cfg.runs, cfg.repeat_long)).
+  - По r < n_runs: tag = "[run r+1 of n]\n"; content = tag + long_prompt(budget_chars). render msgs_a. max_ctx > 0 && ids.size() + 2 > max_ctx → scaled = budget·max(1, max_ctx − 512)/ids.size(); budget_chars = max(1, scaled); пересчёт content/rendered. ra = run_rendered(item.max_tokens, cfg, seed = r). r == 0 → ws.prompt_tokens; ws.answer = parse_answer(ra.text); correct = (answer == item.answer) если оба не пусты. prefill_s > 0 → prefills.push_back(prompt_tokens/prefill_s). ttfts.push_back(ttft·1000). peak_vram = max(peak, live_stats().vram_used_bytes).
+  - Follow-up: msgs_b = [user content, assistant ra.text, user "Explain your answer step by step."]; render; max_ctx ≤ 0 || ids + 2 ≤ max_ctx → rb = run_rendered(seed = r + 100); decode_s > 0 && generated > 1 → decodes.push_back((generated − 1)/decode_s); f_ttfts.push_back(ttft·1000); peak_vram max.
+  - exceeds → ran_full_corpus = true; full_corpus_tokens = ws.prompt_tokens. fitted = true; status = "ok"; runs = n_runs; prefill_tok_s/prefill_std/ttft_ms/decode_at_depth_tok_s/decode_std/followup_ttft_ms = mean/stddev; peak_vram_mib = peak/1048576. printf "long %-6s %6d tok  prefill %7.1f tok/s  decode@depth %6.1f tok/s  VRAM %.0f MiB\n". Исключение → fitted = false; status = "failed: <what>".
+- **median(values)** — пусто → 0; sort; чётное n → полусумма средних; нечётное → values[n/2].
+- **write_json(path, doc)** — parent → create_directories; ofstream; не открылся → runtime_error "cannot write <path>"; doc.dump(2) + '\n'.
+- **print_report(report)** — заголовок "llm-serving-bench v3.3  model=...  gpu=...  ctx=...". short_result → markdown-таблица "| set | prompts | decode tok/s | tok/verify | TTFT ms (med / p90) |" по категориям + "all short+code". agent_result → таблица agent (sessions/turns, decode, tpv, follow-up TTFT, prefix reuse %). long_result → таблица окон: !fitted → "| label | - | - | status | - | - | - | - |"; иначе prompt_tokens/runs/prefill ± std/ttft/decode ± std/VRAM/answer + verdict (" ok"/" wrong"/"").
+- **report_json(report) → ordered_json** — bench = "llm-serving-bench v3.3"; model_id/gpu_name/max_ctx_tokens; bench_dir. short → {categories: {cat: {prompt_count, decode_tok_s, ttft_median_ms, ttft_p90_ms, avg_tokens_per_verify?}}, total_prompts, decode_tok_s, ttft_median_ms, ttft_p90_ms, avg_tokens_per_verify?}. agent → {session_count, turn_count, followup_count, decode_tok_s, first_ttft_median_ms, followup_ttft_median_ms, followup_reused_ratio, avg_tokens_per_verify?}. long → {label: status (!fitted) | {target_tokens, prompt_tokens, runs, prefill_tok_s, prefill_std, ttft_ms, decode_at_depth_tok_s, decode_std, followup_ttft_ms, peak_vram_mib, answer?, correct?}}.
+
+## src/cli/bench_suite.h (182 строки)
+
+Заголовок bench-сюитов. Неймспейс seppia::bench. Зависит от seppia/engine.h, text/chat.h, nlohmann/json.
+
+### Константы и типы
+- k_suite_version = "v3.3"; k_base_url = "https://huggingface.co/datasets/Francesco/llm-serving-bench/resolve/v3.3".
+- **WindowSpec** — {label (string), tokens (int)}.
+- **k_default_windows** — array<pair<sv, int>, 6>: {4K, 4096}, {8K, 8192}, {16K, 16384}, {32K, 32768}, {224K, 229376}, {512K, 512000}.
+- **SuiteMask** — {smoke, run_short, run_code, run_agent, run_long} (bool).
+- **ShortPrompt** — {id, category, prompt, max_tokens = 256}.
+- **AgentMessage** — {role, content}. **AgentSession** — {id, messages, max_tokens = 256}.
+- **LongItem** — {id, domain, question, choices (vector<pair<string,string>>), answer, context, max_tokens = 256}.
+- **SuiteData** — {short_prompts, code_prompts, agent_sessions, long_items}.
+- **RunConfig** — {temperature = 0.0, effort, limit = 0, max_tokens_override = 0, runs = 3, repeat_long = 1, windows}.
+- **ShortCategoryStats** — {category, prompt_count, decode_tok_s, avg_tokens_per_verify, ttft_median_ms, ttft_p90_ms, spec_rounds (long), spec_accepted_tokens (long)}.
+- **ShortResult** — {categories, total_prompts, decode_tok_s, avg_tokens_per_verify, ttft_median_ms, ttft_p90_ms, spec_rounds, spec_accepted_tokens}.
+- **AgentResult** — {session_count, turn_count, followup_count, decode_tok_s, avg_tokens_per_verify, first_ttft_median_ms, followup_ttft_median_ms, followup_reused_ratio, spec_rounds, spec_accepted_tokens}.
+- **LongWindowStats** — {label, target_tokens, fitted, status, prompt_tokens, runs, prefill_tok_s, prefill_std, ttft_ms, decode_at_depth_tok_s, decode_std, followup_ttft_ms, peak_vram_mib, answer, correct (optional<bool>)}.
+- **LongResult** — {windows}.
+- **SuiteReport** — {model_id, gpu_name, max_ctx_tokens, bench_dir (path), short_result/agent_result/long_result (optional)}.
+- **DownloadFn** = function<void(const string& url, const path& dst)>.
+
+### Объявления
+- cache_dir(explicit_dir = {}); ensure_suite(explicit_dir = {}, mask = {false,true,true,true,true}, downloader = {}); parse_suite(spec) → SuiteMask; parse_lengths(spec) → vector<WindowSpec>; load_suite(dir, mask = {false,true,true,true,true}) → SuiteData; long_prompt(item, budget_chars) → string; parse_answer(text) → string.
+- run_short(engine, fmt, prompts, cfg) → ShortResult; run_agent(engine, fmt, sessions, cfg) → AgentResult; run_long(engine, fmt, item, cfg) → LongResult.
+- median(values) → double; write_json(path, doc); print_report(report); report_json(report) → ordered_json.
+

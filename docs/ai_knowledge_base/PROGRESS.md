@@ -22,8 +22,8 @@
 - [x] src/cli/banner.cpp
 - [x] src/cli/banner.h
 - [x] src/cli/bench.cpp
-- [ ] src/cli/bench_suite.cpp
-- [ ] src/cli/bench_suite.h
+- [x] src/cli/bench_suite.cpp
+- [x] src/cli/bench_suite.h
 - [x] src/cli/commands.h
 - [ ] src/cli/doctor_core.cpp
 - [ ] src/cli/doctor.cpp
