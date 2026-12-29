@@ -489,7 +489,7 @@
 - [x] src/models/deepseek/vision_layout.h
 - [x] src/models/inkling2/arch.h
 - [x] src/models/inkling2/batch.cpp
-- [ ] src/models/inkling2/dspark/forward.cpp
+- [x] src/models/inkling2/dspark/forward.cpp
 - [ ] src/models/inkling2/dspark.h
 - [x] src/models/inkling2/dspark/load.cpp
 - [ ] src/models/inkling2/forward.cpp
