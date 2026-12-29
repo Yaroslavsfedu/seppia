@@ -2785,3 +2785,53 @@ Slot-сэмплирование и coupled-верификация для batched
 - **`sample_slots(logits_dev, bucket_slots, vocab, stride, slots_dev, sampling_dev, bitmasks_dev, bitmask_stride_words, out_tokens_dev, out_accepted_dev, out_errors_dev, ws, stream)`** — use_fast = vocab ≥ 65536 && bucket_slots ≥ 1; parts = min(k_fast_parts, max(1, 256/bucket_slots)); sample_slots_fast_kernel<<<(parts, bucket_slots), k_fast>>>; затем sample_slots_kernel<<<bucket_slots, k_block>>> с skip_1pass = use_fast.
 - **`verify_coupled(logits_dev, bucket_slots, total_rows, vocab, stride, slots_dev, sampling_dev, draft_tokens_dev, bitmasks_dev, bitmask_stride_words, out_tokens_dev, out_accepted_dev, out_errors_dev, ws, stream, slot_trees_dev, out_commits_dev)`** — проверки (total_rows ∈ 1..k_max_spec_verify_rows); row_tokens = wv.verify.target_argmax; row_errors = (uint8*)wv.verify.uniforms; verify_coupled_rows_kernel<<<total_rows, k_block>>>; verify_coupled_commit_kernel<false><<<1, 64>>>.
 
+## src/kernels/head/topk_lm_head.cu (1086 строк) — часть 1: q6_k top-k ядра
+
+Топ-топ-k логитов через квантованный q6_k unembedding (Q6_K блоки по 256) с PDL (programmatic dependent launch). `seppia::kernels::head`. Использует kernels/common/{pdl,topk,quant_blocks,numerics}, kernels/dense/{s8tc_tiles,weight_tile,weight_tile_dp4a}, kernels/common/l2.
+
+### Константы (из topk_lm_head.h)
+`k_topk_max_k = 32`; `k_topk_chunks = 32`; `k_q6k_topk_max_blocks = 512`; `k_q6k_topk_max_m = 64`.
+
+### Ядро квантизации входа
+- **`quantize_x_q8_1_topk_kernel<BlockMajor>(x, m, cols, nblocks, q8_qs, q8_d, zero_opaque)`** — `__launch_bounds__(128)`; grid = ceil(m·nblocks/4); warp = 32 lane по одному 32-элементному блоку x; idx = blockIdx·4 + warp; mi = idx/nblocks, b = idx%nblocks; pdl_wait_fenced; xf = bf16→f32; amax = warp_reduce_max(|x|); valid_quant_amax; quant_scale_pair(amax, 127, d, inv_d); q = clamp(round(xf·inv_d), ±127); упаковка 4 lane → int32 (shfl_xor 1/2); pdl_launch_dependents; lane & 3 == 0 → запись q8_qs (BlockMajor: [b·2 + half][mi]·4 + word; иначе [idx]·8 + lane>>2); lane 0 → q8_d[idx] = d.
+
+### q6k_topk ядра (row_major путь)
+- **`q6k_topk_write_stage<M, Threads>(sm_vals, sm_ids, top_k, tid, stage_vals, stage_ids, chunk_offset, total_chunks)`** — запись per-CTA top-k в stage: out_idx = (pm·n_blocks + blk)·top_k + pk.
+- **`q6k_topk_ballot_insert<M, RedStride>(red_row, sm_vals, sm_ids, sm_kth_val, sm_kth_id, sum, r0, valid_vocab, top_k, tid, lane)`** — pm = tid >> 4; pr = tid & 15; v = bf16round(sum); pass = topk_better(v, r0+pr, kth); ballot; lane 0 (pr == 0): обход установленных бит (mm = warp_mask half по lane 0/1), insert_topk_smem, обновление kth.
+- **`q6k_topk_kernel<M, Evict>`** — `__launch_bounds__(256, 2)`; warp-по-строке: sm_vals/sm_ids[k_warps = 8][M][k_topk_max_k]; инициализация −INFINITY/0x7FFFFFFF; pdl_wait_fenced; grid-stride по строкам (row = blockIdx·8 + warp, шаг grid·8): row_map → phys_row; по 256-чанкам (nchunks = cols >> 8): dense::load_q6k_raw_warp (u0/u1/odd), shfl-сдвиги для выравнивания байтов (odd → byte_perm 0x5432), d = quant_f16_to_f32(scale), извлечение 6-битных квантов q_lo/q_hi (q6_sub32_u32), scale-байты sc_lo/sc_hi → ds_lo/ds_hi; dp4a против q8_qs (pdl_ldg_dep_i32) → acc[mi] = fmaf(ds·xd, dp, acc); warp_reduce_sum → bf16round → lane 0: topk_better → insert_topk_smem; финал: tid < M сливает варпы в sm_vals[0]; pdl_launch_dependents; q6k_topk_write_stage<M, 256>.
+- **`q6k_topk_mma_kernel<M, Evict>`** — `__launch_bounds__(128, M == 7 ? 7 : 8)`; MMA-путь: TileSmem union {uint32 w[16][68]; float ds[16][17]; float red[4][M][17]} (stride 68 избегает bank-conflicts); rg = lane >> 2; t = lane & 3; tile по 16 строк (k_tile_rows); по чанкам: unpack_q6k_to_smem в smem; mma_m16n8k32_s8(d_int, {qa, qb, 0, 0}, bx, 0) против q8_qs; acc[0..3] = fmaf(ds·xd, d_int); редукция sm.red по 4 варпам; q6k_topk_ballot_insert; pdl_launch_dependents; write_stage<M, 128>.
+- **`q6k_topk_mma_cpasync_kernel<M, ChunksPerStep, Gather, Evict>`** — `__launch_bounds__(Chunks·128, Chunks == 2 ? 4 : 8)`; cp.async-путь: double-buffer raw[2][16][k_stride] (k_stride = k_u4_row + 1, k_u4_row = (k_step_bytes + 14 + 15)/16); issue_stage: cp_async16_slice на строки a/b (row_a/r_b по tid), Gather → row_map; pipeline: issue(step+1) + cp_async_wait<1>/<0>; dense::mma_q6k_smem_block<M>(pa, pb, half, q, rg, t, nblocks, blk_base, q8_qs, load_xd, acc); mma_cpasync_reduce_row<M, k_warps>; ballot_insert; write_stage с chunk_offset/total_chunks.
+
+### s8tc hot-tail ядро
+- **`s8tc_q6k_hot_tail_topk_kernel<M>`** — `__launch_bounds__(256, 3)`; для layout s8tc_16x32 (плитки S8tcTileQ6_K): smem sm_qs[64][M][9] + sm_d[64][M] (nblocks ≤ 64 → smem-кэш x); по строкам (row = blockIdx·8 + warp): tile_idx = phys >> 4; r_in_tile = phys & 15; gid = r_in_tile & 7; is_hi_row = r_in_tile >> 3; t_lane = gid·4 + gth; по 8-блочным группам: ql/qh/sc из плиток; w_lo/w_hi = vsub4((ql & 0x0F..) | ((qh << 4/2) & 0x30..), 0x20..); dp4a(w_lo, x_lo) + dp4a(w_hi, x_hi); acc[m] = fmaf(xd, fmaf(sc.x, d_lo, sc.y·d_hi), acc); warp-редукция shfl_xor 16..1 → lane 0 insert_topk_smem; слияние варпов (tid < M); stage-запись.
+
+### topk_stage1/stage2 (float logits путь)
+- **`warp_topk_insert_ballot(pass, v, id, lane, top_k, warp_vals, warp_ids, cand_vals, cand_ids, kth_val, kth_id)`** — ballot; pass → cand_vals/ids[lane]; lane 0: обход бит → insert_topk_smem; kth = warp_vals[top_k−1].
+- **`topk_stage1_kernel`** — `__launch_bounds__(256)`; grid (k_topk_chunks = 32, rows); chunk_len = ceil(valid_vocab/32); 8 варпов × 32 lane по окну [begin, end): pass = topk_better(v, idx, kth) → warp_topk_insert_ballot; слияние варпов warp 0; pdl_launch_dependents; tid < top_k → stage_vals/ids[(row·32 + chunk)·top_k + tid].
+- **`topk_stage2_kernel`** — `__launch_bounds__(512)`; grid = rows; static_assert(k_topk_max_k == 32); 16 варпов × 32 lane по total = num_chunks·top_k: pass → warp_bitonic_sort32_asc кандидатов → слияние с текущим топ-32 (warp_bitonic_merge32_desc); sm_vals/sm_ids[16][32]; иерархическое слияние warп (step 8..1: warp < step партнёр warp + step, mirror 31 − lane, merge32_desc, оставить top_k); pdl_launch_dependents; tid < top_k: v = sm_vals·output_multiplier; pre_softcap > 0 → v = pre_softcap·tanhf(v/pre_softcap); tok_id: 0x7FFFFFFF/< 0 → 0; row_map → ld_ro_weight_i32; cand_ids_out/unary_logits_out.
+
+### Хост-функции
+- **`launch_q6k_topk_cpasync_g<MM, Chunks, Gather>(...)`** — static carveout 100%; pdl_launch(q6k_topk_mma_cpasync_kernel<MM, Chunks, Gather, Evict::first>, grid, Chunks·128).
+- **`launch_q6k_topk_cpasync<MM, Chunks>(...)`** — row_map ? Gather = true : false.
+- **`prewarm_topk_m<MM>()`** — cudaFuncSetAttribute carveout 100 для s8tc_q6k_hot_tail_topk_kernel<MM> и (MM ≥ 2) cpasync-вариантов.
+- **`supports_q6k_lm_head_topk(w, m, top_k)`** — 1 ≤ m ≤ k_q6k_topk_max_m; 1 ≤ top_k ≤ k_topk_max_k; format == q6_k; layout row_major или s8tc_16x32; rows > 0; cols > 0; cols % 256 == 0; data == null || 4-выравнен.
+- **`prewarm_topk_attributes()`** — std::call_once: prewarm_topk_m<1..8>.
+- **`q6k_lm_head_topk(x_bf16, m, k, w, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream)`** — проверки (null, shape/format); nblocks = k >> 5; quantize_x_q8_1_topk_kernel<false><<<(m·nblocks + 3)/4, 128>>>; n_blocks = q6k_topk_blocks(valid_vocab); по m_off += 8 (chunk = min(8, m − m_off)): s8tc → s8tc_q6k_hot_tail_topk_kernel<chunk> (carveout 100); k_m ≥ 2 → aligned16 ? cpasync<chunk, 1> : q6k_topk_mma_kernel<chunk>; иначе q6k_topk_kernel<chunk, Evict::first>.
+- **`topk_merge(stage_vals, stage_ids, rows, num_chunks, top_k, output_multiplier, pre_softcap, cand_ids_out, unary_logits_out, stream, row_map)`** — проверки; pdl_launch(topk_stage2_kernel, (rows), 512).
+- **`topk_candidates(logits, rows, valid_vocab, row_stride, top_k, output_multiplier, pre_softcap, stage_vals, stage_ids, cand_ids_out, unary_logits_out, stream, row_map)`** — проверки (valid_vocab ≥ top_k; stride ≥ valid_vocab); topk_stage1_kernel<<<(32, rows), 256>>>; topk_merge(..., k_topk_chunks, ...).
+
+## src/kernels/head/topk_lm_head.h (38 строк)
+
+Публичный API top-k логитов (q6_k-путь и float-logits путь). `seppia::kernels::head`. Зависит от seppia/{types,weights}.h.
+
+### Константы
+`k_topk_max_k = 32`; `k_topk_chunks = 32`; `k_q6k_topk_max_blocks = 512`; `k_q6k_topk_max_m = 64`.
+
+### Функции
+- **`q6k_topk_blocks(valid_vocab)`** — valid_vocab ≤ 0 → 0; tiles = ceil(valid_vocab/8); min(tiles, 512).
+- **`supports_q6k_lm_head_topk(w, m, top_k)`** — (реализация в .cu, см. выше).
+- **`prewarm_topk_attributes()`** — однократная настройка carveout.
+- **`q6k_lm_head_topk(x_bf16, m, k, w, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream)`**.
+- **`topk_merge(stage_vals, stage_ids, rows, num_chunks, top_k, output_multiplier, pre_softcap, cand_ids_out, unary_logits_out, stream, row_map = null)`**.
+- **`topk_candidates(logits, rows, valid_vocab, row_stride, top_k, output_multiplier, pre_softcap, stage_vals, stage_ids, cand_ids_out, unary_logits_out, stream, row_map = null)`**.
+

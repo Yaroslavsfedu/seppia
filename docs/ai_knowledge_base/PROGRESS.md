@@ -285,8 +285,8 @@
 - [x] src/kernels/head/radix.cu
 - [x] src/kernels/head/select.cu
 - [x] src/kernels/head/slots.cu
-- [ ] src/kernels/head/topk_lm_head.cu
-- [ ] src/kernels/head/topk_lm_head.h
+- [x] src/kernels/head/topk_lm_head.cu
+- [x] src/kernels/head/topk_lm_head.h
 - [x] src/kernels/moe/cache.cu
 - [x] src/kernels/moe/cache.h
 - [x] src/kernels/moe/common.cuh
