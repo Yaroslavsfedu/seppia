@@ -518,7 +518,7 @@
 - [x] src/models/inkling2/prompt.cpp
 - [x] src/models/inkling2/prompt.h
 - [ ] src/models/inkling2/spec.cpp
-- [ ] src/models/inkling2/state.cpp
+- [x] src/models/inkling2/state.cpp
 - [x] src/models/inkling2/vision.cpp
 - [x] src/models/inkling2/vision.h
 - [x] src/models/inkling2/vision_layout.h
