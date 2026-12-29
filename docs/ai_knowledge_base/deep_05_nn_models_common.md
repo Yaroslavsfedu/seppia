@@ -1208,3 +1208,93 @@ Footprint-модели и probe-логика чекпоинтов. `seppia::mode
 - **`WordTableConfig`** — {reload_tied_head; native_host_only; host_table fn; fold_policy ProjectionConfig}.
 - **`probe_standard_footprint<SelectLayout = StackedLayout, OpenAdapters = nullptr>(in, schema = {}, bundle_out = null, select = {}, tables = {}, open_adapters = {}) → gpu::ModelFootprint`** — fp.num_layers; MLA/GQA fill (fp8); hidden/vocab/prefill_chunk; decode_scratch = max(64 MiB, hidden·16384) + q8_workspace; prefill = max(128 MiB, chunk·hidden·32); max_prefill_chunk_tokens; aux_pinned_ram = 64 MiB; bytes_per_slot_state = 16 MiB; extras (+ ple_path override); model_path пуст → CHECK loras; embed/lm_head = vocab·hidden·2; pruned_unembed (use_pruned_unembed); external drafter probe; drafter.unembed = {vocab, hidden}; return; иначе Bundle(model_path, extras, allow_override = ple); loras → OpenAdapters (nullptr → invalid_argument); measure-лямбда (folded_linear ? folded_layout : select; lora_stage_bytes = max); по тензорам: input_scale → skip; host_table → aux_mmap_bytes (+ tables.host_table); vision → skip; drafter/embedded-MTP → drafter.alloc; embed/head → host-scalar skip; DenseTensor; measure; selected (payload: embed_source; .trellis → exl3_dense_layout; u8 nvfp4 probe → format/cols); planes.bind; MoE experts (cfg.experts > 0 && marker): layer index (+ safetensors_sublayer_to_layer); bytes; planes (nvfp4_ggml → codes/scales + global; иначе plane); aux-meta → infer_moe_expert_format + supports_cpu_miss_compute_format; has_moe_weight_tensor/all_moe_cpu_miss_supported; dense → measure.bind(dense); has_gguf_quant_dense |= can_repack; embed_bytes/head_bytes; factors (lora::factor_layout); static_dense_bytes = dense + resident; lora_stage; tables.host_table; native_host_only → host_embedding_layout; tied head (reload_tied_head && !exl3 → measure tied; иначе lm_head = embed && !reload → embed = 0); pruned_unembed; drafter (exl3 head → strips mode; external path → probe; иначе profile.drafter не none/suffix/dflash2 → WorkingSet{drafter.used} + native_drafter); tap_count; unembed = selected_head (rows/cols fallback); MoE layers (align_up(bytes, k_align); slab = ceil_div(payload, experts); plane % experts → invalid_argument; LayerExpertFootprint); supports_cpu_miss_compute; measure_hybrid_stage_bytes; bundle_out move; return fp.
 
+## src/models/common/graph.h (61 строк)
+
+CUDA-graph операции и алиасы кэшей. `seppia::model`. Зависит от cuda/{probe,check,graph}, models/common/graph_host.h.
+
+- **`struct CudaGraphOps`** — статические утилиты:
+  - **`with_prepare_budget(floor_bytes, body)`** (template) — cudaGetDevice; ledger; Budget{device, floor}; refresh + verify; body().
+  - **`release_and_trim(stream, destroy_handles)`** (template, noexcept) — cuda::release_graphs_and_trim.
+  - **`capture_unsupported_reason(error) → const char*`** (noexcept) — dynamic_cast<const cuda::Error*>; коды capture-ошибок (StreamCaptureUnsupported/Invalidated/Merge/Unmatched/Unjoined/Isolation/Implicit) → cudaGetErrorName (иначе nullptr; cudaGetLastError).
+- Алиасы: **`GraphCacheEntry<Key, Payload = monostate>`** = BasicGraphCacheEntry<Key, Payload, cuda::Graph>; **`GraphCache<Key, Payload, MaxEntries = k_max_graph_entries>`** = BasicGraphCache<..., cuda::Graph, CudaGraphOps, false>; **`StepGraphCache<Payload, MaxEntries>`** = BasicGraphCache<StepKey, Payload, MaxEntries, cuda::Graph, CudaGraphOps, true>.
+
+## src/models/common/graph_host.h (333 строки)
+
+Host-кэш CUDA-графиков (LRU + required). `seppia::model`. Зависит от mem/admission, core/{checked,perf}, seppia/types.
+
+### Константы/типы
+- **`k_max_graph_entries = 4`**.
+- **`enum class StepHeadKind : uint8`** — dense_logits = 0; pruned_argmax = 1; pruned_topk = 2.
+- **`enum class StepKind : uint8`** — linear_decode = 0; wide_verify = 1; batch_verify = 2; solo_verify_only = 3; solo_drafter_mega = 4.
+- **`StepKey`** (trivially copyable, не polymorphic) — {uint16 bucket_rows/bucket_slots; uint8 head_kind/step_kind/kv_format/flags; uint32 kv_generation; int32 device_index; uint64 active_lora_hash/edit_plan_hash/family_bits}; operator== default.
+- **`concept StepKeyLike<K>`** — trivially copyable, не polymorphic, все поля StepKey + сравнение.
+- **`enum class GraphReplay : uint8`** — hit; captured; fallback; executed_uncached.
+- **`GraphCaptureResult`** — {GraphReplay status = fallback; const char* error}.
+- **`record_graph_result(stats, r, fallback_reason = "capture_fallback")`** — fallback → record_off(error ?: reason, true); executed_uncached → record_off(error ?: "vram_pressure", true); captured → record_capture; record_replay.
+
+### BasicGraphCacheEntry / BasicGraphCache
+- **`BasicGraphCacheEntry<Key, Payload, GraphHandle>`** — {key; payload; graph; last_use; is_required; direct_experts}.
+- **`BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey = false>`** — static_assert MaxEntries > 0; EnforceStepKey → StepKeyLike; entries nothrow-move. Поля: entries (reserve MaxEntries); direct_experts; preparing; clock_; sealed_. Методы:
+  - ctor/dtor (dtor → release_all_noexcept); копирование deleted.
+  - **`seal()/is_sealed()`**.
+  - **`prepare(floor_bytes, dispatch)`** — preparing → logic_error("recursive graph preparation"); Ops::with_prepare_budget(floor, Restore + dispatch).
+  - **`contains(key)`** — any_of(direct_experts == && key ==).
+  - **`trim_where(pred, stream)`** — есть совпадения → Ops::release_and_trim(destroy_handles по pred) + erase_if.
+  - **`bind_experts(direct, stream, trim_inactive = false)`** — direct_experts = direct; trim_inactive → trim_where(инcompatible).
+  - **`clear(stream)`** — release_and_trim + clear + clock_ = 0 + sealed_ = false.
+  - **`find(key) → Entry*`**; **`prepared(key)`** — find && is_required && has_replayed.
+  - **`touch(entry)`** — is_required → return; preparing → is_required = true; иначе last_use = ++clock_.
+  - **`vacancy() → Entry*`** — размер < MaxEntries → null; иначе LRU-victim (не is_required, минимальный last_use); нет → throw Exhausted(graph_keys, "required graph keys exceed cache capacity").
+  - приватно **`release_all_noexcept()`** — reset + clear + clock_ = 0.
+
+### Функции
+- **`prepare_graph<mode = prepare, ...>(cache, key, stream, run_capture, make_payload = null, out_entry = null) → GraphCaptureResult`** — prepare-режим: find → hit (не has_replayed → launch; is_required = true; {hit, null}); replay-режим: sealed && !preparing → note "graph_live_capture_blocked" + {fallback, "graph_cache_sealed"}; slot = vacancy(); next{key, graph, is_required = mode != replay, direct_experts}; try capture + payload + instantiate + (replay && !preparing → record_live_graph_inst) + launch; catch Exhausted: prepare → throw; replay: preparing → throw; иначе release_and_trim(destroy); reason = graph_keys ? "graph_cache_full" : "vram_pressure"; already_executed → note "graph_uncached_pressure" + {executed_uncached, reason} : {fallback, reason}; catch std::exception: prepare → throw; replay: preparing || capture_err null → throw; reset + {fallback, capture_err}; touch; slot → note "step_graph_lru_evict" + release_and_trim(slot) + move; иначе emplace_back; {captured, null}.
+- **`capture_or_replay<...>(cache, key, stream, run_capture, make_payload = null, out_entry = null)`** — find → launch + touch + {hit}; иначе prepare_graph<replay>.
+- **`replay_or_emit<...>(cache, key, stream, metric, fallback_note_tag, fallback_reason, emit_body)`** — capture_or_replay(emit_body); fallback → note(tag, reason) + emit_body(); record_graph_result; return.
+
+## src/models/common/head_policy.h (54 строки)
+
+Выбор пути LM-головы. `seppia::models`. Зависит от kernels/head/pruned_unembed.h.
+
+- **`enum class HeadPath : uint8`** — dense_logits = 0; pruned_argmax; pruned_topk; s8tc_q6k_topk; exl3_gemv_topk; gemv_topk.
+- **`HeadQuery`** — {m = 1; top_k = 0; pruned_max_m = pruned::k_max_rows; pruned_max_k = pruned::k_max_top_k; has_pruned/has_s8tc_q6k/has_exl3_topk/has_gemv_topk = false}.
+- **`select_head_path(q) → HeadPath`** (constexpr) — m/top_k ≤ 0 → dense_logits; pruned_ok = has_pruned && m ≤ pruned_max_m && top_k ≤ pruned_max_k; top_k == 1 → pruned_ok ? pruned_argmax : s8tc_q6k ? s8tc_q6k_topk : exl3 ? exl3_gemv_topk : gemv ? gemv_topk : dense_logits; иначе: has_s8tc_q6k && m > 1 → s8tc_q6k_topk; pruned_ok → pruned_topk; s8tc → s8tc_q6k_topk; exl3 → exl3_gemv_topk; gemv → gemv_topk; dense_logits.
+- **`supports_graphed_tree_verify(q, has_dense_logits) → bool`** (constexpr) — m ≤ 0 → false; has_dense_logits → true; select_head_path != dense_logits.
+
+## src/models/common/hybrid.h (186 строк)
+
+Объявления hybrid-операций (kernel-лаунчеры). `seppia::models::hybrid_ops`. Зависит от kernels/common/{slot_input,tree_spec}, kernels/head/head.h, seppia/{kv,model_config}.
+
+- Константы: **`k_max_decode_m = 8`**; **`k_max_ple_ngram = 4`**.
+- **`QsaDirectKvStore`** (trivially copyable, не polymorphic) — {void* k_cache/v_cache/aux_cache; kv::Format kv_fmt = bf16; int64 kv_pos0; const int64* kv_pos_dev; const int32* block_tables; int max_pages_per_slot; int64 k/v/aux_page_stride_bytes}.
+- **`SoloStepArgs`** (trivially copyable) — {int64 verify_pos[2]; int64 commit_pos0; uint64 rng_seed/rng_counter; float temperature/top_p/min_p/softcap; int32 ple_prev[4]; int32 ple_prev_count; int32 top_k}.
+- **`SoloStepOut`** (trivially copyable) — {head::AcceptResult accept; int32 emitted[8]}.
+- Объявления функций (все bool/void, cudaStream_t):
+  - `grouped_rms_norm_bf16(x, w float*, out, tokens, groups, group_dim, eps, stream, q8_qs = null, q8_ds = null) → bool`.
+  - `hc_post_combine(hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir = null) → bool`.
+  - `hc_post_combine_moe_slots(hc_state, moe_slots_f32, slot_idx, top_k, experts, shared_out, shared_gate_logit, inject_w, next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir = null) → bool`.
+  - `q_extract_rmsnorm(qg, q_norm_w, q_out, tokens, q_heads, head_dim, eps, stream)`.
+  - `split_cols_bf16(src, dst_a, dst_b, tokens, cols_a, cols_b, stream)`.
+  - `split_qkv_bf16(src, dst_q, dst_k, dst_v, tokens, cols_q, cols_k, cols_v, stream)`.
+  - `qsa_qkv_prep_bf16(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out, k_out, v_out, tokens, q_heads, kv_heads, head_dim, rotary_dim, eps, rope_theta, pos0, pos_dev, apply_rope, stream, tree_depth_dev = null, kv_store = null, q_scale = 1.0f, rope_kind = neox, q_head_stride = 0)`.
+  - `qsa_qkv_prep_slots_bf16(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out, k_out, v_out, slots_dev, bucket_slots, max_rows, q_heads, kv_heads, head_dim, rotary_dim, eps, rope_theta, apply_rope, stream, kv_store = null, slot_trees_dev = null, slot_rope_deltas_dev = null, q_scale = 1.0f, rope_kind = neox, q_head_stride = 0)`.
+  - `gdn_compute_gates_strided(ba, ba_row_stride, a_log, dt_bias, tokens, v_heads, g_out, beta_out, stream, a_is_neg_exp = false)`.
+  - `scale_bf16_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols, stream)`.
+  - `select_row_bf16(src, row_idx, cols, dst, stream)`.
+  - `select_last_row_bf16(src, active_rows_dev, max_rows, cols, dst, stream)`.
+  - `compact_rows_u16(buf, row_elems, commit_dev, stream)`.
+  - `compact_batch_rows_u16(bufs_dev, num_bufs, row_elems, commit_dev, stream)`.
+  - `apply_imrope_neox_bf16(q, k, mrope_thw, tokens, q_heads, kv_heads, head_dim, rotary_dim, rope_theta, stream)`.
+  - `mtp_concat_eh_bf16(e_norm, h_norm, out, tokens, hidden, hc_count, stream)`.
+  - `mtp_gather_slot_hc(pool, slot_ids_dev, exec_slots, hc_dim, out, stream)`.
+  - `mtp_gather_step_tokens(draft_tokens_mat, exec_slots, stride, src_step, out_step_toks, stream)`.
+  - `mtp_scatter_draft_step_tokens(step_toks, exec_slots, stride, dst_step, draft_tokens_mat, stream)`.
+  - `mtp_sample_batch_step_tokens(cand_ids, cand_logits, exec_slots, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, stride, draft_tokens_mat, stream)`.
+  - `copy_strided_bf16(src, src_row_stride, dst, dst_row_stride, rows, cols, stream)`.
+  - `zero_inactive_rows_bf16(rows_bf16, slots_dev, bucket_slots, batch_rows, cols, stream)`.
+  - `mask_inactive_router_rows(top_idx, top_wts, tokens, top_k, active_rows_dev, stream)`.
+  - `patch_batch_draft_tokens(batch_tokens, sampler_draft_tokens, slots_dev, bucket_slots, src_tokens_ptr_dev, src_stride_dev, src_slot_idx_dev, max_rows, stream)`.
+  - `patch_batch_tree_specs(batch_tokens, dst_trees_dev, slots_dev, bucket_slots, src_trees_ptr_dev, src_slot_idx_dev, max_rows, stream)`.
+  - `apply_solo_step_args(args_dev, dev_pos, dev_ple_prev, ple_prev_cap, stream)`.
+  - `verify_accept_tree_topk_dev(topk_ids, topk_vals, top_k, tree_spec_dev, args_dev, accept_out, commit_out, emitted_out, stream)`.
+

@@ -381,10 +381,10 @@
 - [x] src/models/common/expert_tier_plan.h
 - [x] src/models/common/footprint.cpp
 - [x] src/models/common/footprint.h
-- [ ] src/models/common/graph.h
-- [ ] src/models/common/graph_host.h
-- [ ] src/models/common/head_policy.h
-- [ ] src/models/common/hybrid.h
+- [x] src/models/common/graph.h
+- [x] src/models/common/graph_host.h
+- [x] src/models/common/head_policy.h
+- [x] src/models/common/hybrid.h
 - [ ] src/models/common/hybrid/kernels/device.cuh
 - [ ] src/models/common/hybrid/kernels/ops.cu
 - [ ] src/models/common/kv_lifecycle.cpp
