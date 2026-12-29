@@ -2463,3 +2463,106 @@ k_validate_batch_slots = 4; k_validate_batch_verify_rows = 20.
   - По b: b < slot_errors.size() && slot_errors[b] != none → runtime_error "slot error during batch verify". cur = slot_step[b]. max_valid_row = (round == 0 && rounds > 1 && decode_len ≥ 2 && decode_len ≤ rows_per_slot) ? decode_len−1 : rows_per_slot. По r < max_valid_row: step_idx = cur + r; step_idx ≥ decode_len → break. host_row(vocab); row_off = (b·rows_per_slot + r)·logits_row_stride_elems; copy_logits_to_host(logits_dev + row_off, host_row). out.push_back(BatchVerifyRow{b, round, step_idx, move(host_row)}).
     - accepted = (b < slot_accepted_tokens.size() && slot_accepted_tokens[b] > 0) ? slot_accepted_tokens[b] : 1. slot_step[b] += accepted.
 - return out.
+
+## src/image/image.h (98 строк)
+
+`#pragma once`. Неймспейс seppia::image. Зависит от seppia/engine.h, STL.
+
+### Константы
+- k_tile_px = 40; k_max_tokens = 10609.
+
+### Структуры
+- **Limits** — {max_tokens = 4096; max_side_px = 16384; max_pixels = int64(1) << 25; max_decoded_bytes = 192 MiB; tile_px = k_tile_px; grid: GridSpec{}}.
+- **Error : std::runtime_error** — конструкторы наследуются.
+- **Image** — {width_px = 0; height_px = 0; source_width_px = 0; source_height_px = 0; tile_px = k_tile_px; grid: GridSpec{}; vector<uint8> rgb; uint64 hash = 0}.
+  - dims() [[nodiscard]] noexcept → GridDims: g = grid; g.tile_px = tile_px; g.dims(height_px, width_px).
+  - rows()/cols()/tokens() → dims().rows/cols/tokens.
+
+### Функции
+- **tokens(height_px, width_px, tile_px = k_tile_px) → int** [[nodiscard]] inline noexcept — GridSpec{.tile_px}.tokens(h, w).
+- **tokens(height_px, width_px, const GridSpec&) → int** [[nodiscard]] inline noexcept — grid.tokens(h, w).
+- **fit(height_px, width_px, max_tokens, tile_px = k_tile_px) → pair<int,int>** [[nodiscard]]; **fit(h, w, const GridSpec&)**.
+- **decode_base64(string_view text) → string** [[nodiscard]].
+- **decode(bytes, limits = {}) → Image** [[nodiscard]].
+- **decode_data_uri(uri, limits = {}) → Image** [[nodiscard]].
+- **reduce(rgb, height_px, width_px, out_height_px, out_width_px) → vector<uint8>** [[nodiscard]].
+- **resize_bicubic_opencv(rgb, h, w, out_h, out_w) → vector<float>** [[nodiscard]].
+- **hash_pixels(width_px, height_px, rgb) → uint64** [[nodiscard]] noexcept.
+- **token_id(hash, index) → int32** [[nodiscard]] noexcept.
+- **exif_orientation(bytes) → int** [[nodiscard]] noexcept.
+
+### class DecodeScope
+- explicit DecodeScope(size_t limit_bytes) noexcept; ~DecodeScope() noexcept; copy deleted.
+- exceeded() const noexcept → bool.
+- Приватно: prev_limit_bytes_ = 0; prev_live_bytes_ = 0; prev_exceeded_ = false.
+
+## src/image/image.cpp (532 строки)
+
+Декодирование изображений (WebP/PNG/JPEG/GIF/BMP), EXIF-ориентация, fit/reduce, base64, хеш пикселей. Неймспейс seppia::image. Зависит от core/{math,parse}.h, stb/stb_image.h, webp/{decode,demux}.h.
+
+### Анонимный неймспейс
+- k_hash_version = 1; k_hash_gamma = 0x9E3779B97F4A7C15.
+- **checked_tokens(grid, h, w)** — count = grid.tokens(h, w); ≤ 0 → Error "image has invalid token grid"; return count.
+- **check_dimensions(w, h, raw_channels, limits, is_16bit = false)** — w < 1 || h < 1 → Error "image has no pixels". pixels = w·h (int64). w > max_side_px || h > max_side_px || pixels > max_pixels → Error "...too large...". raw_bpp = clamp(channels, 1, 4)·(is_16bit ? 2 : 1); bytes_per_pixel = raw_bpp + 3. max_decoded_bytes > 0 && pixels > max_decoded_bytes / bytes_per_pixel → Error "...exceeds decoded memory limit...".
+- **is_webp(bytes)** — size ≥ 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data+8, "WEBP", 4) == 0.
+- **is_png(bytes)** — size ≥ 8 && сигнатура 89 50 4E 47 0D 0A 1A 0A.
+- **read_be32(p)** / **read_le32(p)** — сборка uint32 из 4 байт (big/little endian).
+- **parse_tiff_exif_orientation(tiff)** — size < 8 → 1. le = (t[0] == 'I' && t[1] == 'I'); не le && не (M M) → 1. r16/r32 лямбды (le-зависимый порядок байт). ifd = r16(2) == 0x002A ? r32(4) : 0. ifd < 8 || ifd + 2 > tlen → 1. По записям IFD (n = r16(ifd), шаг 12 байт): r16(e) == 0x0112 (Orientation) && r16(e+2) == 3 (SHORT) && r32(e+4) == 1 (count) → r16(e+8) ∈ [1, 8] ? оно : 1. Иначе 1.
+- **parse_jpeg_exif_orientation(bytes)** — size < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 → 1. pos = 2: bytes[pos] != 0xFF → 1; пропуск 0xFF; m = bytes[pos++]. m == 0xD9 || 0xDA → 1. (m ∈ [0xD0, 0xD8]) || m == 0x01 → continue (без длины). pos + 2 > size → 1. len = BE16. len < 2 || pos + len > size → 1. m == 0xE1 && len ≥ 16 && memcmp(pos+2, "Exif\0\0", 6) == 0 → parse_tiff_exif_orientation(subspan(pos+8, len−8)). Иначе pos += len. Конец → 1.
+- **prescan_png_is_16bit(bytes, limits)** — !is_png → false. pos = 8; total_idat_bytes = 0; max_idat_bytes = max_decoded_bytes > 0 ? max(max_decoded_bytes, 16 MiB) : 192 MiB. Пока pos + 12 ≤ size: len = read_be32; len > 0x7FFFFFFF || len > size − pos − 12 → Error "PNG image has malformed or truncated chunk". type = pos+4. "IHDR" && len ≥ 13 → is_16bit = payload[8] == 16. "IDAT" → len > max_idat || total > max_idat − len → Error "PNG image compressed data exceeds decoded memory limit"; total += len. "IEND" → break. pos += 12 + len. return is_16bit.
+- **parse_webp_exif_orientation(bytes)** — !is_webp → 1. pos = 12: fourcc = pos; len = read_le32(pos+4); len > size − pos − 8 → 1. "EXIF" → payload = subspan(pos+8, len); payload.size() ≥ 6 && "Exif\0\0" → payload = subspan(6); return parse_tiff_exif_orientation(payload). advance = 8 + len + (len & 1); advance > size − pos → 1; pos += advance. Конец → 1.
+- **parse_png_exif_orientation(bytes)** — !is_png → 1. pos = 8: len = read_be32; len > 0x7FFFFFFF || len > size − pos − 12 → 1. "eXIf" → parse_tiff_exif_orientation(subspan(pos+8, len)). "IEND" → break. pos += 12 + len. Конец → 1.
+- **apply_exif_orientation(rgb, width, height, orient)** — orient ≤ 1 || > 8 → return. k_map[9] = {{0,2},{0,2},{1,2},{1,3},{0,3},{2,0},{3,0},{3,1},{2,1}} (индексы [ix, iy] для ориентации 0..8; индекс orient). dw = orient ≥ 5 ? h : w; dh = orient ≥ 5 ? w : h. out(rgb.size()). По (y, x): c[4] = {x, w−1−x, y, h−1−y}; memcpy(out + (c[iy]·dw + c[ix])·3, rgb + (y·w + x)·3, 3). rgb = move(out); width = dw; height = dh.
+- **composite_to_rgb(src, w, h, channels, rgb, alpha_bg)** — white_bg = (alpha_bg == white). channels == 3 → memcpy(dst, src, rgb.size()). channels == 1 → по пикселю: dst = {g, g, g}. channels == 2 (YG) → по (y, x): a = src[1]; bg = white ? 255 : (((y>>3) + (x>>3)) & 1) == 0 ? 204 : 153; v = (src[0]·a + bg·(255−a) + 127) / 255; dst = {v, v, v}. Иначе (4 = RGBA) → a = src[3]; bg так же; bg_term = bg·(255−a) + 127; dst[k] = (src[k]·a + bg_term) / 255 для k = 0..2.
+- **decode_webp_to_rgb(bytes, limits, width_out, height_out, rgb)** — WebPGetFeatures != VP8_STATUS_OK → Error "image is not a valid WebP file". raw_channels = (has_animation || has_alpha) ? 4 : 3. check_dimensions. rgb.resize(w·h·3).
+  - has_animation: WebPAnimDecoderOptionsInit (fail → Error "WebP image could not be decoded"); color_mode = MODE_RGBA; use_threads = 0. WebPAnimDecoderNew + unique_ptr deleter. WebPAnimDecoderGetNext → !decoder || fail → Error. has_alpha → composite_to_rgb(canvas, w, h, 4, ...); иначе по пикселю dst = {canvas[i·4], [+1], [+2]}. return.
+  - Иначе: pixels = has_alpha ? WebPDecodeRGBA : WebPDecodeRGB. !pixels → Error. unique_ptr guard WebPFree. decoded_w != width_out || decoded_h != height_out → Error. composite_to_rgb(pixels, w, h, has_alpha ? 4 : 3, ...).
+- **decode_stb_to_rgb(bytes, limits, is_16bit, width_out, height_out, rgb)** — BMP top-down fix: size ≥ 26 && "BM": rd32(22) = bi_h (int32); rd32(14) ≥ 40 && bi_h < 0: bi_h == INT32_MIN → Error "image has invalid BMP height"; pos_h = −bi_h (через int64); bmp_copy = bytes; bytes[22..25] = pos_h LE; bytes = bmp_copy; flip_top_down_bmp = true.
+  - length = int(bytes.size()). base_budget = max_decoded_bytes > 0 ? оно : 192 MiB. stbi_budget = base_budget + 512 KiB (с защитой от overflow). DecodeScope decode_scope(stbi_budget).
+  - !stbi_info_from_memory → decode_scope.exceeded() ? Error "image exceeds decoded memory limit of N bytes" : Error "image is not a supported PNG, JPEG, WebP, GIF or BMP file".
+  - check_dimensions(w, h, channels, limits, is_16bit). pixels = stbi_load_from_memory(..., 0). !pixels → exceeded ? budget-Error : Error "image could not be decoded" + stbi_failure_reason(). unique_ptr guard stbi_image_free.
+  - channels < 1 || > 4 → Error "image has an unsupported number of channels". check_dimensions ещё раз.
+  - flip_top_down_bmp && height > 1 → swap_ranges строк y ↔ height−1−y (row_bytes = width·channels).
+  - width_out/height_out; rgb.resize(w·h·3); composite_to_rgb(pixels, w, h, channels, rgb, limits.grid.alpha_bg).
+
+### pair<int,int> fit(height_px, width_px, max_tokens, tile_px)
+- GridSpec g{}; g.tile_px = tile_px > 0 ? tile_px : k_tile_px; g.max_tokens = max_tokens; return fit(h, w, g).
+
+### pair<int,int> fit(height_px, width_px, const GridSpec& grid)
+- step = grid.tile_px > 0 ? оно : k_tile_px. max_tokens = max(1, grid.max_tokens). eff = grid; eff.tile_px = step.
+- checked_tokens(eff, h, w) ≤ max_tokens → return {h, w}.
+- usable = max(1, max_tokens − eff.image_extra_tokens). scale = sqrt(usable·step² / (h·w)) (double).
+- wide = w ≥ h. orig_longer = wide ? w : h. max_longer = eff.max_side_px > 0 ? min(orig_longer, eff.max_side_px) : orig_longer.
+- longer = clamp(orig_longer·scale, 1.0, max_longer) (int). ratio = (wide ? h : w) / orig_longer (double).
+- Цикл (--longer): shorter = max(1, lround(longer·ratio)); h = wide ? shorter : longer; w = wide ? longer : shorter; checked_tokens(eff, h, w) ≤ max_tokens || longer == 1 → return {h, w}.
+
+### string decode_base64(text)
+- k_table[256] (static constexpr lambda): fill −1; алфавит A–Za–z0–9+/ → индекс 0..63.
+- out.reserve(text.size()/4·3 + 3). buffer = 0; bits = 0; symbols = 0; pad_count = 0.
+- По символам: пробел/newline/CR/tab → skip. '=' → ++pad_count; > 2 → Error "image data is not valid base64"; continue. v = k_table[c]; v < 0 || pad_count > 0 → Error. buffer = (buffer << 6) | v; bits += 6; ++symbols; bits ≥ 8 → bits −= 8; out.push_back((buffer >> bits) & 0xFF).
+- symbols % 4 == 1 → Error. pad_count > 0 && ((symbols + pad_count) % 4 != 0 || symbols == 0) → Error. return out.
+
+### uint64 hash_pixels(width, height, rgb) noexcept
+- h = fmix64((uint64(uint32(width)) << 32) | uint32(height)) ^ k_hash_version.
+- По 8 байтам: word = memcpy 8 байт; h = fmix64(h + k_hash_gamma + word). Остаток n < 8 → аналогично.
+- return fmix64(h ^ uint64(rgb.size())).
+
+### int32 token_id(hash, index) noexcept
+- v = fmix64(hash ^ (uint64(uint32(index)) + 1)·k_hash_gamma) >> 33. return int32(−1 − int64(v)) (отрицательные id токенов-изображений).
+
+### int exif_orientation(bytes) noexcept
+- is_png → parse_png_exif_orientation. is_webp → parse_webp_exif_orientation. Иначе parse_jpeg_exif_orientation.
+
+### Image decode(bytes, limits)
+- bytes пуст → Error "image is empty". size > 0x7FFFFFFF → Error "image is too large".
+- is_webp → decode_webp_to_rgb. Иначе is_16bit = prescan_png_is_16bit; decode_stb_to_rgb.
+- Image image; apply_exif_orientation(rgb, width, height, exif_orientation(bytes)). source_width/height = width/height.
+- eff = limits.grid; eff.tile_px = limits.tile_px > 0 ? оно : (eff.tile_px > 0 ? оно : k_tile_px). cap = clamp(limits.max_tokens, 1, k_max_tokens). eff.max_tokens = eff.max_tokens > 0 ? min(eff.max_tokens, cap) : cap.
+- out_height/out_width = height/width. checked_tokens(eff, h, w) > eff.max_tokens → (out_h, out_w) = fit(h, w, eff); снова > max_tokens → Error "image exceeds maximum token limit"; out ≠ orig → rgb = reduce(rgb, h, w, out_h, out_w).
+- image.width/height = out; tile_px = eff.tile_px; grid = eff; rgb = move; hash = hash_pixels(w, h, rgb). return image.
+
+### Image decode_data_uri(uri, limits)
+- !starts_with_icase(uri, "data:") → Error "only data: URIs are supported for images".
+- comma = uri.find(','); npos → Error "image data: URI has no data".
+- header = uri[5..comma). Конец header не ";base64" (case-insensitive, marker 7 байт) → Error "image data: URI must be base64-encoded (data:image/png;base64,...)".
+- bytes = decode_base64(uri[comma+1..]); return decode(bytes, limits).

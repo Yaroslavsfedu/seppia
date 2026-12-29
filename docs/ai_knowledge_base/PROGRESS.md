@@ -146,8 +146,8 @@
 - [x] src/engine/sources.h
 - [x] src/engine/validate.cpp
 - [x] src/engine/validate.h
-- [ ] src/image/image.cpp
-- [ ] src/image/image.h
+- [x] src/image/image.cpp
+- [x] src/image/image.h
 - [ ] src/image/resize.cpp
 - [ ] src/image/stb_image_impl.cpp
 - [x] src/kernels/attn/attn.h
