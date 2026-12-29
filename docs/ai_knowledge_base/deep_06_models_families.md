@@ -198,3 +198,75 @@ Forward DSpark-драфтера. `seppia::models::deepseek`. Зависит от
 - **override_proposal(tokens, stream) → Proposal** — count = clamp(size, 0, max_draft_tokens_); meta{n_out = count, ring_slots, override_tokens[i] = tokens[i]}; upload_step_meta; count > 0 → D2D prop_tokens_dev_ ← meta_dev.override_tokens; D2D prop_count_dev_ ← meta_dev.n_out; return Proposal{mode = greedy_only, tokens_dev = prop_tokens_dev_, logits_dev = null, confidences_dev = null, count_dev = prop_count_dev_, logits_stride_elems = 0, max_tokens = max_draft_tokens_, host_count = count}.
 - **make_hybrid_dspark(...)** — HybridConfig{}; make_unique<spec::SuffixHybridDrafter<DeepSeekDSpark>>("deepseek-dspark-hybrid", "seppia.deepseek.hybrid_dspark.v1", k_cfg, settings, max_ctx_tokens, k_image_token_id, move(weights), shared, settings, facts, paths, stream).
 
+## src/models/deepseek/engram.h (106 строк)
+
+Интерфейс Engram (PLE-хеш-таблица n-грамм). `seppia::models::deepseek`. Зависит от cuda/{buffer,stream}.h, deepseek/{arch,engram_host}.h, seppia/{gpu_facts,types,weights}.h, weights/tile_layout.h.
+
+### Структуры и namespace ek
+- **EngramGpuWeights** — {weights::Dense wkv; const float* wg_f32; int hidden = 5120; int hc_count = 4; int embed_dim = 6144; float rms_eps = 1e-6}.
+- **namespace ek** (CUDA-обёртки): **dequant_rows(raw_dev, tokens, total_heads, head_dim, storage, out_bf16, stream)**; **fuse_gate(x_f32, kv_proj_bf16, wg_f32, image_mask, tokens, hc_count, hidden, rms_eps, stream)**; **fuse_gate_bf16(x_bf16, ...)**; **repeat_streams_bf16(embed_bf16, streams_bf16, tokens, hidden, hc_count, stream)**; **init_pre_mix_f32(pre_mix_f32, tokens, hc_count, stream)**; **add_steer_bf16(x_bf16, steer_f32, tokens, hidden, stream)**; **write_tap_slice_bf16(src_bf16, dst_taps_bf16, tokens, hidden, tap_idx, num_taps, stream)**.
+
+### class EngramStageBuffer
+Move-only staging-буфер H2D: **reserve(bytes, active_stream = null)**; **wait_host_ready()**; **host_data() → byte*** (const-вариант); **device_data()**; **capacity_bytes()**; **is_pinned()**; **upload_async(bytes, stream)**. Приватно: pinned_ (PinnedHost), pageable_ (vector<byte>), dev_ (DeviceBuffer), h2d_done_ev_ (Event), h2d_inflight_, cap_bytes_, noted_unpinned_. Копирование запрещено; move ctor/assign.
+
+### Свободные функции
+- **execute_engram_layer(host_table, weights, stage, tokens, prev_tokens, image_mask_dev, x_f32, embed_bf16_ws, kv_proj_bf16_ws, blas_ws, blas_ws_bytes, facts, paths, stream, q8_ws = {})** — полный путь: gather → H2D → dequant → проекция → fuse_gate (f32-выход).
+- **execute_engram_layer_bf16(..., x_bf16, ...)** — то же с bf16-выходом (self-stage gather).
+- **execute_engram_layer_preuploaded_bf16(host_table, weights, raw_dev, n_tok, image_mask_dev, x_bf16, embed_bf16_ws, kv_proj_bf16_ws, blas_ws, blas_ws_bytes, facts, paths, stream, q8_ws = {})** — путь без gather (rows уже на device): dequant_rows → project → fuse_gate_bf16.
+
+## src/models/deepseek/engram.cpp (205 строк)
+
+Реализация engram.h. Зависит от core/check.h, cuda/check.h, core/perf.h, kernels/{blas/blas,dense/dense}.h.
+
+### EngramStageBuffer
+- **dtor** — h2d_inflight_ && h2d_done_ev_ → drain_teardown(h2d_done_ev_) + inflight = false.
+- **move ctor / move assign** — exchange полей; assign сначала drain активного H2D.
+- **wait_host_ready()** — inflight → sync_stage(h2d_done_ev_) + inflight = false.
+- **reserve(bytes, active_stream)** — bytes ≤ cap → return; wait_host_ready(); active_stream && cap > 0 → sync_setup(active_stream); pinned_.reset() + pageable_.clear(); try_pin(bytes) → pinned_ иначе pageable_.resize + (один раз) perf note "engram_unpinned_stage" ("pin budget exhausted; using pageable H2D"); h2d_done_ev_ (disableTiming) при отсутствии; dev_ = DeviceBuffer(bytes); cap_bytes_ = bytes.
+- **host_data()** — pinned_ ? pinned.data : pageable.data.
+- **upload_async(bytes, stream)** — bytes == 0 → return; CHECK bytes ≤ cap; cudaMemcpyAsync H2D; event create при отсутствии; try record(stream) + inflight = true; catch → drain_teardown + inflight = false + throw.
+
+### Анонимный неймспейс
+- **project_engram_wkv(weights, n_tok, embed_bf16_ws, kv_proj_bf16_ws, blas_ws, blas_ws_bytes, facts, paths, stream, q8_ws)** — proj_rows = (hc_count + 1)·hidden; n_tok ≤ dense::k_max_decode_m && supports_gemv(wkv, n_tok) → dense::gemv_bf16(embed, n_tok, embed_dim, wkv, out, facts, paths, stream, {}, q8_ws); иначе wkv.format == bf16 → blas::bf16_gemm(embed, embed_dim, wkv.data, embed_dim, out, proj_rows, false, n_tok, proj_rows, embed_dim, blas_ws, blas_ws_bytes, stream, paths.prefill_gemm, facts.sms); иначе чанками по k_max_decode_m → gemv_bf16 на каждый чанк.
+
+### Публичные функции
+- **execute_engram_layer(...)** — n_tok ≤ 0 || !host_table.loaded() → return; n_rows = n_tok·total_heads; row_ids(n_rows); hash_engram_tokens(p, tokens, prev_tokens, row_ids); raw_bytes = n_rows·row_bytes(); stage.reserve(raw_bytes, stream); stage.wait_host_ready(); host_table.gather_rows(row_ids, stage.host_data()); stage.upload_async(raw_bytes, stream); ek::dequant_rows(stage.device_data(), n_tok, total_heads, head_dim, storage, embed_bf16_ws, stream); project_engram_wkv(...); ek::fuse_gate(x_f32, kv_proj_bf16_ws, wg_f32, image_mask_dev, n_tok, hc_count, hidden, rms_eps, stream).
+- **execute_engram_layer_preuploaded_bf16(...)** — n_tok ≤ 0 || !loaded || raw_dev == null → return; ek::dequant_rows(raw_dev, ...); project_engram_wkv(...); ek::fuse_gate_bf16(x_bf16, kv_proj_bf16_ws, wg_f32, image_mask_dev, n_tok, hc_count, hidden, rms_eps, stream).
+- **execute_engram_layer_bf16(...)** — как execute_engram_layer, но финал: execute_engram_layer_preuploaded_bf16(host_table, weights, stage.device_data(), n_tok, image_mask_dev, x_bf16, ...).
+
+## src/models/deepseek/engram_host.h (102 строки)
+
+Хост-сторона Engram-таблицы. `seppia::models::deepseek`. Зависит от weights/io/checkpoint.h, weights/host_table.h, deepseek/arch.h, seppia/weights.h.
+
+### Структуры
+- **EngramHashConfig** — {int layer_id = 1; int vocab_size = 129280; int max_ngram_size = 4; int heads_per_ngram = 8; int head_dim = 256; int vocab_base = 16000000; int32 pad_token_id = 2; int32 image_token_id = 129264; int layer_ordinal = 0}.
+- **EngramParams** — {EngramHashConfig cfg; int total_heads = 24; int32 compressed_vocab_size = 0; int32 compressed_pad_id = 0; vector<int32> compressed_vocab; array<uint64, 4> multipliers; array<uint64, 24> head_primes; array<uint64, 24> head_offsets; uint64 total_rows = 0}. Статики: **build(cfg, vocab_pieces = {}) → EngramParams**; **from_bundle(cfg, bundle, vocab_pieces = {}) → EngramParams**.
+
+### Свободные функции
+- **compute_engram_primes(vocab_base, count) → vector<uint64_t>** — первые count простых > vocab_base.
+- **compute_engram_multipliers(layer_id, compressed_vocab_size) → array<uint64, 4>** — детерминированные нечётные множители.
+- **hash_engram_tokens(params, tokens, prev_tokens, out_rows) noexcept** — заполнение row-id'ов.
+- **engram_storage_row_bytes(storage, head_dim = 256) → size_t**.
+
+### class EngramHostTable
+Move-only обёртка над weights::HostTable: **load_from_shards(params, bundle, shard_names, auto_prefault = false) → bool**; **bind_memory_view(params, data, row_count, storage)**; loaded(); io_mode(); is_unbuffered_direct(); row_bytes(); total_rows(); total_bytes(); storage(); params(); host_table(); enable_direct_io(cache_bytes = 0); has_ram_cache(); ram_cache_bytes(); ram_cache_slots(); cache_stats(); stop_prefault(); gather_rows(row_ids, dst). Приватно: params_, storage_ = fp8_e8m0, table_ (HostTable).
+
+## src/models/deepseek/engram_host.cpp (502 строки)
+
+Реализация engram_host.h. Зависит от core/check.h, weights/layout.h, text/unicode.h.
+
+### Анонимный неймспейс
+- **is_prime_u64(n)** — 2/3 SpecialCase; 6k±1 trial-деление до sqrt.
+- **U128** — {uint64 lo, hi}. **u128_add** — lo + carry. **u128_mul64(a, b)** — разложение на 32-битные половины (p00/p01/p10/p11, mid-перенос). **u128_mul(a, b)** — mul64(a.lo, b.lo) + a.lo·b.hi + a.hi·b.lo.
+- **Pcg64** — PCG-XSL-RR 128-битный PRNG: k_mult = {0x4385DF649FCCF645, 0x2360ED051FC65DA4}; ctor(seed): pool[4] = hashmix(ent[i]) (hashmix: v ^= 0x43b0d7e5; hc *= 0x931e8875; v *= hc; v ^= v >> 16); дважды прогон mix-перемешивания pool; 8 выходных слов → init_state/init_inc; inc = (inc << 1) | 1; state = {0,0}; step(); state += init_state; step(). **step()** — state = state·k_mult + inc (128-битное). **next_u64()** — step; x = hi ^ lo; rot = hi >> 58; return rotr(x, rot). **bounded(upper_exclusive)** — mask = all-ones до rng; rejection sampling v ≤ rng.
+
+### Функции
+- **compute_engram_primes(vocab_base, count)** — CHECK > 0; cand = vocab_base + 1 (нечётное); пока primes.size() < count: simple_prime → push; cand += 2.
+- **compute_engram_multipliers(layer_id, compressed_vocab_size)** — CHECK > 0; max_val = (INT64_MAX / cvsz) / 2; seed = 10007·max(0, layer_id); Pcg64(seed); out[i] = bounded(max_val)·2 + 1 (нечётные, без переполнения).
+- **EngramParams::build(cfg, vocab_pieces)** — CHECK vocab_size > 0; max_ngram ∈ [2, 4]; n_orders = max_ngram − 1; total_h = n_orders·heads_per_ngram ∈ (0, 24]; compressed_vocab.resize(vocab); vocab_pieces не пусты → unordered_map key_to_id: normalize_ngram_key(piece) → первый свободный id (дубликаты сжимаются); остаток vocab → next_id++; compressed_vocab_size = next_id; иначе identity-маппинг; compressed_pad_id = compressed_vocab[pad_idx] (pad_idx = pad_token_id если в диапазоне, иначе 0); multipliers = compute_engram_multipliers(layer_id, cvsz); skip_primes = max(0, layer_ordinal)·total_h; all_primes = compute_engram_primes(vocab_base, skip + total_h); по h: head_primes[h] = all_primes[skip + h]; head_offsets[h] = off; off += pr; total_rows = off.
+- **EngramParams::from_bundle(cfg, bundle, vocab_pieces)** — gguf == null → build; pieces пусты → tokenizer.ggml.tokens из GGUF KV; arch = general.architecture (default "deepseek41"); pfx = arch + "."; read_u64_bound-лямбда (kv_u64 с диапазоном [lo, hi]); eff.pad_token_id ← "{pfx}engram.pad_token_id" (int32-диапазон); eff.vocab_base ← "{pfx}engram.vocab_size" ∈ [1, INT32_MAX]; eff.max_ngram_size ← "{pfx}ple.ngram_size" ∈ [2, 4]; eff.heads_per_ngram ← "{pfx}ple.heads_per_ngram" ∈ [1, 24]; eff.head_dim ← "embedding_length_per_layer_input"; p = build(eff, pieces); "{pfx}engram.token_map" (i32-массив) → compressed_vocab[i] = mapped (валидация), compressed_vocab_size = max_id + 1, затем "{pfx}engram.compressed_vocab_size" (kv_u64) → перезапись; compressed_pad_id/multipliers пересчёт; "{pfx}ple.layer_multipliers" (u64-массив, база = ord·max_ngram) → перезапись multipliers; "{pfx}ple.head_offsets" + "{pfx}ple.head_vocab_sizes" (база = ord·total_heads) → head_offsets/head_primes из бандла (валидация pr ≠ 0, pr ≤ INT32_MAX, o + pr без overflow), total_rows = max(o + pr).
+- **hash_engram_tokens(params, tokens, prev_tokens, out_rows) noexcept** — валидация размеров; total_rows == 0 → fill out_rows нулями; is_dead(raw) = raw < 0 || raw == image_id || raw ≥ vocab_sz; map_tok(raw) = dead ? pad_id : compressed_vocab[raw]; raw_at(idx) = idx ≥ 0 ? tokens[idx] : prev_tokens[n_prev + idx] (или pad_token_id); по pos < n_tok: окно win[k] = raw_at(pos − k) (k < max_n), dead-токены → boundary (все последующие win = pad_id); rolling = win[0]·mult[0]; по n = 2..max_n: rolling ^= win[n−1]·mult[n−1]; по j < h_per_n: pr = head_primes[h_idx]; off = head_offsets[h_idx]; row = pr > 0 ? (off ≤ limit && bucket < limit − off ? off + bucket : (off % limit + bucket % limit) % limit) (bucket = rolling % pr) : rolling % limit; dst[h_idx] = row.
+- **engram_storage_row_bytes(storage, head_dim)** — CHECK head_dim > 0 && % 32 == 0; bf16/f16 → d·2; fp8_e8m0/i8/u8 → d + d/32; mxfp4 → (d/32)·17; iq4_nl → (d/32)·18; q5_k → head_dim ≥ 256 && % 256 == 0, иначе invalid_argument; (d/256)·176; q6_k → (d/256)·210; иначе invalid_argument.
+- **EngramHostTable::load_from_shards(params, bundle, shard_names, auto_prefault)** — shard_names пусты → false; table_.reset(); params_ = params; по шеду: ti = bundle.find(name) (нет → runtime_error); shape ≥ 2; первый → storage_ = ti->storage, row_bytes = engram_storage_row_bytes, table_.set_row_bytes; остальные → storage совпадает; raw_rows = gguf ? shape[1] : shape[0] (> 0); rb > 0 && rows ≤ MAX/rb && ti->bytes ≥ rows·rb (иначе "truncated shard"); accum_rows + rows без overflow; table_.append_mapped_shard(file_path, file_offset, rows); params_.total_rows > 0 && accum < total_rows → error; по head: pr > 0 && off ≤ accum && pr ≤ accum − off (иначе error); auto_prefault → table_.start_prefault(); true.
+- **EngramHostTable::bind_memory_view(params, data, row_count, storage)** — params_/storage_; table_.set_memory_view(data, row_count, engram_storage_row_bytes(storage, head_dim)).
+

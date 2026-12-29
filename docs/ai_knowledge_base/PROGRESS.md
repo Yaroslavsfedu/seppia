@@ -464,10 +464,10 @@
 - [x] src/models/deepseek/dspark/forward.cpp
 - [x] src/models/deepseek/dspark.h
 - [x] src/models/deepseek/dspark/load.cpp
-- [ ] src/models/deepseek/engram.cpp
-- [ ] src/models/deepseek/engram.h
-- [ ] src/models/deepseek/engram_host.cpp
-- [ ] src/models/deepseek/engram_host.h
+- [x] src/models/deepseek/engram.cpp
+- [x] src/models/deepseek/engram.h
+- [x] src/models/deepseek/engram_host.cpp
+- [x] src/models/deepseek/engram_host.h
 - [ ] src/models/deepseek/expert_layout.h
 - [ ] src/models/deepseek/forward.cpp
 - [ ] src/models/deepseek/forward.h
