@@ -130,7 +130,7 @@
 - [x] src/engine/kv_state.h
 - [x] src/engine/live.cpp
 - [x] src/engine/live.h
-- [ ] src/engine/loop.cpp
+- [x] src/engine/loop.cpp
 - [ ] src/engine/loop_decode.cpp
 - [ ] src/engine/loop.h
 - [ ] src/engine/loop_tier.cpp
