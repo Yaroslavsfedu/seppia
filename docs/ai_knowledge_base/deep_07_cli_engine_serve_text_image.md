@@ -111,3 +111,45 @@
 - **make_command_schema<FlagsT>(id, name, desc) → CommandSchema** (анонимный неймспейс) — storage = make_unique<FlagsStorage>(in_place_type<FlagsT>); ap = ArgParser("seppia " + name, desc); add_flags(ap, get<FlagsT>(*storage)); return CommandSchema{id, name, desc, move(storage), move(ap)}.
 - **all_command_schemas() → vector<CommandSchema>** — reserve(k_command_count); по порядку: serve ("OpenAI-compatible HTTP/SSE server and offline seppia chat UI."), bench ("End-to-end llm-serving-bench v3.3 and throughput benchmark."), ppl ("Compute exact teacher-forced cross-entropy NLL and perplexity via LogitsSession."), validate ("Verify logits, greedy generation, and speculative invariance."), warmup ("Park an agent prompt prefix in the NVMe KV cache for instant TTFT."), suffix_build ("Build read-only mmap Tier-2 suffix corpus cache (.bin)"), doctor ("Check build metadata, GPU, model sidecars, KV disk cache, and suffix corpora."), plan ("Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only).").
 
+## src/cli/args.h (444 строки)
+
+Публичный заголовок CLI-парсера: ArgParser, структуры флагов всех подкоманд, реестр команд. Неймспейс seppia::cli. Зависит от seppia/engine.h, seppia/types.h, text/grammar.h.
+
+### Константы и исключения
+- k_version = seppia::k_version (inline constexpr string_view).
+- **ArgError : std::invalid_argument** — конструирующий using.
+- **HelpRequested : std::exception** — {bool all = false}; what() = "help".
+
+### class ArgParser
+- Target = variant<bool*, string*, vector<string>*, int*, double*>; Accepts = function<bool(string_view)>.
+- **ValueKind : uint8_t** — {flag = 0, string, string_list, integer, floating}.
+- **Option** — {name, metavar, help, target, choices, required = false, given = false, advanced = false, bare (optional<string>), accepts, positional_accepts}; value_kind() — по variant; is_toggle() — bare.has_value().
+- **Alias** — {name, canonical, value (optional<string>)}.
+- **Positional** — {metavar, help, out (string*), required, given}.
+- **ExclusiveGroup** — {names}.
+- Методы регистрации: positional(metavar, help, out, required = false); section(heading); flag(name, help, out); option × 4 перегрузки (string*/vector<string>*/int*/double*, choices, required); toggle(name, metavar, help, out, bare, accepts, positional_accepts = {}); advanced_flag; advanced_toggle (inline: toggle + advanced = true); advanced_option<A...> (template: option + advanced = true); alias(alias, name, value = nullopt); exclusive(names); positional_exclusive(names).
+- Разбор: parse_or_throw(argc, argv); parse(argc, argv); given(name); has_option(name); canonical_name(name); is_flag_option(name); is_repeatable_option(name); conflicts_with(name); usage(); help(all = false); suggest(token).
+- Доступ: prog(); description(); options() → span<const Option>; aliases(); positionals(); exclusive_groups(); positional_exclusives() → span<const string>.
+- Приватное: ResolvedOption{arg, forced (optional<string>), aliased}; is_flag(arg); add_option; lookup; find × 2; find_alias; resolve_option; store; check_groups; finish(unrecognized). Поля: prog_; description_; positionals_; args_; aliases_; sections_ (vector<pair<size_t, string>> — индекс в args_ + заголовок); groups_; positional_exclusive_.
+
+### Структуры флагов
+- **EngineFlags** — model; profile = "auto"; quant (vector); ctx; prefill_chunk = 0; drafter; spec = false; drafter_path; draft_shortlist; suffix_corpus; min_confidence = 0.8; draft_tokens = 7; draft_experts = 0; draft_profile; prompt_skip; embed_host; kv_grow; kv_resident; vision; vision_path; ple_path; ple_io; ple_cache; extra_weights (vector); verify_pack = false; lora (vector); layer_policy; quant_override_dir; ablate; steer; steer_scale = 1.0; control_vector (vector); control_layer_range; kv_host_budget; kv_pool_tokens; kv_pool_floor_tokens; vram_budget; vram_reserve; vram_reserve_mib; moe_host_budget; moe_host_mb; spill_mode; lm_head_q6; peer_gpus; plan_reclaim/plan_reclaim_mib (vector); gpu_plan = false; kv_disk; kv_disk_budget; min_park_tokens = 256; max_batch; checkpoint_slots; cache_isolation; itl_target_ms = 0; kv_idle_reclaim_ms = 60000; multi_slot_spec; qcache_dir; qcache; cuda_graphs; strict_fastpath; device = 0.
+- **ServeFlags** — engine; host = "127.0.0.1"; listen; admin_host = "127.0.0.1"; model_id; models (vector); models_config; models_preset; model_cache; log_level = "INFO"; structured_outputs_opt = "on"; thinking_loop_guard_opt = "off"; default_effort; thinking_close_note = text::k_default_thinking_close_note; thinking_loop_note = text::k_default_thinking_loop_note; api_key; api_key_file; admin_api_key; admin_api_key_file; lora_dir; log_format = "text"; lang = "en"; cors_origin = "*"; port = 8003; admin_port = 0; stats_history = 240; rpm_limit = 0; tpm_limit = 0; max_queue = 64; max_connections = 1024; max_loaded_models = 1; queue_timeout_s = 60.0; drain_timeout_s = 30.0; max_model_len = 0; thinking_answer_reserve_tokens = 512; thinking_max_tokens = 0; image_max_tokens = 4096; max_images = 16; max_image_tokens = 32768; temperature = −1.0; top_p = −1.0; top_k = −1; min_p = 0.0; presence_penalty = 0.0; frequency_penalty = 0.0; repeat_penalty = 1.0; repeat_last_n = 0; banner = "on"; hud = false; zdr = false; unsafe_admin_no_auth = false.
+- **BenchFlags** — engine; tokens = 512; runs = 3; repeat_long = 1; limit = 0; temperature = 0.0; effort; suite_spec = "v3"; bench_dir; lengths_spec; concurrency; requests = 0; mixed_prefill = false; par_test = false; json_out.
+- **ValidateFlags** — engine; golden = "tests/golden/model"; cases_filter; prompts_path; record_logits_path; compare_logits_path; verify_path_file; json_out; effort; decode_steps = 8; gen_tokens = 0; temperature = 0.0; generate_mode = false; path_tokens = 0; tie_margin = 0.5; max_gap_rate = −1.0; max_kl = 0.25; max_mean_kl = 0.01; min_top1 = 0.95.
+- **WarmupFlags** — engine; preset = "opencode"; messages; effort; dry_run = false.
+- **DoctorFlags** — model; device = 0; json_out = false.
+- **PplFlags** — engine; corpus_path; out_path; domains_filter; window = 0; stride = 0; max_tokens = 0; prefill_eval_stride = 0; prefill_tail_tokens = 0; add_bos = false; allow_special = false.
+- **SuffixBuildFlags** — model; out_path; inputs/sources (vector); since = "90d"; max_tokens = "16M"; no_tools = false; thinking = false; stats = false.
+- **PlanFlags** — engine; as_json = false.
+
+### CommandId и CommandSchema
+- **CommandId : uint8_t** — {serve = 0, bench, ppl, validate, warmup, suffix_build, doctor, plan}. k_command_count = plan + 1 = 8.
+- **CommandSchema** — FlagsStorage = variant<ServeFlags, BenchFlags, PplFlags, ValidateFlags, WarmupFlags, SuffixBuildFlags, DoctorFlags, PlanFlags>; {id = serve, name (string_view), description (string_view), storage (unique_ptr<FlagsStorage>), parser (ArgParser)}.
+
+### Свободные функции (объявления)
+- is_toggle_token(value); parse_toggle_bool(key, value); parse_model_cache_bytes(spec) → size_t; parse_concurrency_list(spec) → vector<int>; validate_effort_value(key, value); check_range(v, lo, hi, msg); default_kv_disk_dir() → path; add_engine_flags(ap, flags); build_engine_options(ap, flags, default_kv_disk = false) → Options.
+- **ServeEnvConfig** — {api_key, admin_api_key, resolved_lang}. add_flags(ap, ServeFlags&); resolve_serve_env(ap, flags) → ServeEnvConfig; check_flags(ap, ServeFlags&, max_single_image_tokens); parse_thinking_loop_guard(value) → int; parse_listen_addr(addr) → pair<string, int>.
+- add_flags/check_flags для BenchFlags (check_flags(f)), ValidateFlags (check_flags(ap, f)), WarmupFlags (check_flags(ap, f, opt)), DoctorFlags (check_flags(f)), PplFlags (check_flags(f, opt, gpu_plan)), SuffixBuildFlags (check_flags(f)), PlanFlags (только add_flags).
+- **all_command_schemas() → vector<CommandSchema>**.
+
