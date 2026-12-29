@@ -637,8 +637,8 @@
 - [x] src/nn/norm.cpp
 - [x] src/nn/norm.h
 - [x] src/nn/tensor.h
-- [ ] src/serve/admin.cpp
-- [ ] src/serve/admin.h
+- [x] src/serve/admin.cpp
+- [x] src/serve/admin.h
 - [ ] src/serve/anthropic.cpp
 - [ ] src/serve/auth.h
 - [ ] src/serve/chat.cpp

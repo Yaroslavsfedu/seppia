@@ -2609,3 +2609,144 @@ k_validate_batch_slots = 4; k_validate_batch_verify_rows = 20.
 - STBI_MALLOC → stbi_budget_malloc; STBI_REALLOC_SIZED(p, oldsz, newsz) → stbi_budget_realloc_sized; STBI_FREE → stbi_budget_free.
 - STB_IMAGE_IMPLEMENTATION; STBI_ONLY_PNG/JPEG/GIF/BMP; STBI_NO_STDIO; STBI_NO_HDR; STBI_NO_LINEAR; STBI_FAILURE_USERMSG; STBI_MAX_DIMENSIONS = 16384.
 - #include <stb/stb_image.h> под подавлением предупреждений: MSVC pragma warning(push, 0); GCC: ignored −Wunused-function, −Wsign-compare, −Wunused-but-set-variable (push/pop diagnostic).
+
+## src/serve/admin.h (214 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Forward-decl: Chat, ServerGate. Зависит от serve/{metrics,openai,reactor,router,routes}.h, STL (atomic/condition_variable/cstddef/cstdint/filesystem/functional/mutex/string/string_view/utility/vector).
+
+### Enum ServerPhase : uint8
+- {loading, ready, draining, stopped}. name_of(phase) → "loading"/"ready"/"draining"/"stopped"/"unknown".
+
+### Enum LimitStatus : uint8
+- {ok = 0, rate_limited, exceeds_tpm_limit}.
+
+### class RateLimit (token bucket RPM/TPM)
+- using ClockFn = std::function<int64_t()>.
+- **Check** — {LimitStatus status = ok; bool allowed = true; int retry_after_s = 0}.
+- explicit RateLimit(int rpm_limit = 0, int tpm_limit = 0, ClockFn clock_fn = {}).
+- set_limits(rpm, tpm) noexcept; set_clock(ClockFn).
+- Check try_admit_rpm(); Check try_admit_tpm(int prompt_tokens); Check try_admit(int prompt_tokens); void charge_completion(int completion_tokens) noexcept.
+- int rpm_limit() const noexcept; int tpm_limit() const noexcept.
+- Приватно: int64_t now_ms_locked() const; void refill_locked(int64_t now_ms) noexcept. Поля: mutable mutex rate_mu_; ClockFn clock_fn_; int rpm_limit_ = 0, tpm_limit_ = 0; double rpm_tokens_ = 0.0, tpm_tokens_ = 0.0; int64_t last_ms_ = 0; bool initialized_ = false.
+
+### bool resolve_lora_path(canonical_lora_dir, request_path, resolved_out, http_status_out, error_out)
+Jail-проверка пути LoRA (см. admin.cpp).
+
+### class RequestPin (RAII in-flight pin)
+- RequestPin() noexcept = default; explicit RequestPin(ServerGate*) noexcept; ~RequestPin() noexcept { release(); }. Move-only (copy deleted).
+- explicit operator bool() → gate_ != null. void release() noexcept.
+- Поле: ServerGate* gate_ = null.
+
+### class ServerGate
+- explicit ServerGate(ServerPhase initial = ready) noexcept; copy deleted.
+- ServerPhase phase() const noexcept (acquire); int in_flight() const noexcept (acquire).
+- RequestPin try_admit(ServerPhase* observed_phase = null) noexcept; void release_in_flight() noexcept; void set_ready(bool) noexcept; uint64_t start_drain(Metrics* = null) noexcept; bool resume(Metrics* = null) noexcept; void start_stop(Metrics* = null) noexcept; void set_cancelling() noexcept; void set_stopped() noexcept; void notify_waiters() noexcept; bool wait_drain(uint64_t expected_epoch, double timeout_s, CancelToken cancel = {}) noexcept; void wait_stopped() noexcept.
+- Поля: atomic<ServerPhase> phase_{ready}; atomic<int> in_flight_{0}; mutable mutex mu_; condition_variable cv_; uint64_t epoch_ = 0; bool stopping_ = false; bool cancelling_ = false.
+
+### struct AdminConfig
+- {filesystem::path canonical_lora_dir; RuntimeLimits initial_limits{}; bool zdr = false}.
+
+### class Admin
+- ctor(Admin&, ServerGate& gate, ModelRouter& router, Chat* chat = null, Caches* caches = null, AsyncServer* public_server = null, Metrics* metrics = null, RateLimit* rate_limit = null, AdminConfig config = {}); copy deleted.
+- HttpResponse on_request(const HttpRequest&, vector<pair<string,string>> headers, CancelToken cancel = {}).
+- RuntimeLimits limits() const.
+- Приватные обработчики: on_drain, on_resume, on_cache_flush, on_cache_park, on_model_op(RouteId, ...), on_lora_load, on_lora_unload, on_requests_list, on_request_cancel(string_view id, ...), on_get_limits, on_patch_limits.
+- fail(int status, string_view message, headers, RejectReason reason = bad_request, optional<string> param = nullopt); fail_router(const RouterStatus&, string_view fallback_message, headers, int code_override = 0, optional<RejectReason> reason_override = nullopt).
+- Поля: ServerGate& gate_; ModelRouter& router_; Chat* chat_ = null; Caches* caches_ = null; AsyncServer* public_server_ = null; Metrics* metrics_ = null; RateLimit* rate_limit_ = null; AdminConfig config_; mutable mutex limits_mu_; RuntimeLimits limits_{}.
+
+## src/serve/admin.cpp (1079 строк)
+
+Admin-эндпоинты (drain/resume/cache flush+park/model ops/LoRA load+unload/requests/limits) + RateLimit token bucket + ServerGate. Неймспейс seppia::serve. Зависит от core/{log,os,json}.h, serve/chat.h.
+
+### Анонимный неймспейс
+- k_max_safetensors_header_bytes = 64 MiB; k_max_adapter_config_bytes = 1 MiB; k_max_stacked_adapters = 4.
+- **steady_now_ms()** — duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count().
+- **is_path_within(base, target)** — покомпонентное сравнение: все компоненты base должны совпадать с префиксом target; target короче → false.
+- **retry_after_seconds(deficit, limit_per_min)** — !isfinite || deficit ≤ 0 || limit ≤ 0 → 1. rate_s = limit/60. raw = ceil(deficit / max(rate_s, 1e-9)). !isfinite(raw) || raw ≥ INT_MAX → INT_MAX. return max(1, int(raw)).
+- **validate_adapter_config_in_jail(canonical_lora_dir, parent_dir, http_status_out, error_out) → bool** — config_path = parent_dir/"adapter_config.json". symlink_status: ec || not_found → true (конфиг опционален). symlink → 403 "adapter_config.json symlink escapes --lora-dir jail". canonical ec || !is_path_within || !is_regular_file → 403 "escapes --lora-dir jail". file_size ec || > 1 MiB → 400 "exceeds 1 MiB limit". read_text catch → 400 "cannot read". size > 1 MiB || !check_json_depth(raw, 32) → 400 "exceeds size or nesting limit". json_checked<Json>(raw, 32, 1 MiB); !is_object → 400 "must be a JSON object"; catch → 400 "invalid adapter_config.json". Иначе true.
+- **parse_optional_timeout_s(body, out, err) → bool** — t = find_non_null(body, "timeout_s"); нет → true. !is_number || is_boolean → "'timeout_s' must be a number". v = get<double>; !isfinite || < 0 || > 300 → "'timeout_s' must be in [0, 300]". out = v; true.
+- **sanitize_admin_router_detail(r, zdr, fallback_msg)** — !zdr → r.detail. r.error == load_failed → fallback_msg. Иначе log::sanitize_error_for_log(r.detail).
+- **has_safetensors_ext(p) / has_gguf_ext(p)** — iequals_ascii(extension, ".safetensors"/".gguf").
+- **validate_gguf_header(path, error_out) → bool** — file_size ec || < 24 → "invalid gguf file: file too small". ifstream binary; не открыт → "cannot open gguf file". header[8]; gcount != 8 || memcmp(header, "GGUF", 4) → "missing GGUF magic". ver = LE32(header[4..7]); < 2 || > 3 → "unsupported GGUF version". true.
+- **validate_safetensors_header(path, error_out) → bool** — size < 10 → "file too small".ifstream; не открыт → "cannot open". len_raw[8]; gcount != 8 → "truncated length prefix". header_len = LE64. == 0 || > 64 MiB || 8 + header_len > fsize → "invalid header length". header(header_len, '\0'); read; gcount != header_len → "truncated header". !check_json_depth → "JSON header nesting depth exceeded". json_checked; !is_object → "header is not a JSON object"; catch → "malformed JSON header". true.
+- **parse_strict_int(obj, key, lo, hi, dst, err)** — нет ключа → true. !is_number_integer || is_boolean → "'<key>' must be an integer". v = get<int64>; < lo || > hi → "'<key>' out of range [lo, hi]". dst = int(v); true.
+- **limits_to_json(RuntimeLimits l)** — {max_queue, max_batch, max_connections, rpm_limit, tpm_limit}.
+- **reject_reason_for_status(code)** — 400 → bad_request; 403 → forbidden; 404 → unknown_model; 409 → conflict; 503 → draining; иначе internal_error.
+- **parse_admin_body_common(request, allow_empty, zdr, body, model, timeout_s, error)** — !parse_json_object(body, allow_empty, zdr, ...) → false. "model" не строка → "'model' must be a string". model = string. parse_optional_timeout_s.
+- **map_router_status(RouterError)** — none → 200; unknown_model → 404; unsupported → 400; busy → 409; queue_full/queue_timeout/server_draining → 503; load_failed → 500; default 500.
+
+### RateLimit (token bucket)
+- **ctor(rpm_limit, tpm_limit, clock_fn)** — clock_fn_ = move; rpm_limit_ = max(0, rpm); tpm_limit_ = max(0, tpm); rpm_tokens_ = rpm_limit_; tpm_tokens_ = tpm_limit_.
+- **now_ms_locked()** — clock_fn_ ? clock_fn_() : steady_now_ms().
+- **refill_locked(now_ms)** — !initialized_ → last_ms_ = now_ms; initialized_ = true; return. now_ms ≤ last_ms_ → return. diff_ms = now − last (uint64); dt_ms = double. last_ms_ = now. rpm_limit_ > 0 → cap = rpm_limit_; rpm_tokens_ = min(cap, rpm_tokens_ + dt_ms·cap/60000). Аналогично tpm.
+- **set_limits(rpm, tpm)** — под rate_mu_: лимиты = max(0, ·); токены = лимиты; initialized_ = false.
+- **set_clock(clock_fn)** — под mu_: clock_fn_ = move; initialized_ = false.
+- **try_admit_rpm() → Check** — под mu_: rpm_limit_ == 0 → {ok, true, 0}. refill(now). rpm_tokens_ < 1.0 → {rate_limited, false, retry_after_seconds(1.0 − tokens, rpm_limit)}. tokens = max(0, tokens − 1); {ok, true, 0}.
+- **try_admit_tpm(prompt_tokens) → Check** — tpm_limit_ == 0 || prompt ≤ 0 → {ok, true, 0}. prompt > tpm_limit_ → {exceeds_tpm_limit, false, 0}. refill. need = prompt. tpm_tokens_ < need → {rate_limited, false, retry_after_seconds(need − tokens, tpm_limit)}. tokens = max(0, tokens − need); {ok, true, 0}.
+- **try_admit(prompt_tokens) → Check** — оба лимита 0 → {ok, true, 0}. tpm > 0 && prompt > tpm → {exceeds_tpm_limit, false, 0}. refill. need = max(0, prompt). retry_s = 0: rpm > 0 && tokens < 1 → retry_s = max(retry_s, retry_after(1 − tokens, rpm)); tpm > 0 && tokens < need → retry_s = max(retry_s, retry_after(need − tokens, tpm)). retry_s > 0 → {rate_limited, false, retry_s}. Списать: rpm → −1; tpm → −need. {ok, true, 0}.
+- **charge_completion(completion_tokens)** — ≤ 0 → return. tpm_limit_ ≤ 0 → return. refill. tpm_tokens_ = max(0, tokens − completion_tokens).
+- **rpm_limit()/tpm_limit()** — под mu_: return лимит.
+
+### bool resolve_lora_path(canonical_lora_dir, request_path, resolved_out, http_status_out, error_out)
+- canonical_lora_dir пуст → 403 "LoRA admin loading is disabled (configure --lora-dir)"; false.
+- request_path пуст || содержит '\0' → 400 "'path' must be a non-empty relative path".
+- front == '/' || '\\' || (size ≥ 2 && [1] == ':') → 403 "absolute or drive-prefixed LoRA paths are forbidden".
+- rel = path_from_utf8(request_path); is_absolute || has_root_directory || has_root_name → 403 "absolute or rooted LoRA paths are forbidden".
+- candidate = canonical_lora_dir / rel. weakly_canonical(candidate, ec): ec || !is_path_within → 403 "LoRA path escapes --lora-dir jail".
+- canonical(candidate, ec): ec → 404 "LoRA path not found". !is_path_within → 403 jail.
+- is_regular_file(canon):
+  - .safetensors → validate_adapter_config_in_jail(dir, canon.parent_path()) (fail → false); validate_safetensors_header (fail → 400); resolved_out = canon; true.
+  - .gguf → validate_gguf_header (fail → 400); resolved_out = canon; true.
+  - иначе 400 "LoRA file must have .safetensors or .gguf extension".
+- is_directory(canon): adapter_file = canon/"adapter_model.safetensors"; canonical → ec → 400 "PEFT directory missing adapter_model.safetensors". !is_path_within || !is_regular_file → 403 "PEFT adapter_model.safetensors escapes jail". validate_adapter_config_in_jail(dir, canon); adapter_canon.parent_path() != canon → validate_adapter_config_in_jail(dir, adapter_canon.parent_path()). validate_safetensors_header (fail → 400). resolved_out = adapter_canon; true.
+- Иначе 400 "LoRA path must be a .safetensors/.gguf file or PEFT directory".
+
+### RequestPin / ServerGate
+- **RequestPin::release()** — gate_ → gate_->release_in_flight(); gate_ = null.
+- **ServerGate::try_admit(observed_phase)** — cur = phase (acquire); != ready → *observed = cur; return {}. in_flight_.fetch_add(1, seq_cst). post = phase (seq_cst); != ready → *observed = post; release_in_flight(); return {}. *observed = ready. return RequestPin(this).
+- **release_in_flight()** — rem = fetch_sub(1, acq_rel) − 1; rem ≤ 0 → notify_waiters().
+- **set_ready(ready)** — под mu_: cur = phase; draining/stopped → return. next = ready ? ready : loading. cur != next → phase = next (seq_cst); cv_.notify_all().
+- **start_drain(metrics)** — под mu_: phase == ready → phase = draining (seq_cst); metrics->set_draining(true); ++epoch_; notify_all. return epoch_.
+- **resume(metrics)** — под mu_: stopping_ || phase != draining → false. phase = ready; metrics->set_draining(false); ++epoch_; notify_all. return true.
+- **start_stop(metrics)** — под mu_: stopping_ = true; phase = draining; metrics->set_draining(true); ++epoch_; notify_all.
+- **set_cancelling()** — под mu_: cancelling_ = true; ++epoch_; notify_all.
+- **set_stopped()** — под mu_: phase = stopped; ++epoch_; notify_all.
+- **notify_waiters()** — под mu_: cv_.notify_all().
+- **wait_drain(expected_epoch, timeout_s, cancel)** — unique_lock. still_draining = in_flight > 0 && epoch_ == expected && !cancelling_ && !cancel.is_requested() && phase == draining. !isfinite(timeout) || ≤ 0 → return still_draining(). deadline = Clock::now() + clamp_timeout_duration(timeout). cv_.wait_until(deadline, !still_draining). return still_draining().
+- **wait_stopped()** — unique_lock; cv_.wait(phase == stopped).
+
+### Admin
+- **ctor(gate, router, chat, caches, public_server, metrics, rate_limit, config)** — сохраняет ссылки/указатели; limits_ = config.initial_limits; metrics_ → metrics_->set_runtime_limits(limits_).
+- **limits()** — под limits_mu_: return limits_.
+- **fail(status, message, headers, reason, param)** — metrics_ → record_rejection(reason). return make_json_response(status, error_body(status, message, param), headers).
+- **fail_router(status, fallback_message, headers, code_override, reason_override)** — code = code_override > 0 ? оно : map_router_status(status.error). return fail(code, sanitize_admin_router_detail(status, config_.zdr, fallback_message), headers, reason_override.value_or(reject_reason_for_status(code))).
+- **on_request(request, headers, cancel)** — error_headers = копия headers. try:
+  - matched = match_route(request.path, true, true); !matched.route → fail(404, "no admin route for <method> <path>", headers, not_found).
+  - route = *matched.route. max_body = route.max_body_bytes > 0 ? оно : k_admin_route_max_body_bytes. body.size() > max_body → fail(413, "admin request body exceeds 64 KiB limit", payload_too_large).
+  - !route_allows_method(route, method, true) → headers += Allow: allow_header_for(route, true, false); fail(405, "method not allowed", bad_request).
+  - switch route.id: admin_requests → on_requests_list. admin_limits → PATCH ? on_patch_limits : on_get_limits. admin_drain → on_drain. admin_resume → on_resume. admin_cache_flush → on_cache_flush. admin_cache_park → on_cache_park. admin_models_{load,unload,sleep,wake} → on_model_op(route.id, ...). admin_lora_load → on_lora_load. admin_lora_unload → on_lora_unload. admin_request_cancel → on_request_cancel(matched.param). Прочие RouteId (livez, ready, chat_completions, и т.д.) → fail(404, not_found). По умолчанию — тот же 404.
+  - catch exception → fail(500, zdr ? "internal error" : e.what(), error_headers, internal_error). catch (...) → fail(500, "internal error", ...).
+- **on_drain(request, headers, cancel)** — parse_admin_body_common(allow_empty = true) → fail(400, error). "wait" не boolean → 400 "'wait' must be a boolean"; wait = bool. timeout_s = opt_timeout.value_or(30.0). epoch = gate_.start_drain(metrics_). timed_out = wait ? gate_.wait_drain(epoch, timeout_s, cancel) : false. current = gate_.phase(); inflight = gate_.in_flight(). return 200 {status: ok, phase: name_of(current), in_flight, timed_out}.
+- **on_resume(headers)** — !gate_.resume(metrics_) → fail(409, "cannot resume server in current phase", conflict). return 200 {status: ok, phase}.
+- **on_cache_flush(request, headers, cancel)** — parse_admin_body_common(allow_empty = true). "tier" не строка → 400 "'tier' must be a string"; tier_str = lower(trim). mask = tier::parse_tier_mask(tier_str); !mask → fail(400, "invalid tier (expected all, l1, l2, or l3)", bad_request, param "tier"). status = caches_ ? caches_->clear_all(model, *mask, cancel, timeout_s) : router_.clear_caches(...). !status.ok() → fail_router(status, "cache flush failed"). return 200 {status: ok, model: model.empty() ? "all" : model, tier: tier_str}.
+- **on_cache_park(request, headers, cancel)** — parse_admin_body_common(allow_empty = true). parked = 0. status = router_.force_park_caches(model, &parked, cancel, timeout_s). !ok → fail_router(status, "cache park failed"). return 200 {status: ok, model, parked}.
+- **on_model_op(route_id, request, headers, cancel)** — parse_admin_body_common(allow_empty = true). target пуст → router_.default_model_id(). status = {unsupported, "unsupported model operation"}; route_id == admin_models_load → router_.load(target, cancel); unload → router_.unload(target, cancel, timeout_s); sleep → router_.sleep(target, cancel, timeout_s); wake → router_.wake(target, cancel). !ok → fail_router(status, "model operation failed"). snapshot = router_.find(target); phase_name = snapshot ? name_of(snapshot->phase) : "unknown". return 200 {status: ok, model: target, state: phase_name}.
+- **on_lora_load(request, headers, cancel)** — config_.canonical_lora_dir пуст → 403 forbidden. parse_admin_body_common(allow_empty = false). model пуст → default_model_id(). !router_.has_model(model) → 404 unknown_model.
+  - id_field = find_non_null("adapter_id"); !is_string || пуст → 400 "'adapter_id' must be a non-empty string". path_field = "path"; !is_string → 400 "'path' must be a string".
+  - strength: find_non_null("strength"); задан: !is_number || is_boolean → 400 "'strength' must be a finite number"; strength = get<double>. !isfinite || < −10 || > 10 → 400 "'strength' must be finite and in [-10, 10]".
+  - resolve_lora_path(config_.canonical_lora_dir, request_path, resolved, path_status, error) → fail: reject = path_status == 404 ? not_found : reject_reason_for_status(path_status); fail(path_status, error, reject).
+  - router_.mutate_loras(model, лямбда, cancel, timeout_s): по loras: existing.id == adapter_id → duplicate = true; {busy, "duplicate adapter_id '<id>'"}. loras.size() ≥ 4 → {unsupported, "maximum of 4 stacked LoRA adapters exceeded"}. Повторный resolve_lora_path (re-verify под локом роутера): fail → revalidate_status = recheck_status; {unsupported, recheck_error}. loras.push_back(LoraAdapterSpec{id, path = rechecked, strength = float, mode = folded}); {none, {}}.
+  - !status.ok() → fail_router(status, "LoRA load failed", headers, revalidate_status > 0 ? revalidate_status : (duplicate ? 409 : 0)).
+  - return 200 {status: ok, model, adapter_id}.
+- **on_lora_unload(request, headers, cancel)** — canonical_lora_dir пуст → 403 forbidden. parse_admin_body_common(allow_empty = false). model пуст → default. !has_model → 404. adapter_id не строка/пуст → 400.
+  - mutate_loras: before = loras.size(); erase-remove id == adapter_id; size == before → missing = true; {unknown_model, "unknown adapter_id '<id>'"}; иначе {none, {}}.
+  - !ok → fail_router(status, "LoRA unload failed", headers, missing ? 404 : 0, missing ? not_found : nullopt).
+  - return 200 {status: ok, model, adapter_id}.
+- **on_requests_list(headers)** — requests = array. append_snapshot(s): protocol = chat_ ? chat_->protocol_for_job(s.job_id) : "". push {job_id, request_id, trace_id, model, protocol, phase, prompt_tokens, reused_tokens, prefill_done, prefill_total, generated_tokens, elapsed_s, queue_wait_s, tok_s, cancel_requested}. По router_.in_flight_requests(): append. chat_ → по chat_->pending_requests(): append. return 200 {requests}.
+- **on_request_cancel(id, headers)** — cancelled = router_.cancel_request(id, admin_cancel). !cancelled && chat_ → chat_->cancel_pending(id, admin_cancel). !cancelled → 404 "request not found: <id>" not_found. return 200 {status: cancelled, id}.
+- **on_get_limits(headers)** — под limits_mu_: return 200 limits_to_json(limits_).
+- **on_patch_limits(request, headers)** — parse_json_object(body, allow_empty = false, zdr) → fail(400, error). k_allowed = {max_queue, max_batch, max_connections, rpm_limit, tpm_limit}; неизвестный ключ → fail(400, "unknown limit field: <k>", bad_request, param k).
+  - Под limits_mu_: candidate = limits_. max_supported_batch = router_.active_max_batch(). parse_strict_int: max_queue ∈ [0, 4096]; max_connections ∈ [1, 65536]; rpm_limit ∈ [0, 10000000]; tpm_limit ∈ [0, 1000000000] — ошибка → fail(400, error).
+  - body.contains("max_batch") → parse_strict_int ∈ [1, max_supported_batch] (ошибка → fail 400 bad_request param max_batch); !router_.set_max_batch_limit(candidate.max_batch) → fail(400, "engine rejected requested max_batch", bad_request, max_batch).
+  - candidate.max_queue != limits_.max_queue → router_.set_max_queue. max_connections изменился && public_server_ → set_max_connections. rpm/tpm изменились && rate_limit_ → rate_limit_->set_limits.
+  - limits_ = candidate; metrics_ → set_runtime_limits. return 200 limits_to_json(limits_).
