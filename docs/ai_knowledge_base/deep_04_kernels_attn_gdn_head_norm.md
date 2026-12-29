@@ -2376,3 +2376,259 @@ Slot-варианты всех GDN-ядер для spec-batch (BucketInput/SlotI
 - **`derive_gdn_tree_plan(const TreeSpec& ts, int n_tok) → GdnTreePlan`** — GdnTreePlan plan{}; derive_gdn_tree_plan_to(ts, n_tok, plan.load_slots_u64, plan.save_slots_u64, plan.gdn_anc); return plan.
 - **`validate_tree_spec(const TreeSpec& ts, int max_nodes = k_max_tree_nodes, int max_stack = 6) → bool`** (inline host) — max_nodes < 1 || max_nodes > k_max_tree_nodes || max_stack < 0 → false. n = ts.num_nodes; n < 1 || n > max_nodes → false. ts.parent[0] != −1 || ts.depth[0] != 0 || ts.attn_mask[0] != 1 → false. Для i ∈ [1, n): p = ts.parent[i]; p < 0 || p ≥ i → false; ts.depth[i] != ts.depth[p] + 1 → false; ts.attn_mask[i] != (ts.attn_mask[p] | (1 << i)) → false; expected_child[p] |= 1 << i. ts.max_depth != max(depth) → false. ts.child_mask[i] != expected_child[i] → false. Поддерева: sub_sz[i] = 1; i = n−1..1: sub_sz[ts.parent[i]] += sub_sz[i]. Стек открытых узлов (неперекрывающиеся DFS-интервалы): open_node[0] = 0; open_end[0] = sub_sz[0]; sub_sz[0] != n → false. i = 1..n−1: while (open_top ≥ 0 && open_end[open_top] == i) --open_top; open_top < 0 → false; ts.parent[i] != open_node[open_top] → false; end_i = i + sub_sz[i]; end_i > open_end[open_top] → false; push (i, end_i). Глубина стека: last_child[i] = cm != 0 ? 63 − countl_zero(cm) : −1; t = 0..n−1: p = (t > 0) ? ts.parent[t] : −1; t > 0 && p ≥ 0 && p != t − 1 && t == last_child[p] → sp == 0 ? false : --sp; popcount(ts.child_mask[t]) ≥ 2 → ++sp, peak_sp = max. return peak_sp ≤ max_stack.
 
+## src/kernels/head/bitmask.cu (53 строки)
+
+Применение битовой маски допустимых токенов к logits: −CUDART_INF_F в запрещённые позиции словаря. `seppia::kernels::head` (анонимный неймспейс + extern). Зависит от head.h (bitmask_words, Stream).
+
+### Константы
+`k_bitmask_block_threads = 256`; `k_bitmask_warps_per_block = 8` (256/32).
+
+### Ядро
+- **`apply_bitmask_kernel`** — `__launch_bounds__(256)`; (logits float*, bitmask uint32*, vocab, logits_stride_elems int64, bitmask_stride_words). row = blockIdx.y; warp_in_block = tid >> 5; lane = tid & 31; word_idx = blockIdx.x·8 + warp_in_block; base_token = word_idx << 5; base_token ≥ vocab → return. word = bitmask[row·bitmask_stride_words + word_idx]; word == 0xFFFFFFFF → return (масшировать нечего). token = base_token + lane; token < vocab && ((word >> lane) & 1u) == 0 → logits[row·logits_stride_elems + token] = −CUDART_INF_F. (Один варп на 32-битное слово маски.)
+
+### Extern API
+- **`apply_bitmask(logits, bitmask, rows, vocab, logits_stride_elems, bitmask_stride_words, stream)`** — SEPPIA_CHECK(logits && bitmask, "head::apply_bitmask: null pointer"); CHECK(rows > 0 && vocab > 0, "head::apply_bitmask: rows and vocab must be positive"); CHECK(logits_stride_elems ≥ vocab, "head::apply_bitmask: logits_stride_elems < vocab"); words = bitmask_words(vocab); CHECK(bitmask_stride_words ≥ words, "head::apply_bitmask: bitmask_stride_words < ceil(vocab/32)"); grid_x = ceil_div(words, 8); grid = (grid_x, rows); apply_bitmask_kernel<<<grid, 256, 0, stream>>>; CUDA_CHECK(cudaGetLastError()).
+
+## src/kernels/head/head_device.cuh (347 строк)
+
+Device/host-хелперы head-ядер: RNG (splitmix64), Gumbel-выборка, transform_logit, блочные редукции, warp-сортировка, sparse top-k sempling. `seppia::kernels::head::detail`.
+
+### Константы
+`k_block = 1024`; `k_warps = 32`; `k_fast = 256`; `k_fast_warps = 8`; `k_mass_one = 1099511627776.0` (= 2^40); `k_min_sampling_temperature = 1e-6f`.
+
+### Функции
+- **`is_greedy_params(SamplingParams p) → bool`** — !(p.temperature ≥ 1e-6) || p.top_k == 1.
+- **`WorkspaceView`** — {SelectPartialsView select; SoftmaxPartialsView softmax; TruncStateView trunc; VerifyInternalView verify; uint32_t* select_done; softmax_done; trunc_done}.
+- **`bind_workspace_view(Workspace ws, int rows) → WorkspaceView`** — SEPPIA_CHECK(scratch != null && scratch_bytes ≥ need.scratch_bytes, "head: insufficient workspace scratch"); CHECK(counters...); bind_workspace(ws, rows); select/softmax/trunc/verify из bw; select_done = ws.counters; softmax_done = +rows; trunc_done = +2·rows.
+- **`fast_parts_for(int rows) → int`** — rows ≤ 1 → 128; ≤ 2 → 64; иначе 32.
+- **`splitmix64_u64(x)`** — x += 0x9E3779B97F4A7C15; x = (x ^ (x >> 30))·0xBF58476D1CE4E5B9; x = (x ^ (x >> 27))·0x94D049BB133111EB; return x ^ (x >> 31).
+- **`random64(seed, counter, row, index)`** — k = splitmix64(seed ^ (counter·0xD1B54A32D192ED03)); return splitmix64(k ^ ((row << 32) | index)).
+- **`random_bits(seed, counter, row, index) → uint32_t`** — (uint32)(random64 >> 40).
+- **`gumbel(seed, counter, row, index) → float`** — k = random64; z = min(__clzll(k), 40); m = (float)(k >> (40 − z)) + (z == 40 ? 0.5f : 0); v = m·int_as_float((127 − 24 − z) << 23); e = v < 0.5 ? −log1pf(−v) : −logf(1 − v); return −logf(e). (Комментарий: 64-bit floating-point uniform сохраняет 24 значащих бита до 2^-64 для точных far-tail Gumbel-выборок.)
+- **`transform_logit(x, softcap, inv_softcap, inv_t) → float`** — x == −inf → −inf; softcap > 0 → x = fmul_rn(tanhf(fmul_rn(x, inv_softcap)), softcap); return fmul_rn(x, inv_t).
+- **`fixed_mass(float p) → u64`** — (u64)((double)p · 2^40).
+- **`min_p_order_key(float zmax, float min_p) → u32`** — min_p ≤ 0 → 0; min_z = min_p ≥ 1 ? zmax : fminf(zmax + logf(min_p), zmax); return float_order_key(min_z).
+- **`better(value, index, best_value, best_index) → bool`** — value > best || (value == best && index < best_index). **`update_best(...)`** — при better → запись.
+- **`for_each_part<Fn>(row, vocab, parts, b, fn)`** — обход срезка строки: row 16-байт-выровнен → float4-путь (v4 = vocab >> 2; chunk4 = ceil(v4/parts); q0 = b·chunk4; q1 = min(v4, (b+1)·chunk4); q = q0 + tid; q < q1; q += k_fast (256): emit f.{x,y,z,w} на base+0..3; хвост: b == parts − 1 → tv = (v4 << 2) + tid < vocab → emit). Не выровнен → скалярный путь (chunk = ceil(vocab/parts); v = b·chunk + tid; v < min(vocab, (b+1)·chunk); v += 256).
+- **`Reduce`** — {float f[32]; int i[32]; float bf; int bi}. **`FastReduce`** — {float f[8]; int i[8]; bool last}.
+- **`warp_argmax(v, i)`** — shfl_xor 16/8/4/2/1 + update_best.
+- **`block_sum(v, r)`** — warp_reduce_sum; lane 0 → r.f[wid]; __syncthreads; tid 0 → bf = Σ r.f; __syncthreads; return bf. **`block_max`** — аналогично с fmaxf. **`block_argmax(v, i, r)`** — warp_argmax; r.f/r.i по варпам; tid 0 → best по update_best; return r.bi.
+- **`fast_argmax(v, i, r)`** — warp_argmax; r.f/r.i; tid 0 → update_best по k_fast_warps варпам (in-place v/i).
+- **`finish_nparts(done, parts, r) → bool`** — __syncthreads; tid 0 → r.last = (splitk_arrive_last_u32(done, 0, parts) != 0); __syncthreads; return r.last.
+- **`fast_max(v, r)` / `fast_sum(v, r)`** — warp-редукция; r.f[wid]; все потоки читают r.f[0..7] и редукция.
+- **`warp_sort_desc_32(val, id, lane)`** — битонная сортировка 32 lane по убыванию (tie: меньший id): size = 2..32 (<<= 1); dir = (lane & size) == 0; stride = size/2..1: shfl_xor ov/oid; upper = (lane & stride) != 0; o_better = ov > val || (ov == val && oid < id); want_other = (upper == dir) ? !o_better : o_better; if (want_other && (ov != val || oid != id)) → swap.
+- **`warp_inclusive_sum(v, lane)`** — shfl_up 1..16.
+- **`warp_sample_sparse_topk(val, cid, k_elems, temperature, top_k_req, top_p, u, lane, sparse_ids_out, sparse_probs_out, top_prob_out = null) → int32_t`** — val NaN → −inf; warp_sort_desc_32. k_keep = (top_k_req > 0 && < k_elems) ? top_k_req : k_elems. max_val = shfl(val, 0); не > −inf или !isfinite → lane < k_elems: ids = −1, probs = 0; top_prob_out (lane 0) = 0; return −1. inv_t = 1/max(temperature, 1e-6); w = (lane < k_keep && cid != INT_MAX && val > −inf) ? expf((val − max_val)·inv_t) : 0; z = warp_reduce_sum(w); p = (z > 0 && finite) ? w/z : (lane == 0 ? 1 : 0). top_p ∈ (0, 1): cdf = warp_inclusive_sum(p); prev_cdf = cdf − p; keep = lane == 0 || (lane < k_keep && prev_cdf < top_p); !keep → p = 0; z2 = sum; p = p/z2 (renorm). lane < k_elems: sparse_ids_out[lane] = (p > 0 && cid != INT_MAX) ? cid : −1; sparse_probs_out[lane] = (cid != INT_MAX) ? p : 0. top_prob_out (lane 0) = p. scdf = warp_inclusive_sum(p); gt_mask = ballot((lane < k_keep) && (p > 0) && (scdf > u)); nz_mask = ballot((lane < k_keep) && (p > 0)); chosen_lane = gt_mask ? (ffs(gt_mask) − 1) : (nz_mask ? (31 − clz(nz_mask)) : 0); chosen_tok = shfl(cid, chosen_lane); return chosen_tok != INT_MAX ? chosen_tok : −1. (Gumbel-max через равномерную u: первый кандидат с CDF > u.)
+- **Объявления**: `launch_select_gumbel_logit(logits, rows, vocab, stride, softcap, inv_t, seed, counter, thr, ws (WorkspaceView), out int32*, stream)`; `launch_qstats(draft_logits, rows, vocab, stride, temperature, ws, qstats_out float*, stream)`.
+
+## src/kernels/head/head.h (344 строки)
+
+Публичный API head-ядер: argmax/sampling/verify, workspace, slot-сэмплинг, модификаторы, tree-верификация. `seppia::kernels::head`. Зависит от core/math.h, kernels/common/{slot_input,tree_spec}.h, seppia/{draft,types}.h.
+
+### Константы
+`k_fast_parts = 256`; `k_split_fast_max_rows = 8`; `k_fast_max_rows = k_max_tree_nodes`; `k_max_batch_decode_m = 32`; `k_max_rows = k_max_spec_verify_rows`; `k_residual_span = 1024`; `k_max_residual_blocks = 512`; `k_max_sparse_topk = 32`; `k_workspace_align_bytes = 256`; `k_max_pruned_topk = 64`.
+
+### Структуры (все trivially copyable, static_assert)
+- **`WorkspaceBytes`** — {size_t scratch_bytes; counter_bytes}.
+- **`Workspace`** — {void* scratch; scratch_bytes; uint32_t* counters; counter_bytes}.
+- **`SamplerRng`** — {uint64_t seed; counter}.
+- **`SamplingParams`** — {temperature = 1.0f; top_k = 0; top_p = 1.0f; softcap = 0.0f; min_p = 0.0f}.
+- **`PenaltyParams`** — {presence = 0; frequency = 0; repeat = 1.0f}.
+- **`SlotSampling`** — {params; penalties; rng_seed; rng_counter; forced_token_id = −1; logprobs_top_k = 0; has_bitmask; has_modifiers; has_gumbel_coupling; want_logprobs} (+ !polymorphic).
+- **`AcceptResult`** — {int32_t accepted; next}.
+- **`VerifyScratch`** — {float* probs_f32; resid_f32; const float* draft_qstats_f32; const int32_t* forced_target_dev}.
+- **`SelectPartialsView`** — {float* v; int32_t* i}. **`SoftmaxPartialsView`** — {m; s; zmax; sum}. **`TruncStateView`** — {u64* mass; u64* above; u32* hist; u32* prefix; i32* remaining; u32* kth; u32* min_thr; u32* thr; i32* nocut; f32* zmax; sum; kept; m; s}. **`VerifyInternalView`** — {i32* target_argmax; f32* uniforms; qstats; residual_ws}. **`BoundWorkspace`** — {sel; sm; tr; vi; counters}. **`SlotModifierArgs`** — {counts_dev; bias_ids_dev; bias_vals_dev; penalties; num_biases; has_penalties} (+ asserts).
+
+### constexpr-функции размеров workspace
+- **`select_partials_bytes(rows)`** — align_up(r·256·(4 + 4), 256). **`softmax_partials_bytes(rows)`** — align_up(r·(2·256 + 2)·4, 256). **`trunc_state_bytes(rows)`** — u64: r·257·8; u32: r·(256 + 2·256 + 9)·4; align_up(сумма, 256). **`verify_internal_bytes(rows)`** — align_up(r·(4 + 3·4) + 512·4, 256). **`workspace_bytes(max_rows)`** — r = min(max_rows, k_max_rows); scratch = сумма четырёх; counters = align_up(3·r·4, 256). **`verify_probs_bytes(max_m, vocab)`** — align_up(max_m·vocab·4, 256). **`verify_resid_bytes(vocab)`** — align_up(vocab·4, 256). **`bitmask_words(vocab)`** — ceil_div(vocab, 32). **`bitmask_stride_words(vocab)`** — align_up(bitmask_words·4, 256)/4.
+
+### Функции
+- **`bind_workspace(ws, rows) → BoundWorkspace`** (inline) — rows ≤ 0 || scratch == null → пустой. Layout: sel (v: r·256 float; i после); sm (m: r·256; s: r·256; zmax: r; sum: r); tr (mass: r·256 u64; above: r; hist: r·256 u32; prefix: r; remaining: r i32; kth: r; min_thr: r; thr: r; nocut: r i32; zmax: r; sum: r; kept: r; m: r; s: r·256); vi (target_argmax: r i32; uniforms: r; qstats: r; residual_ws: qstats + 2r); counters = ws.counters.
+- **`argmax(logits, rows, vocab, logits_stride_elems, out int32*, ws, stream)`**.
+- **`sampling_probs(logits, rows, vocab, stride, params, probs float*, ws, stream)`**.
+- **`sample(logits, rows, vocab, stride, params, rng SamplerRng&, out, ws, stream)`**.
+- **`uniform(n, rng, out float*, stream)`**.
+- **`verify_accept(target_logits, m, vocab, target_stride_elems, proposal draft::Proposal, params, rng, scratch VerifyScratch, out AcceptResult, ws, stream)`**.
+- **`apply_bitmask(logits, bitmask, rows, vocab, logits_stride_elems, bitmask_stride_words, stream)`**.
+- **`update_token_counts(counts uint32*, tokens int32*, count_tokens, delta, vocab, stream)`**.
+- **`verify_accept_greedy(target_argmax, m, proposal, out, stream)`**.
+- **`sample_sparse_topk(cand_ids_dev, cand_logits_dev, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, out_token_dev, sparse_ids_out_dev, sparse_probs_out_dev, stream, top_prob_out_dev = null)`**.
+- **`sample_topk(topk_ids, topk_vals, rows, top_k, params, rng, out, stream)`**.
+- **`verify_accept_topk(topk_ids, topk_vals, m, top_k, proposal, params, rng, out, stream)`**.
+- **`verify_accept_tree_greedy(target_argmax, tree_spec TreeSpec*, accept_out, commit_out TreeCommit*, emitted_out, stream)`**.
+- **`verify_accept_tree_topk(topk_ids, topk_vals, top_k, tree_spec, params, rng_seed, rng_counter, accept_out, commit_out, emitted_out, stream)`**.
+- **`apply_slot_modifiers_slots(logits_dev, bucket_slots, vocab, logits_stride_elems, slots_dev SlotInput*, modifiers_dev SlotModifierArgs*, draft_tokens_dev, stream)`**.
+- **`verify_coupled_argmax_slots(target_argmax_dev, bucket_slots, vocab, slots_dev, sampling_dev SlotSampling*, draft_tokens_dev, out_tokens_dev, out_accepted_dev, out_errors_dev SlotError*, stream, slot_trees_dev = null, out_commits_dev SlotTreeCommit* = null)`**.
+- **`verify_coupled_topk_slots(topk_ids_dev, topk_vals_dev, top_k, bucket_slots, vocab, slots_dev, sampling_dev, draft_tokens_dev, out_tokens_dev, out_accepted_dev, out_errors_dev, stream, slot_trees_dev = null, out_commits_dev = null)`**.
+- **`sample_slots(logits_dev, bucket_slots, vocab, logits_stride_elems, slots_dev, sampling_dev, bitmasks_dev, bitmask_stride_words, out_tokens_dev, out_accepted_dev, out_errors_dev, ws, stream)`**.
+- **`verify_coupled(logits_dev, bucket_slots, total_rows, vocab, logits_stride_elems, slots_dev, sampling_dev, draft_tokens_dev, bitmasks_dev, bitmask_stride_words, out_tokens_dev, out_accepted_dev, out_errors_dev, ws, stream, slot_trees_dev = null, out_commits_dev = null)`**.
+- **`apply_logit_softcap(logits, elems, output_multiplier, softcap, stream)`**.
+
+## src/kernels/head/penalties.cu (52 строки)
+
+Обновление счётчиков токенов для presence/frequency-penalty: инкремент через atomicAdd, декремент через CAS-цикл с клипом в 0. `seppia::kernels::head`.
+
+### Константы
+`k_count_threads = 128`.
+
+### Ядро
+- **`update_token_counts_kernel`** — `__launch_bounds__(128)`; (counts uint32*, tokens int32*, count_tokens, delta, vocab). idx = blockIdx.x·128 + tid; idx ≥ count_tokens → return. token_id = tokens[idx]; token_id < 0 || ≥ vocab → return. delta > 0 → atomicAdd(&counts[token_id], (uint32)delta); return. dec = (uint32)(−delta); old = counts[token_id]; цикл while (old > 0): next = old > dec ? old − dec : 0; prev = atomicCAS(&counts[token_id], old, next); prev == old → break; иначе old = prev. (CAS-цикл: декремент без underflow; при гонке повтор с актуальным old.)
+
+### Extern API
+- **`update_token_counts(counts, tokens, count_tokens, delta, vocab, stream)`** — SEPPIA_CHECK(count_tokens ≥ 0 && vocab > 0, "head::update_token_counts: invalid dimensions"); count_tokens == 0 || delta == 0 → return; SEPPIA_CHECK(counts && tokens, "head::update_token_counts: null pointer"); blocks = ceil_div(count_tokens, 128); update_token_counts_kernel<<<blocks, 128, 0, stream>>>; CUDA_CHECK(cudaGetLastError()).
+
+## src/kernels/head/pruned_unembed.cu (3825 строки) — часть 1: константы, scratch, device-хелперы
+
+Пра́uned top-k/argmax по unembedding-матрице W (vocab×hidden) без полного прохода: предвычисленный индекс (plane01/plane2/plane3 битовые плоскости + meta) сужает кандидатов до верхнего порога, затем точный dot только по выжившим. `seppia::kernels::head::pruned`. Алгоритм: (1) build — mu (средний вектор строк), residual d = w_row − mu, квантизация знака в 3 кодовых книги (OLS a0,a1,a2 + a3), битовые плоскости sign-битов; (2) query — квантизация x в b16/s8-плоскости, пороги thresh_raw; (3) pass1 — MMA-dot (b1 xor-popc или s8) по plane01(+plane2) → оценка est; (4) seed — точный dot по top-кандидатам; (5) filter/refine2/refine3 — отсев по радиусам r2/r3/r4 с eps; (6) verify — точный dot выживших, argmax/topk.
+
+### Константы
+`k_seed_top = 16`; `k_seed_topk_pool = 128`; `k_step_opt3 = 0.586f`; `k_bound_eps = 2e-3f`; `k_rad_pad = 1.0002f`; `k_err_rel_pad = 2e-4f`; `k_softcap_safe_ratio = 8.3f`; `k_b16_max = 65535`; `k_s8_qmax = 16319`.
+
+### ScratchHeader (alignas(256), static_assert sizeof ≤ k_header_bytes)
+Поля (все массивы длины k_max_batch_rows): `h_norm`, `h_hat_norm`, `h_err_eps`, `h_delta`, `mu_dot_h`, `thresh_raw` (float); `h_sum_q` (int32); `best_packed` (u64, pack_argmax); `cta_cand_est[m][k_max_ctas]` (float), `cta_cand_row[m][k_max_ctas]` (int32), `cta_lse_m/cta_lse_z[m][k_max_ctas]` (float); `seed_topk_vals/seed_topk_ids[m][k_max_top_k]`; скаляры `surv2_count`, `surv3_count`, `surv4_count`, `done_ctas` (uint32), `active_k` (int32).
+- **`hdr_b_planes(hdr)`** — указатель на b-плоскости сразу за заголовком (+k_header_bytes), uint4* (b16) или uint2* (s8).
+
+### ScratchView / bind_view
+- **`ScratchView`** — {ScratchHeader* hdr; float* est; int32_t* surv2_rows/surv3_rows/surv4_rows; uint32_t* surv2_masks/surv3_masks/surv4_masks; float* topk_vals_stage; int32_t* topk_ids_stage}.
+- **`bind_view(ws, max_m, rows, cols)`** — линейная раскладка: hdr; p += k_header_bytes + b_planes_bytes(cols); est = float[max_m·rows] (align k_align_bytes); surv*_rows = int32[3·rows]; surv*_masks = uint32[3·rows]; topk_vals_stage = float[max_m·k_max_ctas·k_max_top_k]; topk_ids_stage — следом.
+
+### MMA-хелперы
+- **`mma_m16n8k256_b1_xor(d[4], a[4], b0, b1)`** — PTX `mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc` (только __CUDA_ARCH__ ≥ 1000): d += popc(a XOR b); lane-map: d[0..3] = строки (g, g+8) × столбцы (2t, 2t+1).
+- **`mma_m16n8k32_s8(d[4], a[4], b0, b1)`** — PTX `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` (s8 × s8 → s32).
+- **`unpack_4bits_to_s8x4(word, shift)`** — ((word>>shift)&0xF)·0x00204081 & 0x01010101: 4-битное поле → 4 байта-знака.
+- **`pack_s8x4(q0..q3)`** — упаковка 4×int8 в u32 (little-endian байты).
+- **`finish_s8_dot(acc_hi, acc_lo, sum_q, delta)`** — delta · (2·(128·acc_hi + acc_lo) − sum_q): пересчёт s8-пары (hi+128, lo) в исходный квант.
+- **`mma_s8_plane_step(acc, w[4], bp, shift)`** — unpack_4bits_to_s8x4 по 4 смещениям → mma_m16n8k32_s8.
+- **`mma_s8_plane_accum<k_b_lanes>(acc, w, b_tile[8][k_b_lanes], lane)`** — 8 шагов по smem-плитке.
+- **`mma_s8_plane_accum_gmem<k_b_lanes, k_unroll>(acc, w, b_tile, lane)`** — то же из gmem (stride 32·s); k_unroll=false → `#pragma unroll 1`.
+- **`ld_u2_stream(ptr, pol)`** — l2::ld_stream_u2<Evict::first>.
+- **`pack_f16x2_ru(a, b)`** — two half с round-up; >65504 → 0x7C00 (inf).
+- **`normalize_zero(v)`** — −0 → +0.
+- **`apply_softcap(v, softcap)`** — softcap > 0: tanhf(round_bf16(v)/softcap)·softcap; normalize_zero.
+
+### LSE (log-sum-exp) и packing
+- **`LseState`** — {float m; float z}. **`make_empty_lse()`** — {−inf, 0}.
+- **`unpack_argmax_score(packed)`** — k = upper32; u = (k & 0x80000000) ? k & 0x7FFFFFFF : ~k; reinterpret float. (Обратный порядок float_order_key.)
+- **`lse_merge(a, b)`** — b.z ≤ 0 → no-op; a.z ≤ 0 → a = b; иначе стандартный merge: a.z = fmaf(a.z, exp(a.m−b.m), b.z), m = max.
+- **`lse_update(a, v)`** — merge с {v, 1.0}, если isfinite(v).
+- **`lse_warp_reduce<k_stride>(a)`** — shfl_xor от 16 до k_stride, lse_merge.
+- **`bf16_prev(x)`** — предыдущий bf16 (для строгих границ): биты b; (b & 0x7FFF) == 0 → −0x00800000; знак → b+1, иначе b−1.
+
+### Битовые dot-хелперы (b16 planes)
+- **`fold_b16_lane(lo[4], hi[4], base, t)`** — (lo[base] << 2t) + (lo[base+1] << (2t+1)) + (hi[base] << (2t+8)) + (hi[base+1] << (2t+9)): свёртка popc-аккумуляторов в индекс строки/столбца.
+- **`finish_b16_dot<H>(v, delta, h_rt)`** — bias = H·k_b16_max; v += shfl_xor(v,1); v += shfl_xor(v,2); return delta·(bias − 2v). (b16-код: u = 0..65535, знак-инверсия внутри кода.)
+- **`mma_b16_accum(a[4], bp, t, acc_a, acc_b)`** — два xor.popc mma (bp.x/y и bp.z/w) → dlo/dhi; acc_a += fold(…,0,t); acc_b += fold(…,2,t).
+
+### Декодирование весов
+- **`decode_s8tc_4<Fmt>(tile_ptr, r_in_tile, gth, hi16, out[4])`** — дешифровка s8tc_16x32-плиток: gid = r_in_tile & 7; is_hi_row = r_in_tile >> 3; lane = gid·4 + gth. Форматы: q4_0 (4 бита, −8 bias, half scale); q5_0 (4+1 бит через byte_perm qh); q8_0 (прямые s8); q3_k (2+1 бит, +0x7C ^ 0x80); q4_k/q5_k (4/5 бит + dm/minus: out = fmaf(dw, b, −dm)); q6_k (4+2 бита, −0x20); iq4_nl/iq4_xs (iq4nl_decode4_nibbles). Итог: out[j] = dw·(int8)(word>>8j) (или fmaf для k-форматов).
+- **`RowDecoder<Fmt, Layout>`** — row_major: Tile = dense::WeightTile<Fmt>; row_scale = Tile::load_row_scale; decode8 = load_block + decode8_f32. s8tc_16x32: row_scale = 1; decode8 — tile = data + (row>>4)·nblks + blk)·k_tb; decode_s8tc_4 дважды (lo/hi группы).
+- **`dot_wf8_bf16x8(wf[8], xv, acc)`** — 8 × fmaf(wf[j], bf16_lo/hi_to_f32(xv.x/y/z/w), acc).
+
+## src/kernels/head/pruned_unembed.cu — часть 2: точные dot-ядро, построение индекса, prep_query
+
+### Точные dot-функции (float-путь, без квантования)
+- **`exact_dot_partial_multi<Fmt,Layout,k_stride>(w, row, x_bf16, mask, gl, acc[k_max_rows])`** — обнуление acc; путь int8/fp8 row_major: q16-цикл по h_u16 = cols>>4 с `#pragma unroll 1`: WeightTile BlockState из __ldg(w_row + q16), decode8_f32(st, 0/8, wf), для каждого m с битом в mask: acc[m] = dot_wf8_bf16x8(wf, x4[m·h_u4 + 2q16(+1)], acc[m]). Иначе общий путь: q-цикл по cols>>3, RowDecoder::decode8.
+- **`exact_dot_warp_compact8<Fmt,Layout>(w, row, x_bf16, am (список строк), nm, lane, acc[k_max_rows])`** — варп по 32 lane: q16/q-цикл с шагом 32; для j < nm: dot по am[j].
+- **`exact_dot_warp_wide<Fmt,Layout>(w, row, x_bf16, am, nm, lane, s_acc_w)`** — lane < nm обнуляет s_acc_w[lane]; блоки по 32 tile-колонки; на каждый tile: decode по lane (valid), для j: d = dot; group_reduce_sum<32>; lane 0 накапливает сумму в s_acc_w[j].
+- **`exact_dot_partial<Fmt,Layout,k_stride>(w, row, x_m, gl)`** — частичная сумма для одного столбца-отрезка: int8/fp8 row_major — q16-цикл (decode8_f32 ×2, dot ×2); иначе q-цикл RowDecoder::decode8 + dot.
+
+### Ядра построения индекса
+- **`accum_mean_kernel<Fmt,Layout>`** — `__launch_bounds__(256)`; grid = mean_grid; smem blk_sum[k_k_tile_hidden]; r_start/r_end = доли строк по blockIdx.x; по 256-колоночным тайлам: обнуление blk_sum, по строкам r: row_scale + decode8 → blk_sum[q·8+j] += wf[j]·sc; atomicAdd(&mu_acc[col0+j], (double)blk_sum[j]).
+- **`finalize_mean_kernel`** — `__launch_bounds__(256)`, grid (1,256): mu[j] = mu_acc[j] / rows (double-деление).
+- **`solve_ols2(cols, g01, rhs0, rhs1, a0, a1)`** — 2×2 МНК: det = nd² − g01²; если det > 1e-3·nd²: inv = 1/det, a0 = (nd·rhs0 − g01·rhs1)·inv, a1 = (nd·rhs1 − g01·rhs0)·inv; иначе a0 = rhs0/nd, a1 = 0.
+- **`solve_ols3(cols, g01, g02, g12, rhs0..2, a0..a2)`** — 3×3 МНК через присоединённые миноры c00..c22; det = nd·c00 + g01·c01 + g02·c02; если |det| > 1e-3·nd³ — обратная матрица, иначе fallback solve_ols2 + a2 = 0.
+- **`build_index_kernel<Fmt,Layout>`** — `__launch_bounds__(128, 2)`; grid = ceil(rows/16) тайлов по 16 строк; smem tile_v[4][256]. На каждый варп (4 варпа × 4 подшага = 16 строк): r = r_base + sub·4 + warp; g = local_r & 7; is_rb = local_r >> 3. Пустые строки (r ≥ rows) → lane 0 пишет нули в plane01. Иначе: row_scale; sum_sq по декодированным w·scale − mu (warp_reduce_sum); w_norm = sqrt; rms = w_norm/sqrt(cols); step = k_step_opt3·rms; inv_step. Квантизация `quant_u(v)`: q = min(3, |v|·inv_step); код u = (v < 0) ? 3−q : 4+q. Ламбда decode_tile: тайл 32 lane × 8 = 256 значений в tv; emit_p012: u → биты b0/b1/b2 (знаки ±a0/±a1/±a2), g01/g02/g12/rhs0..2 accumulate; ballot → m0/m1/m2. plane01[kt·256 + plane·128 + m_lane·4 + comp]: plane 0 = b0, plane 1 = b1; comp = is_hi·2 + is_rb; plane2 (uint2 per kt·4+t): (m2_lo, m2_hi). Далее warp_reduce_sum g01/g02/g12/rhs → solve_ols3 (если step > 1e-12) → a0/a1/a2. emit_p3: res2 = v − (±a0 ± a1); res3 = res2 − (±a2); r2_sq/r3_sq/abs_r3; ballot(res ≥ 0) → plane3. r2 = sqrt(warp_reduce_sum(r2_sq))·k_rad_pad; r3 аналогично; a3 = warp_reduce_sum(abs_r3)/cols; r4: res4 = res3 − (res3 ≥ 0 ? a3 : −a3), r4_sq → r4 = sqrt·k_rad_pad. lane 0: meta01[r] = (a0, a1); meta2[r] = a2; r2_w[r] = pack_f16x2_ru(r2, w_norm); r3_w[r] = pack_f16x2_ru(r3, w_norm); meta3[r] = (a3, r4, w_norm, 0).
+
+### prep_query_kernel<H, k_use_s8>
+`__launch_bounds__((H > 0 ? H/256 : k_k_tile_count)·32)`; grid = m_count; smem: x_w[htiles_max][256], w_hsq/w_mx (float), w_mu (double), w_sumq (int32), scalar_out[2].
+1. Каждый варп по kt-тайлам: unpack_bf16x8 из x_bf16[m]; s_sq += v²; s_max = max|v|; s_mu += v·mu (double).
+2. Варп-редукции; wid 0: tot_sq/tot_mx/tot_mu → scalar_out[0] = h_norm = sqrt(tot_sq); scalar_out[1] = h_max; hdr->mu_dot_h[m] = tot_mu.
+3. `safe_quant_scale<k_qmax>(h_max, delta, inv_delta)` — k_qmax = k_use_s8 ? k_s8_qmax : k_b16_max.
+4. Второй проход по тайлам: квантизация x в b-плоскости:
+   - **s8-путь**: t = lane & 3; s = lane >> 2; quant4: q = clamp(rintf(v·inv_delta), ±k_s8_qmax); h_hat = delta·q; hat_sq += h_hat²; err_sq += (v−h_hat)²; sum_q += q; hi = ((q + 16448) >> 7) − 128; ql = q − 128·hi (разложение в 2×s8); pack_s8x4 hi/lo; запись в b_s8[grp·htiles + kt] по (s, col_hi/lo = 2(m&3)+{0,1}, t); при m == m_count−1 дополняется нулями до 8 колонок.
+   - **b16-путь**: u = clamp(rintf((v·inv_delta + k_b16_max)·0.5), 0, k_b16_max); h_hat = delta·(2u − k_b16_max); hat_sq/err_sq; для 16 бит: ballot по bit p → dst[half·2 + is_hi] = mask в b_planes[(m·htiles + kt)·32 + g·4 + t].
+5. Варп-редукции hat_sq/err_sq/sum_q; wid 0 lane 0: h_norm[m]; h_hat_norm[m] = sqrt(tot_hat)·k_rad_pad; h_err_eps[m] = sqrt(tot_err)·k_rad_pad + k_err_rel_pad·h_norm; h_delta[m] = delta; h_sum_q[m] (s8); best_packed[m] = 0; при m == 0: active_k = common::effective_top_k(active_k_dev ? *active_k_dev : row_stride, row_stride); surv2/3/4_count = 0; done_ctas = 0.
+
+### Вспомогательные device-функции
+- **`load_b_smem(hdr, m_count, htiles, dst)`** — копирование b-плоскостей в smem (n = m_count·htiles·32 uint4, шаг 256) + __syncthreads.
+- **`load_b_s8_smem<k_htiles_cap, k_mg, k_b_lanes>(hdr, htiles, dst[grp][kt][s][lane])`** — то же для s8-плоскостей (uint2, n = k_mg·htiles·8·k_b_lanes).
+- **`warp_reduce_best<k_min_off>(be, br)`** — shfl_xor от 16 до k_min_off: берёт (ov > be) || (ov == be && oi ≥ 0 && (br < 0 || oi < br)).
+- **`warp_reduce_or(v)`** — shfl_xor OR-редукция.
+- **`warp_sort32_desc(val, id, lane)`** — common::warp_bitonic_sort32_asc + shfl_xor(31) (разворот).
+- **`store_cta_best(we[8], wr[8], hdr, m)`** — slots = min(8, k_max_ctas/n_ctas); по каждому слоту: лучший из ещё не использованных (max по (est, row)); запись cta_cand_est/row[m][base+s].
+- **`emit_warp_survivors(keep, row, mask, lane, cnt_ptr, out_rows, out_masks)`** — ballot(keep); warp_off = atomicAdd(cnt, popc(active)) (lane 0); pos = warp_off + popc(active & ((1<<lane)−1)); запись out_rows/out_masks[pos].
+- **`store_cta_lse(wl[8], hdr, m)`** — слияние 8 LSE-состояний → cta_lse_m/z[m][blockIdx.x].
+- **`finish_pass1_m1_row<EmitProb>(t, ra, rb, rows, d0a, d1a, d0b, d1b, meta01, est_buf, best_e, best_r, mu_h, softcap, lse)`** — выбор строки r по t; e2 = m01.x·d0 + m01.y·d1; est_buf[r] = e2; обновление best; при EmitProb: lse_update(apply_softcap(e2 + mu_h, softcap)).
+- **`finalize_cta_best_m1<EmitProb>(best_e, best_r, warp, lane, warp_e, warp_r, lse, warp_lse, hdr)`** — warp_reduce_best; lse_warp_reduce<1>; lane 0 → warp_e/warp_r; warp 0 lane 0: store_cta_best + store_cta_lse.
+- **`finish_pass1_m_row_s8<EmitProb>(r, m, rows, m01, a2, c0_hi, c0_lo, c1_hi, c1_lo, c2_hi, c2_lo, sq, dlt, est_buf, best_e, best_r, mu_h, softcap, lse)`** — d0/d1/d2 = finish_s8_dot; e = m01.x·d0 + (m01.y·d1 + a2·d2); est_buf[m·rows + r] = e; best; lse при EmitProb.
+- **`load_plane_subblock<k_sb>(pa, pb, la, lb, sb, t, pol, wa_v, wb_v)`** — загрузка k_sb × (pa/pb) строк plane2/plane3 (uint2, поток Evict::first).
+- **`finish_refine2_m1(t, lane, la, lb, ra, rb, d2a, d2b, meta2, r3_w, hhn, heps, thr, hdr, est_buf, out_rows, out_masks)`** — e3 = a2·d2 + est_buf[my_r]; est_buf обновлён; rw = unpack_f16x2(r3_w[my_r]); keep = e3 + rw.x·hhn + rw.y·heps ≥ thr; emit_warp_survivors(keep, my_r, 1u, lane, &surv3_count, …).
+- **`eval_refine3_row(m3, d3, est, hhn, heps, thr)`** — m3.x·d3 + est + (m3.y·hhn + m3.z·heps) ≥ thr.
+
+## src/kernels/head/pruned_unembed.cu — часть 3: pass1/refine/verify ядра
+
+### pass1 ядра (оценка est по plane01[+plane2])
+Общая схема: grid = pass1_ctas; 256 потоков = 8 варпов; tile_idx = blockIdx·8 + warp по tiles по 16 строк (n_tiles = ceil(rows/16)); строки ra = r0 + g (g = lane >> 2), rb = r0 + g + 8; t = lane & 3.Plane01: uint4 на (kt, lane) — 2×128 бит знака (a0/a1) на kt-тайл 256 колонок; b-плоскости (кванты x) в smem или gmem; MMA m16n8k256 xor.popc (b16) или m16n8k32 s8.
+
+- **`pass1_plane01_b1_m1_kernel<H, EmitProb>`** — `__launch_bounds__(256, EmitProb ? 2 : 4)`; m == 1 (одна строка запроса). b-плоскости в smem (k_use_bsmem = H ≥ 0). Цикл kt с соft-префетчем следующего тайла (ld_stream_256b Evict::first); 4 × mma_m16n8k256_b1_xor (c0_lo/c0_hi для w0, c1_lo/c1_hi для w1); finish_b16_dot ×4 (d0a/d1a для ra, d0b/d1b для rb); finish_pass1_m1_row; в конце finalize_cta_best_m1.
+- **`pass1_plane012_b1_kernel<H, k_m_cap, EmitProb>`** — `__launch_bounds__(256, k_m_cap ≤ 4 ? 2 : 1)`; m ∈ [2..k_max_rows]; plane01 + plane2 (a2-бит) + plane3 нет; b-плоскости m × htiles × 32 uint4 в smem, если k_m_cap·k_htiles_cap·512 ≤ 32768; acc0a/acc0b/acc1a/acc1b/acc2a/acc2b на m; mma_b16_accum ×3 (a0, a1, a2-склейка {w2a.x, w2b.x, w2a.y, w2b.y}); finish_b16_dot ×6; e = m01.x·d0 + (m01.y·d1 + a2·d2); est_buf[m·rows + r]; best по m; финал: warp_reduce_best на m, warp_e/warp_r/warp_lse, store_cta_best/store_cta_lse для lane < m_count.
+- **`pass1_plane01_s8_m1_kernel<H, EmitProb>`** — `__launch_bounds__(256)`; s8-путь для m == 1; b_smem[1][htiles][8][8] uint2; mma_s8_plane_accum<8> (smem) или gmem-вариант; finish_s8_dot(c0[0], c0[1], sum_q, dlt) и т.д.; d0b/d1b через shfl_sync(..., g·4); finish_pass1_m1_row; finalize_cta_best_m1.
+- **`pass1_plane012_s8_kernel<H, k_m_cap, EmitProb>`** — `__launch_bounds__(256)`; s8 для m > 1; k_mg = (k_m_cap + 3)/4; b_smem[k_mg][htiles][8][32] если H ∈ (0, 2304]; c0/c1/c2[k_mg][4]; mma_s8_plane_accum<32> / gmem; finish_pass1_m_row_s8 для ra/rb; финал warp_reduce_best<4> + lse_warp_reduce<4>, g == 0 → warp_e[m][warp].
+- **`pass1_plane012_b1_wide_kernel<H, k_m_per_warp>`** — `__launch_bounds__(256, 2)`; широкий путь для m > k_max_rows: k_kt_blk = (H == 2048) ? 8 : ((H == 2304) ? 9 : 4); smem-буферы s_w0/s_w1/s_w2a/s_w2b[k_kt_blk][32] — загрузка тайлов plane01/plane2 через варпы, затем MMA по всем m ∈ [m_base, m_base + k_m_per_warp); grid = blockIdx по тайлам (шаг gridDim.x); финал: прямой zapis cta_cand_est/row[m][blockIdx.x].
+- **`pass1_plane012_s8_wide_kernel<H, k_warps>`** — `__launch_bounds__(k_warps·32, k_warps == 4 ? 6 : 4)`; s8-широкий; k_warps варпов, каждый грузит свою kt-долю; mma_s8_plane_accum_gmem<32, false>; m = warp·4 + t; финал прямой zapis.
+
+### seed ядра (точный dot кандидатов)
+- **`seed_exact_kernel<Fmt,Layout>`** — `__launch_bounds__(512, 1)`; grid = m; smem: top32_est/top32_row[32], sel_rows[16], seed_raw[16]. idx = lane·16 + warp; est/row из cta_cand (если row ≤ 0 → −inf/−1); 2 итерации warp_reduce_best → топ-32; warp 0: warp_sort32_desc → sel_rows[0..15] (16 кандидатов; дубликаты-пустышки 0x7FFFFFFF → −1). g16 = tid >> 4; gl = tid & 15; для g16 < 16: exact_dot_partial<…, 16>(w, r, x_m, gl); group_reduce_sum<16>·row_scale → seed_raw[g16]. tid 0: pack_argmax(apply_softcap(raw, softcap), r) → best_packed[m]; thresh_raw[m]: h_norm == 0 → 1e30; иначе v_floor = softcap > 0 ? min(bf16_prev(round_bf16(br)), softcap·k_softcap_safe_ratio) : br; thresh = v_floor − k_bound_eps·h_norm − 1e-4·|mu_h| − mu_h.
+- **`seed_topk_exact_kernel<Fmt,Layout>`** — `__launch_bounds__(512, 1)`; top-k семя: per_warp = (row_stride > 8) ? 8 : 4; pool_n = per_warp·16 (до 128); отбор по cta_cand → sel_rows; tid 0: компактизация + добор r_fill = 0.. до row_stride (без дублей); g16 = tid >> 4 по n_sel строкам: точный dot (exact_dot_partial<…,16>) → seed_vals (round_bf16_out → round_bf16); не-конечные → −inf + sel_rows = −1. Варпы 0–3: warp_sort32_desc по 32 → sm_vals/sm_ids (варпы 0–1) и sm_vals2/sm_ids2 (2–3); bitonic_merge64_load (два раунда: mirror + прямой) → топ-64; запись hdr->seed_topk_vals/ids[m][tid]; при tid == active_k − 1: thresh_raw[m] = v_floor − k_bound_eps·h_norm − 1e-4·|mu_h| − mu_h, v_floor = round_bf16_out ? bf16_prev(v) : v. Ранние выходы: !isfinite(h_norm) → vals = −inf, ids = 0x7FFFFFFF, thresh = +inf; h_norm == 0 → vals = 0, ids = tid, thresh = 1e30.
+
+### filter и refine ядра
+- **`filter_kernel<k_stage>`** — `__launch_bounds__(256)`; k_stage 2 (m == 1) или 3; smem thr/hhn/heps[m_count]; grid-stride по строкам r (шаг gridDim·256): stage 2 — e = est_buf[r]; mask = (e + rw.x·hhn[0] + rw.y·heps[0] ≥ thr[0]); stage 3 — по каждому m: est_buf[m·rows + r], mask |= 1 << m; emit_warp_survivors → surv2_count/surv3_count.
+- **`refine_plane2_b1_m1_kernel<H>`** — n_in = surv2_count; grid-stride по 16-строчным блокам survivors (idx0 = (blockIdx·8 + warp)·16, шаг grid·128); plane2 dot (mma_m16n8k256_b1_xor, k_sb = 3/2/1 подблок-шаг по делимости htiles); d2a/d2b = finish_b16_dot; finish_refine2_m1.
+- **`refine_plane2_s8_m1_kernel<H>`** — s8-аналог (mma_s8_plane_accum<8>); d2b через shfl_sync(g·4).
+- **`refine_plane3_b1_kernel<H, k_m_cap>`** — plane3 (бит residual-знака); tile_mask = warp_reduce_or(ima | imb); только m с битом; mma_b16_accum; eval_refine3_row → out_mask; emit_warp_survivors → surv4_count.
+- **`refine_plane3_s8_kernel<H, k_m_cap>`** — s8-аналог; k_mg групп по 4 m; mask_a/mask_b через shfl_xor 1/2.
+- **`refine_plane3_b1_wide_kernel<H>`** / **`refine_plane3_s8_wide_kernel<H>`** — `__launch_bounds__(256, 2)`; широкий путь: smem s_w3a/s_w3b[8][k_kt_blk][32]; при htiles ≤ k_kt_blk — загрузка в smem один раз, иначе прямой ld_u2_stream; цикл по m из tile_mask (__ffs); eval_refine3_row/finish_s8_dot; emit_warp_survivors.
+
+### verify/finalize ядра
+- **`verify_finalize_kernel<Fmt,Layout>`** — `__launch_bounds__(256, 2)`; grid = pass1_ctas (m == 1) или min(max(pass1_ctas, sms·4), ceil(rows/8)) (m > 1); smem: cta_best[k_max_batch_rows] (u64), s_am[8][k_max_batch_rows], s_acc[8][k_max_batch_rows], is_last. Варп-итерации по surv4: mask == 0 → пропуск; multi-bit mask: lane 0 распаковывает s_am (ffs-цикл); nm ≤ k_max_rows → exact_dot_warp_compact8 → group_reduce_sum<32>·sc → atomicMax(cta_best[j], pack_argmax(apply_softcap(raw, softcap), r)); иначе exact_dot_warp_wide → s_acc. Один бит: exact_dot_partial<…,32> → atomicMax. Финализация: atomicMax в hdr->best_packed[m]; atom_add_acq_rel_gpu(done_ctas); последний CTA: out[m] = (bp == 0 || !isfinite(h_norm)) ? −1 : unpack_argmax_index(bp); при max_prob_out != null: LSE по cta_lse_m/z (lse_warp_reduce<1>), p = 1/(1 + max(z−1, 0)·exp(m − exact_best)); stats: surv2_rows (m == 1 ? surv2_count : rows), surv3_rows, surv4_rows, total_rows.
+- **`insert_topk_unique_smem(sm_vals, sm_ids, top_k, v, id)`** — если !topk_better(v, id, sm[top_k−1]) → выход; дубликат id → выход; иначе common::insert_topk_smem.
+- **`bitonic_merge64_load(sv, si, w_loc, lane, mirror_b, v, id)`** — загрузка второй половины (idx_b = mirror ? 63 − lane : lane + 32), topk_better, warp_bitonic_merge32_desc.
+- **`verify_finalize_topk_kernel<Fmt,Layout>`** — `__launch_bounds__(256, 2)`; static_assert(k_max_top_k ≤ 64); top_k = hdr->active_k; smem cta_vals/cta_ids[m][k_max_top_k], floor_v/floor_id (из seed_topk[top_k−1]), wave_vals[m][16], wave_rows/wave_masks[16]; инициализация −inf/0x7FFFFFFF. Сетка: base = blockIdx·16 по surv4; g16 = tid >> 4; gl = tid & 15; multi-bit: exact_dot_partial_multi<…,16> по под-маскам 8 бит; single-bit: exact_dot_partial<…,16>; topk_better(val, r, floor) → wave_vals/beat_mask; wave-обработка: insert_topk_unique_smem в cta_vals; обновление floor. Запись stage: topk_vals_stage/ids_stage[((m·n_ctas + blockIdx)·top_k + pk]. done_ctas → последний CTA: слияние stage по m (варпы по m): загрузка seed в cta_vals, затем по 32 элементам stage: pass = topk_better → ballot → insert в cta_vals; вывод ids_out/vals_out[m·row_stride + k] (id 0x7FFFFFFF → −1); stats.
+
+## src/kernels/head/pruned_unembed.cu — часть 4: host-оркестрация и публичный API
+
+### Device-капsu и резолв параметров
+- **`DeviceCaps`** — {int sms; int cc_major}.
+- **`current_device_caps()`** — кэш по устройству: static atomic<int> cached_sms[32]/cached_cc[32] (relaxed); miss → cudaDeviceGetAttribute(MultiProcessorCount / ComputeCapabilityMajor).
+- **`resolve_pass1_ctas(idx, use_s8)`** — idx.pass1_ctas > 0 → min(pass1_ctas, k_max_ctas); иначе default_pass1_ctas(sms, MmaMode::s8/b1_xor).
+- **`resolve_use_s8(idx)`** — MmaMode::s8 → true; b1_xor → false; auto → default_mma_mode(cc_major) == s8.
+
+### Диспатчеры
+- **`dispatch_fmt_layout(w, fn)`** — s8tc_16x32: q4_0/q5_0/q8_0/q3_k/q4_k/q5_k/q6_k/iq4_nl/iq4_xs (иначе SEPPIA_CHECK "unsupported s8tc format"); row_major: bf16/fp8/int8/int4/q4_0/q5_0/q8_0/q2_k/q3_k/q4_k/q5_k/q6_k/iq4_nl/iq4_xs/mxfp4/nvfp4/mxfp8/mxfp8_block32 (иначе "unsupported format"). fn(integral_constant<F>, integral_constant<L>).
+- **`dispatch_h(cols, fn)`** — 2048 → H = 2048; 2304 → 2304; 5120 → 5120; cols ≤ k_k_tile_hidden → 0; иначе −1.
+
+### Launch-хелперы
+- **`launch_pass1_m<H, k_m_cap, EmitProb>(m, active_rows, pass1_ctas, use_s8, softcap, idx, sv, stream)`** — grid = pass1_ctas; s8 → pass1_plane012_s8_kernel, иначе pass1_plane012_b1_kernel; CUDA_CHECK(cudaGetLastError()).
+- **`launch_refine3<H, k_m_cap>(...)`** — refine_plane3_s8_kernel / refine_plane3_b1_kernel (grid = pass1_ctas).
+- **`launch_seed_step<IsTopK>(blocks, x_bf16, w, n_cands, top_k, softcap, round_bf16_out, sv, stream)`** — dispatch_fmt_layout; IsTopK → seed_topk_exact_kernel<512>, иначе seed_exact_kernel<512>.
+- **`launch_multi_stages<H, IsTopK, k_m_cap, EmitProb>(...)`** — pass1 → seed → filter_kernel<3> → refine3 (для m ∈ 2..k_max_rows).
+- **`launch_pipeline_h<H, IsTopK, EmitProb>(x_bf16, m, top_k, softcap, round_bf16_out, w, idx, ids_out, vals_out, sv, stream, stats_dev, active_rows, active_k_dev)`** — основной конвейер:
+  - use_s8 = resolve_use_s8; pass1_ctas = resolve_pass1_ctas; n_cands = pass1_ctas·min(8, k_max_ctas/pass1_ctas); filter_grid = min(pass1_ctas, ceil(rows/256)); prep_threads = min(cols/256, k_k_tile_count)·32.
+  - prep_query_kernel<H, use_s8><<<m, prep_threads>>> (x_bf16, m, cols, mu, hdr, top_k, active_k_dev).
+  - **m == 1**: pass1_plane01_{s8,b1}_m1_kernel → seed_step(1 блок) → filter_kernel<2> (surv2) → refine_plane2_{s8,b1}_m1_kernel (surv3) → launch_refine3<H,1> (surv4).
+  - **m == 2 / m ≤ 4 / m ≤ k_max_rows**: launch_multi_stages с k_m_cap = 2 / 4 / 8.
+  - **m > k_max_rows (только !EmitProb)**: wide-путь: target_ctas = max(pass1_ctas, sms·4); wide_ctas = min(k_max_ctas, min(n_tiles, target_ctas)); s8: m ≤ 16 → pass1_plane012_s8_wide_kernel<H,4><<<wide_grid, 128>>>, иначе <…,8><<<…,256>>>; b1: m ≤ 16 → <H,2>, m ≤ 24 → <H,3>, иначе <H,4>; затем seed_step(max(1, wide_ctas)) → filter_kernel<3> → refine_plane3_{s8,b1}_wide_kernel.
+  - **finalize**: dispatch_fmt_layout; IsTopK → verify_finalize_topk_kernel (blocks = m == 1 ? pass1_ctas : idx.topk_ctas); иначе verify_finalize_kernel (blocks = m > 1 ? min(max(pass1_ctas, sms·4), ceil_div(rows,8)) : pass1_ctas; max_prob_out = EmitProb ? vals_out : nullptr).
+
+### Настройка и валидация
+- **`set_pass_carveout<H>()`** — при 0 < H ≤ 2304: cudaFuncSetAttribute(PreferredSharedMemoryCarveout, 100) для pass1_plane012_{b1,s8}_kernel<H,8,{false,true}>, refine_plane3_{b1,s8}_kernel<H,8>, refine_plane3_{b1,s8}_wide_kernel<H>.
+- **`validate_weights(w)`** — SEPPIA_CHECK(supports_weights(w), "head::pruned: unsupported weight descriptor").
+- **`validate_index(idx, rows, cols)`** — все указатели индекса ненулевые ("null index pointer"); idx.rows == rows && idx.cols == cols ("index shape mismatch").
+
+### Публичные функции
+- **`build(w, idx, stream)`** — validate_weights/validate_index; cudaGetDevice; idx.device == −1 || == device ("wrong device"); 0 ≤ pass1_ctas ≤ k_max_ctas; pass1_ctas = resolve; limit = max(pass1_ctas, min(k_max_ctas, ceil(rows/16))); dispatch_fmt_layout: cudaOccupancyMaxActiveBlocksPerMultiprocessor(verify_finalize_topk_kernel, 256, 0) → resident; topk_ctas = clamp(sms·resident, pass1_ctas, limit); dispatch_h → set_pass_carveout; cudaMemsetAsync(mu_acc, 0, cols·sizeof(double)); accum_mean_kernel<<<mean_grid, 256>>> (mean_grid = min(256, max(1, rows/64))); finalize_mean_kernel<<<1, 256>>>; build_index_kernel<<<ceil(rows/16), 128>>>; idx.device/format/layout/pass1_ctas/topk_ctas записаны.
+- **`argmax(x_bf16, m, w, idx, out, ws, stream, stats_dev, softcap, max_prob_out, vocab_limit)`** — проверки: ненулевые аргументы; 1 ≤ m ≤ k_max_batch_rows; max_prob_out требует m ≤ k_max_rows; validate_weights/index; 0 ≤ vocab_limit ≤ w.rows; ws.scratch_bytes ≥ workspace_bytes(m, rows, cols). active_rows = (0 < vocab_limit < rows) ? vocab_limit : rows; bind_view; dispatch_h → launch_pipeline_h<H, false, max_prob_out != null>(x, m, 1, softcap, false, …, active_rows).
+- **`topk(x_bf16, m, top_k, w, idx, ids_out, vals_out, ws, stream, stats_dev, round_bf16_out, active_k_dev)`** — проверки: ненулевые; 1 ≤ m ≤ k_max_batch_rows; 1 ≤ top_k ≤ k_max_top_k && ≤ rows; validate_weights/index; workspace; idx.device == device && format/layout совпадают; 0 < pass1_ctas ≤ topk_ctas ≤ k_max_ctas && topk_ctas ≤ max(pass1_ctas, ceil(rows/16)); bind_view; dispatch_h → launch_pipeline_h<H, true, false>(x, m, top_k, 0.0f, round_bf16_out, …, w.rows, active_k_dev).
+
+Ключевые инварианты точности: оценка est — нижняя bound-конструкция (sign-кванты + OLS-коэффициенты a0..a3 + радиусы r2/r3/r4 с k_rad_pad); порог thresh_raw отсечён на k_bound_eps·h_norm + 1e-4·|mu_h| + mu_h ниже точного best — выжившие кандидаты пересчитываются точно (exact dot по bf16-входу и оригинальным весам), поэтому результат точен, а pruning только сокращает работу.
+

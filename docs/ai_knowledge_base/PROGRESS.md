@@ -276,11 +276,11 @@
 - [x] src/kernels/gdn/slots_commit.cu
 - [x] src/kernels/gdn/slots.cu
 - [x] src/kernels/gdn/tree_plan.h
-- [ ] src/kernels/head/bitmask.cu
-- [ ] src/kernels/head/head_device.cuh
-- [ ] src/kernels/head/head.h
-- [ ] src/kernels/head/penalties.cu
-- [ ] src/kernels/head/pruned_unembed.cu
+- [x] src/kernels/head/bitmask.cu
+- [x] src/kernels/head/head_device.cuh
+- [x] src/kernels/head/head.h
+- [x] src/kernels/head/penalties.cu
+- [x] src/kernels/head/pruned_unembed.cu
 - [ ] src/kernels/head/pruned_unembed.h
 - [ ] src/kernels/head/radix.cu
 - [ ] src/kernels/head/select.cu
