@@ -2904,3 +2904,64 @@ x86-only. `seppia::models::detail::quant`. AVX-512-VNNI/BF16/VBMI квантов
 - **`fwht128_row_scalar(src, suh, cols, dst)`** — по c0 += 128: suh → out = src·f16(suh), иначе memcpy; fwht128_inplace(out); out *= k_exl3_had_scale.
 - **`matvec_scalar(args)`** — switch format: q4_0/q4_1/q5_0/q5_1/q8_0/iq4_nl → run_matvec_rows<8> + BlockQ8_0Driver{18/20/22/24/34/18, 32, dot_*_blk}; q2_0 → {18, 64}; q2_k/q3_k/q4_k/q5_k/q6_k/iq4_xs/iq3_s/iq3_xxs/iq2_s/iq2_xs/iq2_xxs/iq1_s/iq1_m → BlockQ8_KDriver{84/110/144/176/210/136/110/98/82/74/66/50/56, dot_*_blk}; int8 → Int8ScalarKernel; bf16 → Bf16ScalarKernel; fp8 → Fp8ScalarKernel; fp8_block → Fp8BlockScalarKernel; mxfp8 → Mxfp8ScalarKernel<false>; mxfp8_block32 → <true>; nvfp4 → Nvfp4ScalarKernel; exl3 → matvec_exl3_scalar_k<2/3/4>; mxfp4/f32/f16/fp8_e5m2/mxfp6_*/int4/aqlm/tq1_0/tq2_0/q8_1/q8_k → return.
 
+## src/models/common/step_graph.cpp (175 строк)
+
+Реализация spill-окна и step-I/O событий + LM-head emit. `seppia::spill`, `seppia::model::detail`, `seppia::models`. Зависит от step_graph.h.
+
+### seppia::spill::Window
+- **ctor(spill, stream, pending_settle_rows)** — uncaught_on_enter_ = std::uncaught_exceptions(); spill == null → return; pending_settle_rows_ != null && *pending > 0 → spill->settle_accepted(*pending); *pending = 0; spill->begin_window(stream).
+- **dtor** (noexcept) — spill == null || committed_ → return; uncaught_exceptions() > uncaught_on_enter_ → try spill->recover(stream) catch → spill->abort(); return; иначе try spill->after_graph_launch(stream) catch → abort().
+- **commit(next_pending_settle_rows)** — spill == null || committed_ → return; after_graph_launch(stream); committed_ = true; pending_settle_rows_ && next > 0 → *pending_settle_rows_ = next.
+
+### seppia::model::detail
+- **record_step_io_event(ev, stream)** — !ev → return; cudaStreamIsCapturing(stream, &cap_status) (CUDA_CHECK); Active → cudaEventRecordWithFlags(ev, stream, cudaEventRecordExternal); иначе ev.record(stream).
+- **wait_step_io_event(ev, in_flight)** (noexcept) — !in_flight → return; ev → cuda::sync_stage(ev); in_flight = false.
+- **drain_step_io_event(ev, in_flight)** (noexcept) — !in_flight → return; ev → cuda::drain_teardown(ev); in_flight = false.
+- **memcpy_step_io_async(dst, src, bytes, kind, stream)** — CUDA_CHECK(cudaMemcpyAsync).
+
+### seppia::models
+- **to_fast_head_mode(path) → nn::FastHeadMode** (анонимный неймспейс) — pruned_argmax/pruned_topk/s8tc_q6k_topk/exl3_gemv_topk/gemv_topk → одноимённые; dense_logits → pruned_argmax; default → pruned_argmax.
+- **emit_lm_head(c, head, final_h, args)** — rows = final_h.rows; hidden = final_h.cols; vocab = head.vocab_size(); x_const = Tensor<const bf16>{data, rows, hidden}. args.prefill_last → scope; last_h = c.alloc<bf16>(1, hidden); !is_measuring → hybrid_ops::select_last_row_bf16(final_h.data, active_rows_dev, rows, hidden, last_h.data, stream); head.forward(c, {last_h.data, 1, hidden}, {logits_dev, 1, vocab}); return. path == dense_logits → head.forward(c, x_const, {logits_dev, rows, vocab}); !is_measuring && sampler && batch_req → sampler->emit_apply_and_sample(logits_dev, vocab, *batch_req, stream, apply_logit_modifiers, batch_slot_trees_dev); return. Иначе: scope; top_k = max(1, args.top_k); uses_pruned = pruned_argmax || pruned_topk; !is_measuring && uses_pruned && rows > 1 && slots_dev && capture_slots > 0 → hybrid_ops::zero_inactive_rows_bf16(final_h.data, slots_dev, capture_slots, rows, hidden, stream); pruned_handle = pruned ? pruned->handle() : Handle{}; is_batch = sampler && batch_req; ids_dst = solo_ids_out; vals_dst = solo_vals_out; is_batch → batch_ids = c.alloc<int32>(rows, top_k); ids_dst = batch_ids.data; top_k > 1 → batch_vals = c.alloc<float>(rows, top_k), vals_dst = batch_vals.data, иначе vals_dst = null; head.topk(c, x_const, HeadTopkArgs{mode = to_fast_head_mode(path), top_k, ids_out, vals_out, pruned = pruned ? &pruned_handle : null, active_k_dev, round_bf16_out}); !is_measuring && is_batch → top_k == 1 ? sampler->emit_sample_argmax(ids_dst, *batch_req, stream, batch_slot_trees_dev) : emit_sample_topk(ids_dst, vals_dst, top_k, *batch_req, stream, batch_slot_trees_dev).
+
+## src/models/common/step_graph.h (383 строки)
+
+Step-graph инфраструктура decode/verify-шагов. `seppia::spill`, `seppia::model`, `seppia::models`. Зависит от cuda/{check,buffer,stream}.h, core/perf.h, kernels/{common/tree_spec, dense/dense}.h, models/common/{graph, head_policy, hybrid, kv_resident, pruned_head, sampler, spill_moe}.h, nn/head.h, cuda_runtime.h.
+
+### seppia::spill::Window (не polymorphic)
+RAII-окно spill-MoE вокруг graph-launch: ctor(spill, stream, pending_settle_rows = null); dtor (recover при exception, иначе after_graph_launch); commit(next_pending_settle_rows = 0); copy deleted. Приватно: spill_/stream_/pending_settle_rows_/uncaught_on_enter_/committed_.
+
+### seppia::model::detail (объявления)
+record_step_io_event(ev, stream); wait_step_io_event(ev, in_flight); drain_step_io_event(ev, in_flight); memcpy_step_io_async(dst, src, bytes, kind, stream).
+
+### StepIo<In, Out> (trivially copyable In/Out, не polymorphic)
+- **HostBlock** — {In in; Out out}.
+- Поля: cuda::MappedHost mapped; vector<byte> pageable; HostBlock* host_block; HostBlock* mapped_dev_block; Event ev_in_consumed/ev_out_done; bool is_mapped/in_flight/out_in_flight.
+- dtor — drain обоих событий; move ctor/assign (drain + exchange).
+- **allocate(force_fallback = false, fallback_note = "StepIn/StepOut fell back to pageable host memory")** — drain; mapped.reset(); pageable.clear(); host_block = null; is_mapped = false; ev при отсутствии → Event::create(); !force_fallback → cuda::try_map(sizeof(HostBlock)) → mapped/host_block/mapped_dev_block/*host_block = {} /is_mapped = (host && dev); success → return; иначе perf note "mapped_io_fallback" + fallback_note; pageable.assign(sizeof(HostBlock), 0); host_block = reinterpret_cast.
+- **wait_in_consumed()** — wait_step_io_event(ev_in_consumed, in_flight).
+- **stage_in(in_dev, stream)** — !is_mapped && in_dev && in_host → memcpy_step_io_async(in_dev, in_host, sizeof(In), H2D, stream); ev_in_consumed.record(stream); in_flight = true.
+- **emit_mapped_in(in_dev, stream)** — is_mapped && in_dev && in_mapped_dev → memcpy(D2D? cudaMemcpyDefault); record_step_io_event(ev_in_consumed, stream); in_flight = true.
+- **emit_mapped_out(out_dev, stream)** — is_mapped && out_dev && out_mapped_dev → memcpy_step_io_async(out_mapped_dev, out_dev, sizeof(Out), Default, stream); record(ev_out_done); out_in_flight = true.
+- **stage_out(out_dev, stream)** — !is_mapped && out_dev && out_host → memcpy(D2H); ev_out_done.record; out_in_flight = true; return; is_mapped → in_flight = true; out_dev → out_in_flight = true.
+- Геттеры: in_host/out_host (const-варианты), in_mapped_dev/out_mapped_dev (const) — указатели на поля HostBlock или null.
+
+### StepRunConfig (не polymorphic)
+{Stream stream = null; bool allow_graph = true, graphs_enabled = true, is_spec_metric = false, is_mega_graph = false, is_batch_tree = false; void* q8_workspace = null; size_t q8_workspace_bytes = 0; KvResident* kv_resident = null; models::SpillMoe* spill_moe = null; int* pending_spill_settle_rows = null; int next_spill_settle_rows = 0; const char* fallback_note_tag = "decode_graph_fallback"; const char* fallback_reason = "capture_fallback"}.
+
+### detail::dispatch_step_graph(cache, key, cfg, emit_body) → GraphCaptureResult
+metric = is_spec_metric ? perf.spec_graph : perf.decode_graph; replay{}; allow_graph && graphs_enabled → replay = capture_or_replay(cache, key, stream, emit_body); is_fallback = (replay.status == fallback); fb_reason = replay.error ?: cfg.fallback_reason; fallback → perf note (fallback_note_tag, fb_reason) + emit_body(); record_graph_result(metric, replay, fb_reason); is_mega_graph → perf.record_mega_graph(!is_fallback, fb_reason, is_fallback); is_batch_tree → perf.record_batch_tree(...); иначе: !graphs_enabled → metric.hit(false, "disabled by config", false); off_reason = graphs_enabled ? "eager" : "disabled by config"; record_mega/batch_tree(false, off_reason, false); emit_body(); return replay.
+
+### run_step_graph (две перегрузки)
+1. **run_step_graph(cache, key, cfg, emit_body)** — kv_resident active → wait_d2h_on_compute(stream); spill::Window spill_window(spill_moe, stream, pending_spill_settle_rows); replay = dispatch_step_graph(...); spill_window.commit(next_spill_settle_rows); return replay.
+2. **run_step_graph(cache, key, cfg, step_io, in_dev, out_dev, emit_body)** — то же + step_io.stage_in(in_dev, stream) перед dispatch и step_io.stage_out(out_dev, stream) после, до commit.
+
+### WarmGraphPlan (не polymorphic)
+{graphs_enabled = false, pool_initialized = false, fast_head = false, record_taps = false, supports_batch_trees = false, warm_second_slot_decode = false, warm_topk_verify = true, warm_dense_verify_when_slow = false, use_extended_decode_flags = false; max_slots = 0, max_verify_rows = 0, max_decode_m = 0; vram_floor_bytes = 0; seal_after_warm = true}.
+
+### warm_runtime_graphs<Derived, Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey, ExtraWarmFn>(model, cache, plan, slot_buckets, verify_row_buckets, extra_warm = null)
+!graphs_enabled || !pool_initialized → return; cache.prepare(plan.vram_floor_bytes, lambda): по slots ∈ slot_buckets: slots < 1 || > max_slots → continue; models::prepare_decode(model, slots, fast_head, record_taps, 0, use_extended_decode_flags); slots == 1 && warm_second_slot_decode && max_slots > 1 → prepare_decode(..., 1, ...); по rows ∈ verify_row_buckets: rows ≤ slots || > max_verify_rows → continue; max_decode_m > 0 && rows > slots·max_decode_m → continue; tree = supports_batch_trees && slots ≥ 2 && slots ≤ k_max_batch_tree_slots && rows ≥ slots·4; warm_topk_verify → prepare_verify(model, slots, rows, fast_head, record_taps, tree, extended); иначе prepare_batch(model, {slots, rows, WarmHead::greedy, record_taps}); !fast_head && warm_dense_verify_when_slow → prepare_batch({... WarmHead::dense ...}); tree → prepare_batch({... greedy ..., true}); ExtraWarmFn != nullptr → extra_warm(); seal_after_warm → cache.seal().
+
+### seppia::models
+- **LmHeadEmitArgs** (не polymorphic) — {HeadPath path = dense_logits; bool prefill_last = false; int top_k = 1; const int32* active_rows_dev = null; const kernels::SlotInput* slots_dev = null; int capture_slots = 0; const model::PrunedHead* pruned = null; const int32* active_k_dev = null; bool round_bf16_out = false; float* logits_dev = null; int32* solo_ids_out = null; float* solo_vals_out = null; Sampler* sampler = null; const BatchRequest* batch_req = null; const kernels::TreeSpec* batch_slot_trees_dev = null; bool apply_logit_modifiers = true}.
+- **`emit_lm_head(nn::Ctx&, const nn::LmHead&, Tensor<bf16> final_h, const LmHeadEmitArgs&)`** — реализация в step_graph.cpp.
+

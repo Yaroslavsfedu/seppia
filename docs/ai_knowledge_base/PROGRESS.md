@@ -445,8 +445,8 @@
 - [x] src/models/common/spill/quant_avx512.cpp
 - [x] src/models/common/spill/quant.h
 - [x] src/models/common/spill/quant_scalar.cpp
-- [ ] src/models/common/step_graph.cpp
-- [ ] src/models/common/step_graph.h
+- [x] src/models/common/step_graph.cpp
+- [x] src/models/common/step_graph.h
 - [ ] src/models/common/vision.h
 - [ ] src/models/common/vision/host.cpp
 - [ ] src/models/common/vision/kernels/device.cuh
