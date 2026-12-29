@@ -421,8 +421,8 @@
 - [x] src/models/common/spec/pending_commits.cpp
 - [x] src/models/common/spec/pending_commits.h
 - [x] src/models/common/spec/pending_commits_host.cpp
-- [ ] src/models/common/spec/policy.cpp
-- [ ] src/models/common/spec/policy.h
+- [x] src/models/common/spec/policy.cpp
+- [x] src/models/common/spec/policy.h
 - [ ] src/models/common/spec/round.h
 - [ ] src/models/common/spec/suffix.cpp
 - [ ] src/models/common/spec/suffix_drafter.cpp
