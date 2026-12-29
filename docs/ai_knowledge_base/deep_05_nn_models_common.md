@@ -1384,3 +1384,166 @@ Device-хелперы hybrid-операций. `seppia::models::hybrid_ops::deta
 - **`mtp_scatter_draft_step_tokens(step_toks, exec_slots, stride, dst_step, draft_tokens_mat, stream)`** — аналогично.
 - **`mtp_sample_batch_step_tokens(cand_ids, cand_logits, exec_slots, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx, stride, draft_tokens_mat, stream)`** — CHECK (k_elems ∈ [1, 32], step_idx ∈ [0, stride)); kernel<<<exec_slots, 32>>>.
 
+## src/models/common/kv_lifecycle.cpp (562 строк)
+
+Реализация KV-лайфсайкла. `seppia::model`. Зависит от kv_lifecycle.h, core/{check,math,perf}, cuda/check, seppia/draft.h.
+
+### Внутреннее (анонимный неймспейс)
+- **`byte_add(void* base, idx, stride_bytes)` / `byte_add_const(...)`** — арифметика std::byte* по индексу страницы.
+- **`run_paged_kv_elastic(kv, target_pages, min_target_pages, is_grow, release_to_driver, args) → ElasticVmmResult`** — kv_res = resident.is_active(); is_initial = is_grow && mapped_pages == 0; planes = kv.collect_vmm_planes(); any_fallback = любая heap->is_fallback(); ElasticVmmContext (kv_planes, reservoir, moe_bank/spill_moe = null если kv_res, model, drafter, kv_generation = &kv.generation (если model), stream, aux_sync_streams, vram_floor_bytes, retry_vram_floor_bytes, elastic_headroom_bytes, init_mapped_pages = max(1, ...), max_pages = max(1, ...), current_mapped_pages = prev_pages, min_target_pages, is_initial_map, is_wddm, release_to_driver, invalidate_before_remap = any_fallback && model, log_prefix); elastic_vmm_grow/shrink; kv_res && is_grow && mapped вырос → resident.ensure_pages(новое); catch admission::Exhausted → откат shrink к prev_pages (rb: current_mapped_pages = res.mapped_pages, init_mapped_pages = max(1, prev_pages), model/kv_generation = null, invalidate = false) и возврат {prev_pages, prev_moe_slots ×2, graphs_invalidated, oom_clamped = true}; kv.mapped_pages = res.mapped_pages; kv.mapped_ctx = min(max_ctx, mapped·page_tokens).
+
+### PagedKv
+- **`collect_vmm_planes()`** — reserve layers·(kv_res ? 1 : 4); по слоям: без resident — k/v/aux-planes (heap, ptr, page_bytes если > 0); index-plane всегда.
+- **`is_moe_degraded(args)`** — resident активен → false; spill_moe != null && !is_fallback_vmm → any layer live_slots < max_slots; иначе moe_cache && is_degraded.
+- **`grow_pages(target, min_target, args)`** — num_layers ≤ 0 → clamp [0, max_pages], mapped_pages = max(...), mapped_ctx; иначе clamp [max(1, init_mapped_pages), max_pages]; clamped ≤ mapped && !degraded → no-op результат; иначе run_paged_kv_elastic(is_grow = true, release = false).
+- **`shrink_pages(target, release_to_driver, args)`** — симметрично: clamp [max(1, init), max]; clamped ≥ mapped && !degraded → no-op; иначе run_paged_kv_elastic(is_grow = false).
+- **`clamp_max_ctx(new_max_ctx_tokens)`** — ≤ 0 или ≥ max_ctx → no-op; max_ctx = new; max_pages = min(max_pages, ceil_div(max_ctx, page_tokens)); mapped_pages/mapped_ctx/init_mapped_pages/init_mapped_ctx поджаты.
+- **`copy_kv_pages(dst_pages, src_pages, stream)`** — CHECK размеры равны; CHECK page_id ∈ [0, mapped_pages); resident активен → resident.copy_pages; по парам: dst != src → по слоям cudaMemcpyAsync D2D для k/v/aux (без resident) и index (всегда), byte_add по page_bytes.
+- **`describe_kv_segments(page_ids, phys_seal_slot, plan)`** — по слоям append_coalesced_plane_segments для k/v/aux (без resident) и index; sealed-формат + seal-слот ≥ 0 → push sink-слотов (k/v) и win-слотов (k/v) по slot-stride.
+- **`reset_seal_slot(phys_slot, stream)`** — sealed + slot ≥ 0 → cudaMemsetAsync(0) sink k/v и win k/v по слоям.
+- **`copy_seal_slot(dst, src, stream)`** — sealed + оба ≥ 0 + dst != src → cudaMemcpyAsync D2D sink k/v, win k/v.
+- **`kv_memory_stats(extra_committed, extra_reserved)`** — accumulate по k/v/aux/index heap: mapped_bytes/reserved_bytes.
+- **`invalidate_kv_pages(page_ids, stream)`** — resident активен → resident.invalidate_pages.
+- **`host_kv_pages_bytes(page_ids)`** — resident ? resident.host_pages_bytes : 0.
+- **`pack_host_kv_pages` / `unpack_host_kv_pages`** — делегирование resident.pack/unpack_host_pages.
+- **`kv_resident_stats()`** — не активен → {}; иначе cached_stats → KvResidentRuntimeStats{is_active, resident_pages, hits, misses, hit_pct}.
+
+### KvSlots
+- **`~KvSlots`** — drain_uploads.
+- **move-ctor / move-assign** — std::exchange всех полей; assign сначала drain_uploads.
+- **`drain_uploads()`** — для каждого ring-слота i: h2d_in_flight && h2d_done → cuda::drain_teardown; сброс флага.
+- **`ensure_staging_capacity(min_pages)`** — capacity достаточна и ring-указатели валидны → true; иначе drain; per_ring = align_up(min_pages·4, 64); cuda::try_pin(per_ring·2) — нет → false; staging_ring_[0/1] = base / base + per_ring; staging_cap_ = per_ring/4; события созданы; ring_slot_ = 0.
+- **`init(max_slots_in, checkpoint_slots_in, max_pages_per_slot_in, dev_block_tables_in)`** — drain; поля; host_slot_pages.assign(max_slots, {}); host_slot_pos.assign(total, 0); ensure_staging_capacity(max_pages_per_slot).
+- **`set_slot_pages(slot_id, page_ids, stream)`** — CHECK slot_id ∈ [0, max_slots), size ≤ max_pages_per_slot; host_slot_pages[slot] = page_ids; пусто/net → return; staging-путь: idx = ring_slot_, ring ^= 1; if h2d_in_flight[idx] → sync_stage(h2d_done[idx]) + сброс; memcpy в staged; cudaMemcpyAsync H2D; record; in_flight = true; иначе perf note "pageable_h2d" + pageable cudaMemcpyAsync.
+- **`record_page(slot_id, logical_page, phys_page)`** — границы; host_slot_pages[slot][logical] = phys (resize при необходимости).
+- **`clear_slot(slot_id)`** — clear страниц + pos = 0.
+- **`copy_slot_meta(dst, src)`** — pos и страницы.
+- **`resolve_phys_slot(ref)`** — checkpoint → CHECK id ∈ [0, checkpoint_slots), return max_slots + id; иначе CHECK id ∈ [0, max_slots), return id.
+
+### Прочее
+- **`wake_heap_from_ram(weight_heap, stream)`** — не parked → true; иначе restore_from_host.
+- **`sample_slot_logits(sampler, slot_id, max_slots, batch_logits_dev, batch_logits_rows, fallback_logits_dev, vocab_size, sampling, bitmask_host, bitmask_stride_words, stream)`** — CHECK slot; logits_ptr = batch-строка slot_id (если batch != null и slot < rows) иначе fallback; CHECK non-null; sampler.sample_single_logits(..., vocab_size, ...).
+- **`sample_logits_row(..., logits_stride_elems, row_idx, ...)`** — base = logits ?: fallback; stride = logits_stride_elems > 0 ?: vocab; CHECK base/row/stride; ptr = base + row·stride; sample_single_logits(..., stride, ...).
+- **`set_slot_modifiers(sampler, slot_id, sampling, history_tokens, stream)`** — инициализирован → set_slot_modifiers.
+- **`copy_logits_to_host(logits_dev, out_host, min_vocab_size, stream)`** — пусто → return; CHECK; cudaMemcpyAsync D2H + cuda::sync_download.
+
+## src/models/common/kv_lifecycle.h (217 строк)
+
+Объявления KV-лайфсайкла. `seppia::model`. Зависит от cuda/{buffer,dma,heap,stream,vmm}, kernels/attn/attn.h, models/common/{elastic,kv_resident,model,sampler,spill_moe}, seppia/{draft,kv,types}. Forward-decl `seppia::draft::Drafter`.
+
+### Структуры
+- **`ElasticKvArgs`** (не polymorphic) — {MoeCache* moe_cache; models::SpillMoe* spill_moe; models::Model* model; draft::Drafter* drafter; Stream stream; span<const Stream> aux_sync_streams; size_t vram_floor_bytes; optional<size_t> retry_vram_floor_bytes; size_t elastic_headroom_bytes; bool is_wddm; const char* log_prefix = "kv"}.
+- **`PagedKv`** (не polymorphic) — {kv::Format format = bf16; int page_tokens = k_kv_page_tokens, num_layers, max_ctx, init_mapped_ctx, mapped_ctx, max_pages, init_mapped_pages, mapped_pages; uint32 generation; size_t k/v/aux/index_page_bytes; cuda::VmmReservoir reservoir; vector<Heap> k/v/aux/index_heaps; vector<void*> k/v/aux/index_ptrs; vector<void*> k/v_sink_ptrs; size_t sink_slot_stride_bytes, win_slot_stride_bytes; KvResident resident}. Методы: collect_vmm_planes, is_moe_degraded, grow_pages, shrink_pages, clamp_max_ctx, copy_kv_pages, describe_kv_segments, reset_seal_slot, copy_seal_slot, kv_memory_stats, invalidate_kv_pages, host_kv_pages_bytes, pack/unpack_host_kv_pages, kv_resident_stats.
+- **`KvSlots`** (не polymorphic) — {int max_slots, checkpoint_slots, max_pages_per_slot; int32* dev_block_tables; vector<vector<int32>> host_slot_pages; vector<int> host_slot_pos}. Приватно: ensure_staging_capacity(min_pages); PinnedHost staging_buf_; array<int32*, 2> staging_ring_; int staging_cap_, ring_slot_; array<Event, 2> h2d_done_; array<bool, 2> h2d_in_flight_. Методы: init, set_slot_pages, record_page, clear_slot, copy_slot_meta, resolve_phys_slot, drain_uploads.
+
+### Шаблоны
+- **`reset_slot_lifecycle<FlushDeferredFn, FamilyResetFn>(kv*, slots, sampler, slot_id, stream, flush_deferred, family_reset)`** — flush_deferred(stream); slot вне [0, max_slots + checkpoint_slots) → return; kv → reset_seal_slot; family_reset(slot, stream); slots.clear_slot; slot < max_slots && sampler.is_initialized → sampler.reset_slot.Перегрузка для `PagedKv&`.
+- **`sleep_heap_to_ram<FlushDeferredFn, ClearCachesFn>(weight_heap, ram_floor_bytes, stream, flush_deferred, clear_caches) → bool`** — flush + clear_caches; !can_park_to_host → false; park_to_host(stream, ram_floor).
+- **`wake_heap_from_ram(heap, stream)`** (объявление).
+- **`clear_runtime_caches<ClearGraphsFn, ReleaseVisionFn, ExtraClearFn>(clear_graphs, release_vision, drafter, extra_clear = null)`** — clear_graphs; release_vision; extra_clear (если не null); drafter → clear_caches.
+
+### Функции (объявления)
+- `sample_slot_logits(...)`, `sample_logits_row(...)`, `set_slot_modifiers(...)`, `copy_logits_to_host(...)` — см. .cpp.
+
+## src/models/common/kv_mirror.cpp (241 строка)
+
+Зеркалирование host-slabs KV. `seppia::model`. Зависит от kv_mirror.h, core/{check,checked,math}.
+
+### Функции
+- **`plan_kv_mirror_layout(max_pages, planes, slab_pages, plane_align_bytes) → KvMirrorLayout`** — CHECK slab_pages > 0, max_pages > 0, plane_align — степень двойки, planes не пусто; max_slabs = vram::kv_resident_slab_count(max_pages, slab_pages); по каждому слою: CHECK k_stride > 0, sparse_block_tokens ≥ 0; layout {k/v/aux strides, sparse_block_tokens}; cursor = round_up(cursor, align); k_slab_offset = cursor; cursor += slab_pages·k_stride; то же для v (если v_stride > 0) и aux; slab_bytes = round_up(cursor, align); CHECK > 0.
+- **`KvMirror(max_pages, planes, slab_pages, plane_align)`** — layout_ = plan_kv_mirror_layout(...).
+- **move-ctor / move-assign** — перенос layout_/sync_/slabs_/device_addrs_; sync_ восстанавливается если null.
+- **`admit_grow(target_pages) → KvSlabGrowPlan`** — CHECK sync_ != null (не moved-from), target ∈ [0, max_pages]; 0 → пустой план; unique_lock; cv.wait(!growing); need_slabs = ceil_div(target, slab_pages); have ≤ need → {have, 0, slab_bytes}; иначе growing = true; {have, need − have, slab_bytes}.
+- **`commit_grow(added)`** — CHECK sync_; GrowReleaseGuard (RAII: growing = false + notify_all); валидация каждого слага (host_ptr, device_addr, bytes ≥ slab_bytes) → runtime_error; lock: CHECK growing; next_count ≤ max_slabs; reserve; push slabs + device_addrs; growing = false; guard.active = false; notify_all.
+- **`rollback_grow()`** — lock; growing = false; notify_all.
+- **`reset()`** — lock; clear slabs/device_addrs; growing = false; notify_all.
+- **`layer_layout(layer)`** — CHECK границы; layers[layer].
+- **`slab_count()` / `mapped_pages()` / `total_pinned_bytes()` / `device_addrs_snapshot()`** — под lock'ом; mapped_pages = min(slabs·slab_pages, max_pages).
+- **`host_plane_ptr(layer, hpid, kind)`** — CHECK sync_; v/aux при нулевом stride → null; CHECK hpid ∈ [0, max_pages); s_idx = slab_index(hpid); p_in_slab; lock; CHECK s_idx ∈ [0, slabs); base + offset + p·stride по kind.
+- **`host_k_ptr` / `host_v_ptr` / `host_aux_ptr`** — обёртки над host_plane_ptr.
+
+## src/models/common/kv_mirror.h (123 строки)
+
+Типы зеркала KV. `seppia::model`. Зависит от seppia/memory_cost.h.
+
+- Константы: **`k_kv_resident_slab_pages = vram::k_kv_resident_slab_pages`**; **`k_kv_resident_plane_align_bytes = vram::k_kv_resident_plane_align_bytes`**.
+- **`KvResidentPlaneSpec`** (trivially copyable) — {size_t k/v/aux_page_stride_bytes; int sparse_block_tokens}.
+- **`KvResidentLayerLayout`** (trivially copyable) — {k/v/aux_page_stride_bytes; k/v/aux_slab_offset_bytes; int sparse_block_tokens}; **`page_bytes() = k + v + aux strides`**.
+- **`KvMirrorLayout`** — {int slab_pages = k_kv_resident_slab_pages, max_pages, max_slabs; size_t slab_bytes; vector<KvResidentLayerLayout> layers}.
+- **`KvSlab`** (trivially copyable) — {byte* host_ptr; uint64 device_addr; size_t bytes}.
+- **`KvSlabGrowPlan`** (trivially copyable) — {int start_slab, new_slabs; size_t slab_bytes}.
+- **`plan_kv_mirror_layout(max_pages, planes, slab_pages = k_kv_resident_slab_pages, plane_align_bytes = k_kv_resident_plane_align_bytes) → KvMirrorLayout`**.
+- **`class KvMirror`** — ctor(max_pages, planes, slab_pages, plane_align); copy deleted; move noexcept; [[nodiscard]] admit_grow(target_pages); commit_grow(span<const KvSlab>); rollback_grow; reset; геттеры slab_pages/max_pages/max_slabs/slab_bytes/layer_layout(layer); slab_index(hpid) = hpid / slab_pages; page_in_slab(hpid) = hpid % slab_pages; slab_count/mapped_pages/total_pinned_bytes/device_addrs_snapshot; host_k_ptr/host_v_ptr/host_aux_ptr(layer, hpid). Приватно: enum PlaneKind {k, v, aux}; struct SyncState {mutex mu; condition_variable cv; bool growing}; host_plane_ptr(layer, hpid, kind); поля layout_, unique_ptr<SyncState> sync_, vector<KvSlab> slabs_, vector<uint64> device_addrs_.
+
+## src/models/common/kv_resident.cpp (1144 строки)
+
+Реализация resident-KV (KV на host-RAM с pinned/mapped slabs и sparse-доступом). `seppia::model`. Зависит от kv_resident.h, mem/admission, core/{bump,check,math,os,perf}, cuda/{probe,check}, weights/layout, seppia/vram.
+
+### Внутреннее (анонимный неймспейс)
+- **`bump_off(Bump&, bytes)`** — weights::bump_offset(b, bytes, k_align_bytes).
+- **`build_copy_runs(lay, vram_k/v/v_aux, out KvResidentCopy)`** — по каждому ненулевому stride+ptr: run {vram_base, vram_page_stride, host_slab_offset, host_page_stride, copy_bytes}.
+- **`build_stage_runs(lay, vram_k/v/aux, stage_k/v/aux, out KvResidentStagePrefill)`** — аналогично + stage_base/stage_page_stride.
+
+### KvResident
+- **`~KvResident`** — release.
+- **`release()`** — NothrowDeviceGuard; drain_teardown для chunks_h2d_ev_/stats_ev_/plan_ev_/stage_ready_ev_[2]/d2h_done_ev_[2]/copy_stream_; сброс всех pending-флагов, maps_, stage_views_, device-указателей, арен, mirror_.reset(), slabs_, staging-буферов; active_ = false; счётчики.
+- **`init(cfg, compute_stream)`** — release; Rollback-guard (dtor → release); CHECK num_layers > 0, max_pages > 0, page_tokens > 0, resident_pages ≥ k_kv_resident_min_pages_floor, planes.size() == num_layers; min_res = kv_resident_min_resident_pages(max_active_slots, max_selected_blocks_per_row) → CHECK; min_misses = kv_resident_min_max_misses(max_step_rows, max_selected_blocks, resident_pages); max_misses = min(resident_pages, max(floor, min_misses)); поля; sparse_block_tokens per-layer: CHECK sbt > 0 && page_tokens % sbt == 0; headroom_bytes_ = cfg ?: os::host_pin_headroom_bytes(); layout = plan_kv_mirror_layout(...); Bump-разметка map_arena_: per-layer {page_table max_pages·4, slot_to_hpid resident_pages·4, used_bits ceil_div(resident,32)·4, slot_pin_epoch resident·4, miss_hpids max_misses·4, miss_vslots max_misses·4, counters align}; + d_chunks max_slabs·8, inv k_inv_stage_cap·4, slot k_solo_slot_ring·sizeof(SlotInput), identity_bt prefill_stage_pages·4, plan (k_kv_resident_max_plan_spans + 1)·4; map_arena_.resize; maps_[f] = KvResidentMap{... counters: clock_hand +0, step_epoch +4, miss_count +8, overflow_flag +12, hit_count +16, miss_total +24, overflow_total +32}; d_chunks_dev_/inv_dev_/slot_dev_/identity_bt_dev_/plan_dev_; cudaMemsetAsync d_chunks 0; stage_arena_: per buf b ∈ {0,1} sk/sv/sa offsets (max strides × prefill_stage_pages); stage_views_[b]; pin_required lambda (try_pin, иначе admission::Exhausted pin): d_chunks_stage_, inv_stage_, slot_stage_, stats_stage_ (num_layers·3·8), plan_stage_; copy_stream_ = OwnedStream::create; cudaGetDevice; события stage_ready_ev_[2], d2h_done_ev_[2], chunks_h2d_ev_, stats_ev_, plan_ev_; identity_bt i = 0..sp → cudaMemcpyAsync H2D + sync_setup; slabs_.reserve(max_slabs); mirror_ = KvMirror(...); init_pages = clamp(initial ?: 1, 1, max_pages); grow_slabs_locked(init_pages); CHECK device_addrs == slab_count; active_ = true; reset_maps; rollback.self = null.
+- **`publish_device_addrs(start_slab, addrs, stream)`** — пусто → return; DeviceGuard; chunks_h2d_pending → sync_stage(chunks_h2d_ev_); memcpy addrs в d_chunks_stage_ + start_slab; StreamDrain(stream, device_); cudaMemcpyAsync H2D d_chunks_dev_ + start_slab; record chunks_h2d_ev_; pending = true; drain.disarm().
+- **`grow_slabs_locked(target_pages, stream) → int`** — plan = mirror_.admit_grow(target); new_slabs == 0 → 0; staged_storage/descs/addrs; для каждого нового слага: fail_slab_index_ совпал → throw Exhausted(ram); avail_ram = cuda::available_ram_above_floor(headroom); < slab_bytes → throw Exhausted(ram); WSL → alloc_wsl_kv_slab иначе MappedHost(slab_bytes, headroom); reserve; publish_device_addrs; mirror_.commit_grow; перенос staged_storage в slabs_; catch(...) → NothrowDeviceGuard + drain chunks_h2d + mirror_.rollback_grow + throw; return new_slabs.
+- **`uses_pinned_slabs()`** — все slabs PinnedHost.
+- **`res_table(layer)`** — map(layer).page_table. **`map(layer)`** — CHECK active + границы.
+- **`ensure_pages(target_pages, stream) → int`** — !active → 0; grow_slabs_locked(clamp(target, 1, max_pages)).
+- **`reset_maps(stream)`** — !active → return; wait_d2h_on_compute; last_overflows_ = 0; по картам kv_resident_reset(m, stream).
+- **`invalidate_pages(hpids, stream)`** — !active/пусто → return; wait_d2h_on_compute; чанками по k_inv_stage_cap: memcpy в inv_stage_; cudaMemcpyAsync H2D inv_dev_; по картам kv_resident_invalidate(m, inv_dev_, take, stream); если осталось — sync_setup.
+- **`wait_d2h_on_compute(stream)`** — для bufs 0/1: d2h_pending_compute_[b] → d2h_done_ev_[b].wait(stream); флаг.
+- **`drain_d2h_host()`** — d2h_pending_host_[b] → sync_stage(d2h_done_ev_[b]); сброс обоих флагов.
+- **`layer_sparse_block_tokens(layer)`** — lay.sparse_block_tokens > 0 ?: sparse_block_tokens_.
+- **`pack_view(layer) → KvResidentPackView`** — res_table/res_table_pages/host_chunks/host_slab_pages/offsets/strides из mirror_ + map.
+- **`fill_pack_fields_impl<PackArgs>(layer, pk)`** — копирование полей pack_view в pk; обёртки fill_pack_fields для GqaPackKvPaged / GqaPackKvSlots.
+- **`resolve_and_copy(layer, slots_dev, bucket_slots, block_tables, max_pages_per_slot, selected_blocks, top_blocks, read_only_verify, vram_k/v/aux, stream)`** — CHECK active; wait_d2h_on_compute; kv_resident_resolve({map, slots, block_tables, sbt, page_tokens, read_only_verify}, stream); KvResidentCopy{map, d_chunks, slab_pages} + build_copy_runs; kv_resident_copy(cp, stream).
+- **`resolve_and_copy_solo(layer, pos0, tokens, block_table, max_pages, selected_blocks, top_blocks, read_only_verify, vram_k/v/aux, stream)`** — CHECK active && tokens > 0; ring_idx = solo_slot_ring_idx_; инкремент по модулю k_solo_slot_ring; slot_host = SlotInput{0, pos0, tokens − 1, 0}; cudaMemcpyAsync H2D в slot_dev_ + ring_idx; resolve_and_copy(..., slot_dst, 1, ...).
+- **`flush_slab_slice_d2h(layer, buf_idx, stage_start, count, first_hpid)`** — по k/v/aux: cudaMemcpyAsync D2H из stage_views_[buf] в mirror_.host_*_ptr(layer, first_hpid), n·stride, на copy_stream_.
+- **`start_prefill_stage(layer, first_page, num_pages, preserve_first_page, block_table_dev, host_slot_pages, vram_k/v/aux, stream, buf_idx_out) → KvResidentStageTarget`** — CHECK active, first_page ≥ 0, num_pages > 0, num_pages ≤ prefill_stage_pages_, last_page < host_slot_pages.size(); b = stage_buf_idx_ & 1; stage_buf_idx_ ^= 1; d2h_pending_compute_[b] → wait d2h_done_ev_[b]; preserve_first_page → wait_d2h_on_compute + KvResidentStagePrefill{hpids = block_table + first_page, num_pages = 1, res_table, reserved_max_pages, d_chunks, slab_pages} + build_stage_runs + kv_resident_stage_prefill; return target{sv.k/v/aux, identity_block_table, num_pages, page_tokens, sbt}.
+- **`commit_prefill_stage(layer, first_page, num_pages, block_table_dev, host_slot_pages, stream, b)`** — kv_resident_invalidate(map, block_table + first_page, num_pages, stream); stage_ready_ev_[b].record(stream); stage_ready_ev_[b].wait(copy_stream_); по страницам: first_hpid = host_slot_pages[first_page + i]; slab_id = first_hpid / sp; run = длинна непрерывной последовательности (next_hpid == first + run && тот же slab); flush_slab_slice_d2h(layer, b, i, run, first_hpid); d2h_done_ev_[b].record(copy_stream_); pending-флаги; catch(...) → если ужеqueued: record d2h_done (если успешно — pending-флаги) иначе drain_teardown(copy_stream_) + cudaGetLastError; throw.
+- **`prefill_pack_and_d2h(layer, fmt, shape, k, v, tokens, pos0, block_table_dev, host_slot_pages, vram_k/v/aux, stream)`** — CHECK active && tokens > 0; p_first = pos0/pt; p_last = (pos0 + tokens − 1)/pt; prefill_stage_and_d2h(layer, p_first, n_pages, (pos0 % pt) != 0, ...) с лямбдой: gqa_pack_kv_paged({format, k, v, tokens, pos0 % pt, identity block table, capacity, caches, strides, shape}, stream).
+- **`transient_stage_cap_pages(layer, budget_bytes) → int`** — per_page = lay.page_bytes(); pad_overhead = 3·k_align_bytes; cap = (budget − overhead)/per_page; min(max_pages_).
+- **`transient_stage_bytes(layer, num_pages)`** — Bump по k/v/aux strides.
+- **`stage_prefill_into_scratch(layer, block_table_dev, num_pages, vram_k/v/aux, scratch_ptr, scratch_bytes, stream) → StageView`** — CHECK; Bump-офсеты k/v/aux; CHECK fits scratch; wait_d2h_on_compute; StageView из scratch; KvResidentStagePrefill + build_stage_runs + kv_resident_stage_prefill.
+- **`stage_prefill_dense(layer, block_table_dev, num_pages, vram_k/v/aux, stream) → StageView`** — CHECK num_pages ≤ prefill_stage_pages_; wait_d2h; b = stage_buf_idx_ & 1; flip; sv = stage_views_[b]; stage_prefill.
+- **`plan_sparse_prefill_spans(layer, pos0, num_rows, selected_blocks, top_blocks, max_pages, row_align, stream) → span<int32>`** — CHECK active/num_rows/top_blocks/selected; host_buf = plan_stage_; max_span_pages = min(resident_pages, map.max_misses); seq_pages = min(max_pages, ceil_div(pos0 + num_rows, page_tokens)); worst_pages = num_rows·(top_blocks + 2); seq_pages ≤ max_span || worst ≤ max_span → single span {1, num_rows}; иначе num_rows ≤ max_out CHECK; seq_pages > k_kv_resident_plan_max_pages → step = max(1, max_span/(top_blocks + 2)); счётные спаны; иначе kv_resident_plan_prefill_spans({...plan_dev_...}, stream); cudaMemcpyAsync D2H plan_dev_ → host_buf; plan_ev_.record; sync_stage(plan_ev_); num_spans = clamp(host_buf[0], 1, min(num_rows, max_out)).
+- **`measure_prefill_stage(layer, c)`** — cap > 0 → alloc_ws(transient_stage_bytes(cap)) в scope.
+- **`run_prefill(layer, pf, vram_k/v/aux, c, allow_transient_stage)`** — CHECK active && pf.block_table && !pf.pos_dev; q_dim = q_heads·head_dim; gate_rs; run_prefill_staged с лямбдой: spf = pf; q/out сдвиг на row_offset·q_dim; gate сдвиг; tokens = num_rows; pos0 = pf.pos0 + row_offset; kv_len = pos0 + row_offset + num_rows; caches из slice; linear_staged → block_table = null, strides = 0, res_table = null; иначе res_table из slice; dense_prefix → selected_blocks = null; иначе сдвиг selected_blocks; gqa_prefill(spf, c.stream).
+- **`copy_pages(dst_pages, src_pages, stream)`** — CHECK размеры; !active/пусто → return; проверка границ dst/src; max_pid; drain_d2h_host; sync_download(compute_stream); ensure_pages(max_pid + 1); по слоям/страницам: memcpy k/v/aux host→host; invalidate_pages(dst).
+- **`host_pages_bytes(page_ids)`** — sum layers·page_ids.size()·page_bytes.
+- **`visit_host_page_slice<CopyFn>(page_ids, offset_bytes, len_bytes, copy_fn) → size_t`** — cursor/moved; visit_plane(ptr, stride): пересечение [cursor, cursor + stride) с [offset, offset + len) → copy_fn(ptr + (lo − cursor), moved, n); обход layers × page_ids × planes (k, v, aux).
+- **`pack_host_pages(page_ids, offset_bytes, len_bytes, dst)`** — CHECK dst; visit_host_page_slice с memcpy в dst; CHECK written == len_bytes.
+- **`unpack_host_pages(page_ids, offset_bytes, len_bytes, src, stream)`** — CHECK src; offset == 0 → ensure_pages(max_pid + 1); visit с memcpy из src; CHECK consumed == len_bytes.
+- **`poll_stats(stream)`** — !active/пусто → return; stats_copy_pending_ → cudaEventQuery(stats_ev_) != success → return (cudaGetLastError); суммирование hits/misses/overflows по layers; cached_hits_/misses_.store(relaxed); overflows > last_overflows_ → perf note "kv_resident_overflow"; stats_copy_pending_ = false; затем по layers cudaMemcpyAsync D2D→host hit_count (3·u64) в stats_stage_; ошибка → partial: record stats_ev_ + pending, иначе drain_teardown; record stats_ev_; stats_copy_pending_ = true.
+- **`cached_stats()`** — !active → {}; is_active = true; resident_pages; hits/misses из атомиков; hit_pct = total > 0 ? 100·hits/total : 100.
+
+### seppia::models::detail
+- **`default_try_pin_silent(bytes, headroom_bytes, error_out)`** — cuda::try_pin(bytes, headroom, error_out, null).
+
+## src/models/common/kv_resident.h (419 строк)
+
+Объявления resident-KV. `seppia::model`. Зависит от core/{check,math,perf}, cuda/{arena,buffer,stream}, kernels/attn/{gqa_qsa,kv_resident}, models/common/kv_mirror.h, nn/ctx.h, seppia/{kv,types}.
+
+### Структуры
+- **`KvResidentConfig`** — {int num_layers, max_pages, resident_pages, initial_pages, max_active_slots = 1, page_tokens = k_kv_resident_page_tokens, sparse_block_tokens = 4, max_selected_blocks_per_row = 512, max_step_rows = 16, prefill_stage_pages = 128; span<const KvResidentPlaneSpec> planes; size_t headroom_bytes}.
+- **`KvResidentPackView`** (trivially copyable) — {const int32* res_table; int res_table_pages; const uint64* host_chunks; int host_slab_pages = k_kv_resident_slab_pages; size_t host_k/v/aux_slab_offset_bytes; int64 host_k/v/aux_page_stride_bytes}.
+- **`KvResidentStageTarget`** (trivially copyable) — {void* k/v/aux; const int32* identity_block_table; int capacity_pages; int page_tokens; int sparse_block_tokens = 1}.
+- **`KvResidentPrefillSlice`** (trivially copyable) — {int row_offset, num_rows; void* k/v/aux_cache; const int32* res_table; int res_table_pages; bool is_linear_staged, is_dense_prefix}.
+- **`KvResidentStats`** — {bool is_active; int resident_pages; uint64 hits, misses; double hit_pct}.
+
+### class KvResident
+- **`k_transient_prefill_stage_budget_bytes = 64 MiB`** (static constexpr).
+- copy/move deleted; dtor → release.
+- Публичные: init(cfg, compute_stream); release; is_active; uses_pinned_slabs; slab_count; max_pages; page_tokens; layer_sparse_block_tokens(layer); res_table(layer); pack_view(layer); ensure_pages(target_pages, stream); reset_maps(stream); invalidate_pages(hpids, stream); wait_d2h_on_compute(stream); drain_d2h_host; fill_pack_fields(layer, GqaPackKvPaged/GqaPackKvSlots); resolve_and_copy(...); resolve_and_copy_solo(...); **`prefill_stage_and_d2h<PackFn>(layer, first_page, num_pages, preserve_first_page, block_table_dev, host_slot_pages, vram_k/v/aux, stream, pack_fn)`** — start_prefill_stage → pack_fn(target) → commit_prefill_stage; **`prefill_pack_and_d2h(...)`**; measure_prefill_stage(layer, c); **`run_prefill_staged<AttnFn>(layer, pos0, num_rows, kv_len, block_table_dev, max_pages, selected_blocks, top_blocks, budget_tokens, vram_k/v/aux, c, attn_fn, allow_transient_stage = true)`** — stage_cap = allow_transient ? transient_stage_cap_pages : 0; seq_pages ≤ stage_cap → scratch-стадия (alloc_ws) + attn_fn(linear staged slice); иначе sparse: dense_limit = use_sparse ? max(budget_tokens, top_blocks·sbt) : 0; dense_prefix = clamp(dense_limit − pos0, 0, num_rows); dense_prefix > 0 → dense_pages ≤ prefill_stage_pages → stage_prefill_dense + attn_fn(dense slice), иначе resolve_and_copy_solo + attn_fn(vram slice); хвост dense_prefix..num_rows чанками по k_kv_resident_max_plan_spans: plan_sparse_prefill_spans → по спанам resolve_and_copy_solo(sub_sel) + attn_fn; **`run_prefill(layer, pf, vram_k/v/aux, c, allow_transient_stage)`**; copy_pages; host_pages_bytes; pack_host_pages; unpack_host_pages; poll_stats(stream); cached_stats; set_fail_slab_index_for_test (test-hook).
+- Приватно: struct StageView {void* k/v/aux; int capacity_pages}; k_inv_stage_cap = 2048; k_solo_slot_ring = 1024 (степень двойки); num_layers/map(layer)/grow_slabs_locked/publish_device_addrs/start_prefill_stage/commit_prefill_stage/fill_pack_fields_impl/visit_host_page_slice/transient_stage_cap_pages/transient_stage_bytes/stage_prefill_into_scratch/stage_prefill_dense/plan_sparse_prefill_spans/flush_slab_slice_d2h.
+- Поля: active_, device_, max_pages_, resident_pages_, page_tokens_, sparse_block_tokens_ = 4, prefill_stage_pages_, headroom_bytes_, fail_slab_index_; vector<variant<MappedHost, PinnedHost>> slabs_; KvMirror mirror_; PinnedHost d_chunks_stage_/inv_stage_/slot_stage_/stats_stage_/plan_stage_; Arena map_arena_/stage_arena_; uint64* d_chunks_dev_; int32* inv_dev_; SlotInput* slot_dev_; int32* identity_bt_dev_; int32* plan_dev_; vector<KvResidentMap> maps_; StageView stage_views_[2]; OwnedStream copy_stream_; Event stage_ready_ev_[2]/d2h_done_ev_[2]/chunks_h2d_ev_/stats_ev_/plan_ev_; bool d2h_pending_compute_[2]/d2h_pending_host_[2]/chunks_h2d_pending_/stats_copy_pending_; int stage_buf_idx_, solo_slot_ring_idx_; atomic<uint64> cached_hits_/cached_misses_; uint64 last_overflows_.
+
+### seppia::models::detail
+- **`KvSlabStorage = variant<cuda::MappedHost, cuda::PinnedHost>`**.
+- **`default_try_pin_silent(bytes, headroom_bytes, error_out) → optional<PinnedHost>`**.
+- **`alloc_wsl_kv_slab<PinFn>(bytes, headroom_bytes, slabs, pin_fn) → KvSlab`** — pin_fn; pinned && is_pinned && device_ptr → KvSlab{data, device_ptr, bytes} + emplace в slabs; иначе MappedHost(bytes, headroom) + emplace + perf note "kv_resident_wsl_mapped_fallback".
+

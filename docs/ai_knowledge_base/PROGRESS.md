@@ -387,12 +387,12 @@
 - [x] src/models/common/hybrid.h
 - [x] src/models/common/hybrid/kernels/device.cuh
 - [x] src/models/common/hybrid/kernels/ops.cu
-- [ ] src/models/common/kv_lifecycle.cpp
-- [ ] src/models/common/kv_lifecycle.h
-- [ ] src/models/common/kv_mirror.cpp
-- [ ] src/models/common/kv_mirror.h
-- [ ] src/models/common/kv_resident.cpp
-- [ ] src/models/common/kv_resident.h
+- [x] src/models/common/kv_lifecycle.cpp
+- [x] src/models/common/kv_lifecycle.h
+- [x] src/models/common/kv_mirror.cpp
+- [x] src/models/common/kv_mirror.h
+- [x] src/models/common/kv_resident.cpp
+- [x] src/models/common/kv_resident.h
 - [ ] src/models/common/loader.cpp
 - [ ] src/models/common/loader.h
 - [ ] src/models/common/logprob_capture.cpp
