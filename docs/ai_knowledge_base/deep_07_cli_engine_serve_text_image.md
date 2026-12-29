@@ -1924,3 +1924,245 @@ Tier-операции Loop: парковка KV-веток в tier-сторед�
 
 ### Функция
 - **MemoryMap build_memory_map(const MemoryMapInput& in)** — строит MemoryMap (tiers/segments/layers, определения в seppia/engine.h) из живого LiveStats + опционального MemoryPlan.
+
+## src/engine/options.h (136 строк)
+
+`#pragma once`. Неймспейс seppia. Зависит от weights/edit.h, engine/sources.h, models/common/{dflash2_config,registry}.h, models/common/spec/auto_budget.h, seppia/engine.h, mem/layout.h.
+
+### Константы
+- k_max_vram_budget_bytes = 1024 GiB (size_t{1024} << 30).
+- k_max_ram_budget_bytes = 16384 GiB.
+- k_max_disk_budget_bytes = 65536 GiB.
+
+### Структуры
+- **ResolvedOptions** — {Options options{}; gpu::Profile profile{}; weights::Policy weight_policy{}}.
+- **PathWithScale** — {filesystem::path path; float scale = 1.0f; bool has_scale = false}.
+- **DrafterResolution** — {draft::Kind kind = none; std::string off_reason}. uses_native_loader(has_dflash2_path) → kind == mtp || dspark || (hybrid && !has_dflash2_path).
+- **PlanHardware** — {vector<gpu::DeviceSnapshot> devices; gpu::HostSnapshot host{}; bool vmm_supported = true; dflash2::MeasurePlacementsFn measure_drafter = null; span<const gpu::Pressure> pressures{}}. uint64_t snapshot_id() const noexcept.
+- **MemoryPlanResult** — {Sources sources{}; gpu::MemoryPlan plan{}; gpu::ModelFootprint footprint{}; weights::edit::ParsedPlan edit{}; ResolvedOptions resolved{}; models::DetectedModel detected{}; gpu::Facts facts{}; bool vmm_supported = false; drafter_dropped_for_vram = false; has_dflash2_path = false; drafter_required = false; drafter_measurement_deferred = false; reduced_draft_format = false}. has_drafter() → resolved.profile.drafter != none.
+
+### Функции (объявления)
+- bool is_off_token(string_view spec); path default_kv_disk_dir(); PathWithScale parse_scale_suffix(key, raw, require_scale = false).
+- gpu::CtxLimit parse_ctx_limit(spec); void parse_host_budget(spec, tier::Settings&); void parse_kv_resident(key, spec, mode_out, tokens_out); size_t parse_disk_budget(key, spec); optional<int> parse_checkpoint_slots(key, spec); size_t parse_vram_budget(key, spec); size_t parse_vram_reserve(key, spec); optional<size_t> parse_moe_host(key, spec); vector<int> parse_peer_gpus(key, spec); pair<int, size_t> parse_plan_reclaim(key, spec); void parse_vision_spec(key, spec, pref_out, path_out); PleIoPreference parse_ple_io(key, spec); optional<size_t> parse_ple_cache(key, spec).
+- weights::edit::ControlVector parse_control_vector_item(key, raw, require_scale = false); void append_control_vectors(key, spec, out, require_scale = false); pair<int,int> parse_control_layer_range(key, spec).
+- Options options_from_env(Options base = {}); void validate_options(const Options&); ResolvedOptions resolve_options(options, facts, model = {}); weights::Policy resolve_weight_policy(options, base_dense, is_embed_host, model = {}).
+- optional<path> discover_drafter_path(resolved, detected, has_drafter, has_native_mtp = false); models::FootprintProbeInput build_footprint_probe_input(resolved, detected, has_drafter).
+- DrafterResolution resolve_drafter(resolved, detected, draft_settings, has_dflash2_path, has_native_mtp = true, has_shared_embed = true, dropped_for_vram = false).
+- gpu::PlanRequest build_plan_request(resolved, has_drafter).
+- MemoryPlanResult plan_model_memory(options, detected, hardware, enable_spec = true); models::RuntimeConfig build_runtime_config(selection, allow_pruned_unembed, enable_multi_shape = false); DrafterResolution validate_runtime_drafter(selection, has_native_mtp, has_shared_embed).
+- draft::AutoSpecPlan plan_auto_spec(resolved, detected, choice, dflash2_block_size = 0).
+
+## src/engine/options.cpp (1672 строки)
+
+Парсинг/валидация Options, resolve_options, планирование памяти модели (plan_model_memory), разрешение drafter, build_runtime_config, plan_auto_spec. Неймспейс seppia. Зависит от core/{checked,math,os,json}.h, engine/{plan,sources}.h, models/common/{dflash2_config,spec/policy,spec/window,spill/host}.h, nlohmann/json.
+
+### Анонимный неймспейс (часть 1)
+- k_min_ctx_tokens = 16; k_max_draft_tokens = 16.
+- k_l2_hint_names = {{"off", false}, {"evict_first", true}}; k_pdl_names = {{"off", false}, {"on", true}}; k_moe_mma_names = {{"bf16_dequant", MoeMmaPath::bf16_dequant}, {"block_scaled_120a", block_scaled_120a}}; k_drafter_quant_names = {int4, int8, bf16}.
+- **parse_unit_bytes(key, spec, allow_off, max_bytes)** — lower = ascii_lower(trim(spec)); пусто → fail "empty size"; allow_off && is_off_token → 0; последний символ не alpha → fail "explicit unit suffix required..."; bytes = parse::bytes; > max → fail "exceeds maximum allowed size"; return bytes.
+- **parse_unit_auto_off_bytes(key, spec, max_bytes)** → optional<size_t> — пусто → fail; "auto" → nullopt; off-токен → 0; не-alpha-конец → fail; bytes = parse::bytes; > max → fail; return bytes.
+- **apply_quant_spec(key, raw, overrides)** — по split(raw, ','): trim; пусто → fail; нет '=' → fail "expected component=format (dense, exl3-dense, drafter, kv, vision)"; comp = lower(trim(before '=')) с '_'→'-'; fmt = lower(trim(after '=')):
+  - dense: "native" → dense.reset() + dense_repack = native; "auto" → reset() + auto_pick; иначе parse_dense(fmt) → unknown → fail; dense = df; dense_repack = (df == fp8) ? fp8 : native.
+  - exl3-dense → overrides.exl3_dense = parse::named(k_exl3_dense_names).
+  - drafter/draft → overrides.draft = parse::named(k_drafter_quant_names).
+  - kv → kv::parse(fmt) или parse::named(kv::k_format_names).
+  - vision → gpu::parse_vision(fmt); unknown → fail (auto, bf16, fp8, mxfp8, nvfp4, int8, int4).
+  - иначе → fail "unknown component".
+- **parse_env_bool(name)** — env::flag; nullopt → fail "expected boolean (0/1, true/false, on/off, yes/no)".
+- **apply_env_enum(name, dst, parse_fn, err)** / **apply_env_named(name, dst, table)** — если env::str не пуст: parse_fn(ascii_lower(trim(v))) → fail если nullopt; dst = результат. named-вариант использует parse::named.
+- **first_non_empty_env(a, b)** — env::str(a) не пуст → оно, иначе env::str(b).
+- **parse_auto_off_mib_bytes(key, spec, empty_label, max_bytes)** — пусто → fail(empty_label); "auto" → nullopt; off → 0; is_mib = последний символ не digit; try_bytes(is_mib ? lower+"mb" : lower); нет или > max → fail "wanted auto, off, MiB, or a bounded size with a unit (e.g. 512, 1gb)".
+- **looks_like_vision_path(trimmed)** — содержит '/' или '\\' → true; lower ends_with .gguf/.safetensors/.seppia/.basalt → true; иначе filesystem::exists(path, ec).
+
+### Публичные парсеры
+- **is_off_token(spec)** — lower == "off" || "none" || "0" || "false".
+- **default_kv_disk_dir()** — SEPPIA_KV_DISK_DIR не пуст, не off, не "auto" → path_from_utf8. Иначе XDG_CACHE_HOME абсолютный → xdg/seppia/kv. Иначе home/.cache/seppia/kv; home пуст/неабсолютный → invalid_argument "cannot resolve default KV disk cache directory...".
+- **parse_scale_suffix(key, raw, require_scale)** — trim; пусто → fail. colon = rfind(':'); is_drive = (colon == 1 && alpha(part[0])); tail = после colon; has_sep = tail содержит '/' или '\\'; has_scale = !is_drive && !has_sep. has_scale → path_sv/scale_sv trim; пустой path → fail; scale = number<float>; !isfinite → fail; return {path, scale, true}. !require_scale → {path(part), 1.0f, false}. require_scale → fail "expected PATH:SCALE".
+- **parse_ctx_limit(spec)** — пусто → fail; "auto" → CtxLimit::auto_uncapped(); starts_with("auto:") → cap = number<int>(substr(5)); cap < 16 → fail "auto cap must be >= 16"; return {auto_fit, cap}. Иначе tokens = number<int>; < 16 → fail "must be >= 16 or 'auto'"; {fixed, tokens}.
+- **parse_kv_resident(key, spec, mode_out, tokens_out)** — пусто → fail; "auto" → auto_pick, 0; "off"/"false"/"none" → off, 0; иначе tokens = number<int>; ≤ 0 → fail; fixed, tokens.
+- **parse_host_budget(spec, tier)** — пусто → fail "--kv-host-budget empty budget"; "auto" → host_mode = auto_size, budget 0; off-токен → disabled; не-alpha-конец → fail "explicit unit suffix required..."; bytes = parse::bytes; > k_max_ram_budget → fail; == 0 → disabled; иначе fixed_bytes, bytes.
+- **parse_disk_budget(key, spec)** — parse_unit_bytes(allow_off = false, max = k_max_disk_budget); == 0 → fail "must be positive".
+- **parse_checkpoint_slots(key, spec)** — "auto" → nullopt; иначе number<int>.
+- **parse_vram_budget(key, spec)** — пусто → fail; "auto"/off → 0; не-alpha-конец → fail "wanted auto or a size with a unit..."; try_bytes; нет/==0/> k_max_vram → fail "wanted auto or a size in (0, 1024gb]...".
+- **parse_vram_reserve(key, spec)** — пусто → fail; off → 0; is_mib = последний не digit; try_bytes(is_mib ? lower+"mb" : lower); нет/> k_max_vram → fail "wanted MiB integer or size in [0, 1024gb]".
+- **parse_moe_host / parse_ple_cache** — parse_auto_off_mib_bytes с соответствующим empty_label и max = k_max_ram_budget.
+- **parse_peer_gpus(key, spec)** — пусто → fail; "none"/"off" → {}; по split(','): пусто → fail; id = number<int>; < 0 → fail; дубликат → fail; push.
+- **parse_plan_reclaim(key, spec)** — ровно один ':' иначе fail "expected CARD:MIB (e.g. 0:2048)"; card = number<int>; < 0 → fail; bytes = parse_vram_reserve(после ':'); return {card, bytes}.
+- **parse_vision_spec(key, spec, pref_out, path_out)** — пусто → fail; "auto" → auto_pick; "off"/"0"/"false"/"no" → off; "on"/"1"/"true"/"yes" → enabled; "resident" → resident; "dynamic" → dynamic; !looks_like_vision_path → fail "expected auto, on, off, resident, dynamic, or a vision weights path"; path_out = path; pref был auto_pick/off → enabled.
+- **parse_ple_io(key, spec)** — пусто → fail; parse::named(k_ple_io_names).
+- **parse_control_vector_item(key, raw, require_scale)** — PathWithScale → ControlVector{path, scale}.
+- **append_control_vectors(key, spec, out, require_scale)** — по split(','): push parse_control_vector_item.
+- **parse_control_layer_range(key, spec)** — ровно один ':' иначе fail "expected START:END (e.g. 1:39 or 10:25)"; start/end = number<int>; start > 0 && end > 0 && start > end → fail; return {start, end}.
+
+### Options options_from_env(Options base)
+Все env-переменные применяются только если base-поле ещё не задано (кроме явных перезаписей ниже). Порядок:
+- SEPPIA_MODEL / SEPPIA_MODEL_PATH (first_non_empty_env) → model_path (если пуст).
+- SEPPIA_VISION_PATH → vision_path; SEPPIA_PLE_PATH → ple_path; SEPPIA_PLE_IO → ple_io = parse_ple_io; SEPPIA_PLE_CACHE → ple_cache_bytes = parse_ple_cache.
+- SEPPIA_DEVICE → device_index.
+- SEPPIA_PROFILE → preset = gpu::parse (auto/3090/4090/5090/none).
+- SEPPIA_QUANT → apply_quant_spec. SEPPIA_DENSE → native/auto/parse_dense (fp8 → repack fp8, иначе native). SEPPIA_EXL3_DENSE / SEPPIA_DRAFT_QUANT / SEPPIA_DRAFTER_QUANT → named-парсеры. SEPPIA_KV → kv::parse. SEPPIA_VISION_QUANT → gpu::parse_vision.
+- SEPPIA_CTX → overrides.ctx = parse_ctx_limit. SEPPIA_PREFILL_CHUNK → overrides.prefill_chunk_tokens.
+- SEPPIA_DRAFTER → "auto" → reset(), иначе draft::parse (auto/none/dspark/dflash2/mtp/suffix/hybrid). SEPPIA_DRAFTER_PATH → drafter.weights_path. SEPPIA_DRAFT_SHORTLIST → shortlist_path. SEPPIA_SUFFIX_CORPUS → suffix_corpus_path. SEPPIA_MIN_CONFIDENCE → min_confidence + min_confidence_explicit = true. SEPPIA_DRAFT_TOKENS → max_tokens + max_tokens_explicit = true. SEPPIA_DRAFT_EXPERTS → max_active_experts. SEPPIA_DRAFT_PROFILE → expert_profile_path.
+- SEPPIA_PROMPT_SKIP → allow_prompt_skip (parse_env_bool).
+- SEPPIA_DFLASH2_VOCAB → vocab_override = max(0, number). SEPPIA_DFLASH2_HOST_CODEBOOKS → "auto" → reset(), иначе bool. SEPPIA_DFLASH2_SUFFIX → has_dflash2_suffix.
+- SEPPIA_EMBED_HOST → "auto" → is_embed_host.reset(), иначе bool.
+- SEPPIA_VISION → auto/resident/dynamic/bool → vision_preference. SEPPIA_VISION_RESIDENT → prefer_vision_resident.
+- SEPPIA_VRAM_BUDGET → vram_budget_bytes = parse_vram_budget. SEPPIA_VRAM_RESERVE_MIB → vram_reserve_bytes = parse_vram_reserve. SEPPIA_VRAM_RESERVE → parse_unit_bytes(allow_off = true, max = k_max_vram).
+- SEPPIA_MOE_HOST_MB → moe_host_bytes = parse_moe_host. SEPPIA_MOE_HOST_BUDGET → parse_unit_auto_off_bytes.
+- SEPPIA_SPILL_MODE → named k_spill_mode_names. SEPPIA_LM_HEAD_Q6 → lm_head_q6. SEPPIA_PEER_GPUS → parse_peer_gpus. SEPPIA_VERIFY_PACK → verify_pack.
+- SEPPIA_LAYER_POLICY → validate_overrides_syntax + layer_policy_spec. SEPPIA_QUANT_OVERRIDE_DIR → weight_overrides.quant_override_dir.
+- SEPPIA_ABLATE → edit.ablation_path; SEPPIA_STEER → edit.steer_path; SEPPIA_STEER_SCALE → edit.steer_scale; SEPPIA_CONTROL_VECTOR → append_control_vectors; SEPPIA_CONTROL_VECTOR_LAYER_RANGE → control_layer_start/end.
+- SEPPIA_KV_HOST_BUDGET → parse_host_budget(tier). SEPPIA_KV_DISK_DIR → пусто/off → disk_dir.reset() + disk_budget_bytes.reset(); "auto" → default_kv_disk_dir(); иначе path. SEPPIA_KV_DISK_BUDGET → parse_disk_budget. SEPPIA_MIN_PARK_TOKENS → tier.min_park_tokens.
+- SEPPIA_CUDA_GRAPHS → use_cuda_graphs; SEPPIA_STRICT_FASTPATH → strict_fastpath; SEPPIA_MULTI_SLOT_SPEC → use_multi_slot_spec; SEPPIA_KV_GROW → kv_grow.
+- SEPPIA_KV_POOL_TOKENS → off → reset(), иначе number. SEPPIA_KV_POOL_FLOOR_TOKENS → number. SEPPIA_KV_RESIDENT → parse_kv_resident(kv_resident_mode, kv_resident_tokens).
+- SEPPIA_PRUNED_UNEMBED → use_pruned_unembed. SEPPIA_MAX_BATCH → "auto" → 0, иначе number (max_batch_slots). SEPPIA_CHECKPOINT_SLOTS → parse_checkpoint_slots.
+- SEPPIA_CACHE_ISOLATION → tier::parse_cache_isolation; иначе invalid_argument "SEPPIA_CACHE_ISOLATION must be global, tenant, or off".
+- SEPPIA_ITL_TARGET_MS → itl_target_ms. SEPPIA_KV_IDLE_RECLAIM_MS → kv_idle_reclaim_ms.
+- SEPPIA_L2_HINTS → overrides.paths.l2_evict_first; SEPPIA_PDL → paths.pdl; SEPPIA_MOE_MMA → paths.moe_mma.
+
+### void validate_options(const Options& options)
+- device_index < 0 → invalid "--device must be non-negative".
+- max_batch_slots < 0 || > 64 → "--max-batch must be in [0, 64] (0 = auto)".
+- checkpoint_slots задан && (< 0 || > 32) → "--checkpoint-slots must be auto or 0..32".
+- itl_target_ms < 0; kv_idle_reclaim_ms < 0 → соответствующие ошибки.
+- cache_isolation не global/tenant/off → ошибка.
+- vram_budget_bytes > k_max_vram_budget_bytes; vram_reserve_bytes задан && > max; moe_host_bytes задан && > k_max_ram; ple_cache_bytes задан && > k_max_ram.
+- vision_path задан && vision_preference == off → "--vision-path cannot be combined with --vision off".
+- layer_policy_spec → weights::validate_overrides_syntax.
+- peer_gpu_ids: pid < 0 → ошибка; pid == device_index → "must not include primary --device"; дубликат → ошибка.
+- plan_reclaim_bytes: card < 0; bytes > k_max_vram; дубликат card.
+- kv_resident_mode == fixed: tokens ≤ 0 → ошибка; overrides.kv задан && kv::is_sealed → "cannot be combined with sealed KV format".
+- kv_pool_tokens задан && < k_min_ctx_tokens (16) → ошибка. kv_pool_floor_tokens < 0 → ошибка. floor > *kv_pool_tokens → ошибка.
+- overrides.ctx задан && !is_uncapped_auto() && tokens < 16 → ошибка. prefill_chunk_tokens задан && ≤ 0 → ошибка.
+- overrides.draft || drafter.weight_format_explicit → df = overrides.draft.value_or(weight_format); не int4/int8/bf16 → ошибка.
+- drafter.weights_path задан: overrides.drafter == none → "--drafter-path cannot be used with --drafter none"; путь пуст/не существует → ошибка.
+- min_confidence не finite || < 0 || > 1 → ошибка. max_tokens < 1 || > 16 → ошибка. max_active_experts != 0 && (< 3 || > 128) → ошибка.
+- expert_profile_path задан: не regular file / не открывается / пусто → ошибки; если первый символ '[' или '{' → JSON (nlohmann, parse::json_checked): массив или объект с полем "experts"-массивом; иначе список чисел; иначе текст: пробелы/табы/переводы строки/запятые-разделители, каждый токен = number<int>. ids пусты → ошибка. Каждый id ∈ [0, 128), без дубликатов. ids.size() < max_active_experts > 0 → ошибка.
+- tier.min_park_tokens < 0 → ошибка. host_mode == fixed_bytes && (budget == 0 || > k_max_ram) → ошибка. disk_budget_bytes задан && (== 0 || > k_max_disk) → ошибка.
+- edit.steer_scale не finite → ошибка. control_vectors: путь пуст / scale не finite → ошибки. control_layer_start/end > 0 && start > end → ошибка.
+- loras: путь пуст / strength не finite → ошибки. extra_weights: путь пуст / не существует → ошибки.
+
+### weights::Policy resolve_weight_policy(options, base_dense, is_embed_host, model)
+- eff_model = model.num_layers > 0 ? model : ModelConfig::inkling2_mini().
+- eff_overrides = options.weight_overrides; layer_policy_spec задан → eff_overrides = weights::parse_overrides(spec, eff_model); quant_override_dir не восстановился → вернуть сохранённый.
+- lm_head_q6 && head не задан → head = q6_k.
+- return weights::resolve(base_dense, is_embed_host, eff_overrides, eff_model).
+
+### ResolvedOptions resolve_options(options, facts, model)
+- validate_options. profile = gpu::pick(facts, options.preset, overrides, model).
+- suffix_corpus_path задан && profile.drafter == none → invalid_argument "--suffix-corpus needs a drafter...".
+- policy = resolve_weight_policy(options, profile.precision.dense, profile.is_embed_host, model). return {options, profile, policy}.
+
+### optional<path> discover_drafter_path(resolved, detected, has_drafter, has_native_mtp)
+- weights_path задан и не пуст → вернуть его. !has_drafter || profile.drafter == none → nullopt.
+- fam = find_family(detected.family). requested = overrides.drafter. allow_dflash2 = !requested || requested == dflash2 || hybrid.
+- allow_dflash2 → dflash2::discover_checkpoint(model_path, &detected.config, fam ? fam->matches_arch : null) → если есть путь → вернуть.
+- allow_sidecar = !has_native_mtp && (!requested || requested ∈ {mtp, dspark, hybrid}) → models::discover_sidecar_drafter(family, model_path) → вернуть если есть.
+- Иначе nullopt.
+
+### models::FootprintProbeInput build_footprint_probe_input(resolved, detected, has_drafter)
+- has_embedded_mtp = config.has_mtp || num_nextn_predict_layers > 0. drafter_path = discover_drafter_path(...).
+- probe_loras = {lora.path, lora.strength} из options.loras.
+- return FootprintProbeInput{model_path, vision_path, ple_path, drafter_path, extra_weights, loras, config = detected.config, profile = resolved.profile, has_drafter, use_pruned_unembed, drafter_vocab_override, dense_repack, weight_policy}.
+
+### DrafterResolution resolve_drafter(resolved, detected, draft_settings, has_dflash2_path, has_native_mtp, has_shared_embed, dropped_for_vram)
+- requested = overrides.drafter. requested == none → {none, ""}. !requested && profile.drafter == none → {none, "profile none"}. !requested && dropped_for_vram → {none, "insufficient VRAM"}.
+- is_neural_drafter(k) = k ∈ {dspark, dflash2, mtp, hybrid}.
+- kind = requested.value_or(profile.drafter).
+- !requested && kind != none: has_dflash2_path → kind = dflash2. Иначе: fam = find_family; has_path = weights_path задан и не пуст; fam && fam->drafter_for_path && has_path → try path_kind = drafter_for_path(*weights_path) catch runtime_error → none. family_default: path_kind != none → path_kind; иначе fam->caps.default_drafter != none && (!default_drafter_requires_mtp || has_native_mtp) → default_drafter. family_default != none → kind = family_default. Иначе is_neural_drafter(kind) → kind = none; off_reason = has_path ? "unsupported drafter" : "no drafter found".
+- kind == dflash2 && has_dflash2_path && draft_settings.has_dflash2_suffix → kind = hybrid.
+- suffix_corpus_path задан && kind ∈ {dflash2, dspark, mtp} → kind = hybrid.
+- !has_shared_embed && is_neural_drafter(kind) → kind = none; off_reason = "no shared embeddings".
+- return {kind, off_reason}.
+
+### gpu::PlanRequest build_plan_request(resolved, has_drafter)
+- req.ctx = profile.ctx. is_max_batch_explicit = max_batch_slots > 0; max_batch_slots = explicit ? значение : 64. max_decode_m = has_drafter ? 8 : 1.
+- kv_format = profile.precision.kv; is_kv_format_explicit = overrides.kv.has_value(). kv_grow, kv_resident_mode/tokens, kv_pool_tokens/floor_tokens, kv_host_mode, kv_host_budget_bytes из options.
+- vram_budget_bytes > 0 → req.vram_budget_bytes. vram_reserve_bytes, moe_host_bytes, spill_mode.
+- lm_head_q6 = weight_policy.head == q6_k && (options.lm_head_q6 || profile.precision.dense != q6_k).
+- has_dynamic_moe_lora = any_of loras mode == dynamic. is_embed_host = overrides.is_embed_host.
+- vision_preference: profile.vision_mode == off → off; иначе overrides.vision_preference != auto_pick → оно; иначе vision_path задан и не пуст → enabled; иначе auto_pick.
+- has_drafter; dense_repack; ple_io; ple_cache_bytes; peer_gpu_ids; reclaim_bytes = plan_reclaim_bytes; use_cuda_graphs.
+- charge_park_bounce = cache_isolation != off && host_mode != disabled. charge_blas_workspace = true.
+
+### models::RuntimeConfig build_runtime_config(selection, allow_pruned_unembed, enable_multi_shape)
+- selection.drafter_measurement_deferred → runtime_error "DFlash2 placement requires a runtime measurement provider".
+- selection.sources.revalidate(). cfg.model_path/vision_path/ple_path/drafter_path из resolved.options.
+- ple_io = memory_plan.resolved_ple_io != auto_pick ? оно : options.ple_io. ple_cache_bytes.
+- loras → cfg.loras {path, strength}. vision_mode = memory_plan.vision_mode.
+- vision_mode != off && footprint.vision_bytes → vision_layout = {vision_bytes, vision_dynamic_peak_bytes, precision.vision}.
+- is_vision_explicit = (vision_preference ∉ {auto_pick, off}) || vision_path задан и не пуст.
+- allow_prompt_skip; model = detected.config; facts; profile; memory_plan.pool.prefill_chunk_tokens > 0 → profile.prefill_chunk_tokens; policy; memory_plan.
+- has_user_vram_limit = vram_budget > 0 || vram_reserve.has_value(); has_explicit_vram_reserve. has_user_vram_limit && plan.cards.empty() → invalid_argument "runtime: missing planned VRAM floor".
+- vram_floor_bytes = cards.empty() ? 0 : cards[0].vram_floor_bytes.
+- is_wddm = plan.is_wddm || facts.is_wddm. raw_steady_floor = vram::steady_floor_bytes(is_wddm, facts.vram_bytes, vram_reserve). steady_vram_floor_bytes = vram_floor > 0 ? min(vram_floor, raw) : raw.
+- ctx_tokens = plan.fitted_ctx_tokens > 0 ? оно : (profile.ctx.is_uncapped_auto() ? (model.max_position_embeddings > 0 ? оно : 65536) : profile.ctx.tokens). max_ctx_tokens = cap_ctx_tokens = ctx_tokens.
+- use_cuda_graphs; use_pruned_unembed = allow_pruned_unembed; kv_grow = options.kv_grow && vmm_supported && footprint.supports_kv_grow(); enable_spec = has_drafter() || enable_multi_shape; extra_weights; verify_pack.
+
+### Анонимный неймспейс (часть 2)
+- **requires_drafter(options)** — overrides.drafter задан и != none || overrides.draft || drafter.weights_path || weight_format_explicit || host_codebooks || max_tokens_explicit || suffix_corpus_path || shortlist_path || max_active_experts > 0 || expert_profile_path || vocab_override > 0 || min_confidence_explicit || tree_mode != auto_pick || tree_nodes > 0.
+- **place_dflash2(hw, fp, req, settings, target_vocab, config) → MemoryPlan** — limit = req.context_limit(fp, devices.front().total_vram_bytes). PlacementInput{drafter_path = *settings.weights_path, facts, unembed = fp.drafter.unembed, target_vocab, max_ctx_tokens = limit.tokens, host_codebooks, max_tokens = max_tokens_explicit ? max_tokens : 0, vocab_override}. req.lm_head_q6 && fp.lm_head_q6_bytes > 0 && < fp.lm_head_bytes → input.unembed.format = q6_k (те же rows/cols). fp.drafter.storage = {}. cap = min(limit.tokens, input.full_ring_cap). rejected{}.
+  - По format ∈ draft::dflash2_formats(weight_format, weight_format_explicit): input.format = format; choices = hw.measure_drafter(input); пусто → continue; fp.drafter.choices = choices; plan = mem::plan(devices, host, fp, req).
+  - limit.mode == auto_fit && config.has_full_attention_layer() && (!plan.is_feasible || fitted < cap) → trial = req; largest_fitting({Interval{16, cap, true}}, [&](tokens) { trial.ctx = {auto_fit, tokens}; по choices: resize_placement(config, choice, tokens); resized = mem::plan(...); resized.is_feasible && resized.fitted == tokens → resized_best = resized, true; иначе false }); best_tokens → plan = resized_best; иначе plan.is_feasible → logic_error "DFlash2: no feasible ring for the fitted context".
+  - !plan.is_feasible → rejected.reject_reason пуст → rejected = plan; continue.
+  - choice = plan.drafter_placement; !choice || choice->format != format || (host_codebooks && choice->host_codebooks != *input.host_codebooks) → logic_error "DFlash2: selected placement differs from request". return plan.
+  - Конец: fp.drafter.choices пуст → rejected.reject_reason = "DFlash2: unsupported <name> layout". return rejected.
+
+### uint64_t PlanHardware::snapshot_id()
+- id = k_fnv1a64_offset; mix = hash_combine(id, (uint64)value. По devices: device_id, total_vram_bytes, cuda_free_bytes, has_nvml_free, (has_nvml_free && nvml_free_bytes), vmm_granularity_bytes, supports_p2p_to_primary, supports_nvfp4_gemm, is_unified_memory, is_wddm. mix vmm_supported; host.mem.{total,available,commit_available,reclaimable_ws}_bytes; host.pinned_bytes; pin_limit_bytes; pin_headroom_bytes; page_bytes; has_pin_limit_override; is_windows; is_wddm_host; supports_avx2; usable_physical_cores; platform_pin_budget_bytes.has_value(); (* если задан). return id.
+
+### MemoryPlanResult plan_model_memory(options, detected, hardware, enable_spec)
+- hardware.devices.empty() → invalid_argument "plan_model_memory: no devices". primary = devices.front().
+- out.detected = move(detected); out.facts = primary.facts; primary.total_vram_bytes > 0 → facts.vram_bytes = оно. out.vmm_supported = hardware.vmm_supported.
+- resolved = resolve_options(options, out.facts, model). settings = resolved.options.drafter. settings.max_tokens_explicit ||= (max_tokens != Settings{}.max_tokens).
+- out.drafter_required = enable_spec && requires_drafter(resolved.options). wants_drafter = enable_spec && profile.drafter != none.
+- probe = build_footprint_probe_input(resolved, out.detected, wants_drafter); probe.facts = out.facts; probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm; probe.host = hardware.host.
+- options.vram_budget_bytes > 0 → cap_safety = vram_reserve ? min_size(reserve, k_min_safety_bytes) : k_min_safety_bytes; probe.vram_budget_bytes = vram::effective_vram_budget(budget, primary.process_used_bytes, cap_safety).
+- vision = models::resolve_vision(family, probe). !vision.path: preferences ≠ {auto_pick, off} → invalid_argument "requested vision unavailable: no compatible checkpoint"; иначе profile.vision_mode = off + overrides.vision_preference = off. Иначе: auto_pick && prefer_vision_resident && fam->caps.supports_vision_resident → preference = resident, vision_mode = resident. profile.precision.vision = vision.layout.format.
+- !wants_drafter → probe.drafter_path.reset(). settings.weights_path = probe.drafter_path.
+- out.sources = Sources::capture(resolved, probe, vision). out.edit = weights::edit::parse(options.edit, model).
+- out.has_dflash2_path = weights_path && dflash2::is_dflash2_checkpoint(*path). has_dflash2_path → dflash2_cfg = load_config; probe.drafter_tap_count = cfg->num_taps().
+- has_dflash2_path && hardware.measure_drafter → probe.profile.drafter = dflash2; probe.drafter_path.reset().
+- measure(with_drafter) лямбда: !with_drafter → probe.has_drafter = false, profile.drafter = none, drafter_path.reset(), drafter_tap_count = 0. fp = models::probe_footprint(detected, probe, vision); fp.static_dense_bytes = add(fp.static_dense_bytes, out.edit.blob.size()); return fp.
+- declared = model.has_mtp || num_nextn_predict_layers > 0. may_have_weights = declared || weights_path || !probe.model_path.empty() || !extra_weights.empty() || overrides.drafter.
+- out.footprint = measure(wants_drafter && may_have_weights).
+- known_source = !model_path.empty() || weights_path.has_value(). native = footprint.drafter.native.
+- enable_spec: available = known_source ? native != none : declared. choice = resolve_drafter(resolved, detected, settings, has_dflash2_path, available).
+  - safetensors_reason: weights_path && settings.weights_path && !has_dflash2_path && native == none && extension == ".safetensors" → meta = try_read_meta(path); reason = meta ? "directory config.json is not a DFlash2 config (...)" : "safetensors drafter requires sibling config.json (...)".
+  - known_source && !has_dflash2_path && choice.uses_native_loader(false): native == none || (requested != hybrid && requested != native) || (choice.kind == hybrid && !family->caps.supports_native_hybrid) → choice = {none, safetensors_reason.value_or("incompatible native weights")}.
+  - Иначе safetensors_reason && (choice.kind == none || dflash2) → choice = {none, *safetensors_reason}.
+- resolved.profile.drafter = choice.kind. drafter_required && !has_drafter() → off_reason пуст → "drafter disabled"; throw invalid_argument "requested drafter unavailable: <reason>".
+- probe.has_drafter && !has_drafter() → footprint = measure(false); settings.weights_path.reset().
+- choice.kind == dflash2 && !has_dflash2_path → throw "requested DFlash2 checkpoint unavailable".
+- dflash = has_dflash2_path && (choice.kind ∈ {dflash2, hybrid}). has_dflash2_path && !dflash → throw "DFlash2 checkpoint incompatible with requested drafter".
+- mtp = choice.kind == mtp || (hybrid && !dflash && family && family->caps.supports_drafter(mtp)). preferred = mtp ? int4 : (profile.precision.dense == bf16 ? bf16 : int8).
+- overrides.draft → settings.weight_format = *override, weight_format_explicit = true. Иначе !weight_format_explicit → weight_format = preferred.
+- request(with_drafter) лямбда: req = build_plan_request(resolved, with_drafter); req.vram_budget_bytes = gpu::effective_vram_budget(primary, req); req.kv_grow &&= hardware.vmm_supported; req.pressures = hardware.pressures; req.preferred_prefill_tokens = profile.prefill_chunk_tokens; !family → throw "missing runtime geometry". lim_in = PoolLimitsInput{max_slots = batch.max_slots, recommended_max_slots, checkpoint_slots, max_spec_verify_rows = min(batch.max_spec_verify_rows, draft::k_batch_max_verify_rows), requested_max_batch_slots = options.max_batch_slots, requested_checkpoint_slots = options.checkpoint_slots, cache_isolation_enabled = isolation != off, use_multi_slot_spec, hybrid_max_decode_rows = models::k_spill_max_decode_rows, auto_expand_slots = max_batch_slots == 0}.
+  - enable_spec && with_drafter && batch.max_spec_verify_rows > 0: choice.kind != suffix → lim_in.max_neural_slots = mtp ? k_mtp_max_neural_slots : footprint.drafter.max_neural_slots; use_drafter_placement_neural_cap = true. choice.kind ∈ {suffix, hybrid} || (dflash2 && has_dflash2_suffix) → lim_in.max_suffix_slots = batch.max_slots.
+  - req.pool_limits = gpu::build_pool_limits(lim_in). return req.
+- plan& = out.plan. req = request(out.has_drafter()). block_size = 0.
+- dflash: config = dflash2_cfg ? *dflash2_cfg : load_config(*weights_path). !dflash2::is_compatible(config, model, family ? matches_arch : null) → invalid_argument "DFlash2 checkpoint incompatible with target model". block_size = config.block_size. out.drafter_measurement_deferred = !hardware.measure_drafter. measure_drafter → plan = place_dflash2(hardware, out.footprint, req, settings, model.vocab_size, config).
+- !dflash || !measure_drafter → plan = mem::plan(hardware.devices, hardware.host, out.footprint, req).
+- !plan.is_feasible && has_drafter() && !drafter_required → footprint = measure(false); retry = mem::plan(..., request(false)); retry.is_feasible → plan = retry; drafter_dropped_for_vram = !dflash || !measure_drafter || !footprint.drafter.choices.empty(); footprint = move; profile.drafter = none; has_dflash2_path = false; drafter_measurement_deferred = false; weights_path.reset(); choice = {none, dropped ? "insufficient VRAM" : "unsupported drafter layout"}.
+- resolved.profile.is_embed_host = plan.is_embed_host; vision_mode = plan.vision_mode; vision_mode != off → options.vision_path = vision.path; profile.precision.kv = plan.resolved_kv_format.
+- resolved.weight_policy = resolve_weight_policy(options, profile.precision.dense, plan.is_embed_host, model); weight_policy.dense_fp8_repack = plan.dense_fp8_repack.
+- models::validate_family_plan(family, plan, weight_policy, precision.dense).
+- out.sources.revalidate(); plan.source_id = sources.id(); plan.snapshot_id = hardware.snapshot_id(); options.vram_budget_bytes → plan.vram_budget_bytes; plan.has_unresolved_costs = drafter_measurement_deferred; plan.mem_bw_gbps = facts.mem_bw_gbps.
+- !plan.is_feasible → plan.resident_ratio = 0.0; return out.
+- residency = gpu::summarize_residency(plan, num_layers, experts); plan.resident_layers/total_layers/resident_ratio. !enable_spec → return out.
+- settings.placement = plan.drafter_placement. placement → reduced_draft_format = weight_format != placement->format; weight_format = placement->format. has_drafter() → profile.precision.draft = weight_format.
+- spec = plan_auto_spec(resolved, detected, choice, block_size). settings.max_verify_nodes/initial_mtp_depth = spec.*. plan.spec_plan = SpecPlanSummary{spec.is_auto, choice.kind, max_verify_nodes, initial_mtp_depth, drafter_format, summary_label}. return out.
+
+### DrafterResolution validate_runtime_drafter(selection, has_native_mtp, has_shared_embed)
+- choice = {selection.plan.spec_plan->kind, {}}. kind == none || suffix → return choice.
+- needs_native = choice.uses_native_loader(selection.has_dflash2_path).
+- has_shared_embed && (!needs_native || has_native_mtp || options.drafter.weights_path) → return choice.
+- reason = has_shared_embed ? "no native MTP weights" : "no shared embeddings".
+- selection.drafter_required → runtime_error "requested drafter: <reason>". return {none, reason}.
+
+### draft::AutoSpecPlan plan_auto_spec(resolved, detected, choice, dflash2_block_size)
+- family = find_family(detected.family). settings = resolved.options.drafter.
+- in = AutoSpecInput{drafter_kind = choice.kind, has_dflash2_checkpoint = dflash2_block_size > 0, checkpoint_block_size = dflash2_block_size}.
+- family → in.max_dflash2_cascade_passes = family->caps.max_dflash2_cascade_passes; in.model_max_verify_nodes = family->caps.max_verify_nodes.
+- in.model_max_mtp_depth = detected.config.max_mtp_depth; in.drafter_format = settings.weight_format; in.drafter_kind_explicit = overrides.drafter.has_value(); in.weight_format_explicit; in.max_tokens_explicit; in.explicit_max_tokens = settings.max_tokens; in.off_reason = choice.off_reason.
+- return draft::solve_auto_spec_budget(in).

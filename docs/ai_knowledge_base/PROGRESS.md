@@ -136,8 +136,8 @@
 - [x] src/engine/loop_tier.cpp
 - [x] src/engine/memory_map.cpp
 - [x] src/engine/memory_map.h
-- [ ] src/engine/options.cpp
-- [ ] src/engine/options.h
+- [x] src/engine/options.cpp
+- [x] src/engine/options.h
 - [ ] src/engine/plan.cpp
 - [ ] src/engine/plan.h
 - [ ] src/engine/scheduler.cpp
