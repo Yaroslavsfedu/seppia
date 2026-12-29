@@ -461,9 +461,9 @@
 - [x] src/models/deepseek/arch.h
 - [x] src/models/deepseek/deepseek.cpp
 - [x] src/models/deepseek/deepseek.h
-- [ ] src/models/deepseek/dspark/forward.cpp
-- [ ] src/models/deepseek/dspark.h
-- [ ] src/models/deepseek/dspark/load.cpp
+- [x] src/models/deepseek/dspark/forward.cpp
+- [x] src/models/deepseek/dspark.h
+- [x] src/models/deepseek/dspark/load.cpp
 - [ ] src/models/deepseek/engram.cpp
 - [ ] src/models/deepseek/engram.h
 - [ ] src/models/deepseek/engram_host.cpp
