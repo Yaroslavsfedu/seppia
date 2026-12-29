@@ -379,8 +379,8 @@
 - [x] src/models/common/expert_tier_host.h
 - [x] src/models/common/expert_tier_plan.cpp
 - [x] src/models/common/expert_tier_plan.h
-- [ ] src/models/common/footprint.cpp
-- [ ] src/models/common/footprint.h
+- [x] src/models/common/footprint.cpp
+- [x] src/models/common/footprint.h
 - [ ] src/models/common/graph.h
 - [ ] src/models/common/graph_host.h
 - [ ] src/models/common/head_policy.h
