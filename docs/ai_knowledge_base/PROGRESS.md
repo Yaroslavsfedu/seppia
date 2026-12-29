@@ -497,9 +497,9 @@
 - [x] src/models/inkling2/inkling2.h
 - [x] src/models/inkling2/internal.h
 - [x] src/models/inkling2/kernels/draft/attention.cu
-- [ ] src/models/inkling2/kernels/draft/block.cu
+- [x] src/models/inkling2/kernels/draft/block.cu
 - [x] src/models/inkling2/kernels/draft/device.cuh
-- [ ] src/models/inkling2/kernels/draft/draft.h
+- [x] src/models/inkling2/kernels/draft/draft.h
 - [x] src/models/inkling2/kernels/draft/fold.cu
 - [ ] src/models/inkling2/kernels/draft/markov.cu
 - [ ] src/models/inkling2/kernels/draft/ops_dyn.cuh
