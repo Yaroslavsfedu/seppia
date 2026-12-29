@@ -2248,3 +2248,90 @@ k_default_mixed_itl_ms = 100; k_min_explicit_itl_chunk_tokens = 128; k_min_auto_
 
 ### std::size_t seppia::engine::compute_steady_vram_floor(is_wddm, vram_bytes, explicit_reserve_bytes) noexcept
 - return vram::steady_floor_bytes(is_wddm, vram_bytes, explicit_reserve_bytes).
+
+## src/engine/scheduler.h (222 строки)
+
+`#pragma once`. Неймспейс seppia. Зависит от seppia/engine.h, STL (array/atomic/chrono/condition_variable/cstdint/deque/functional/memory/mutex/optional/span/string/string_view/thread/unordered_set/vector).
+
+### Типы
+- using Clock = std::chrono::steady_clock.
+- **JobBatch** — {vector<int32> tokens; vector<TokenLogprob> logprobs; optional<string> failure; int failure_status = 500; bool end = false}. empty() → tokens.empty() && logprobs.empty() && !failure && !end.
+- **JobSpec** — {prompt_ids; images; array<int,4> checkpoint_splits{0,0,0,0}; checkpoint_split_count = 0; tenant_ns = 0; cache_parkable = true; max_new_tokens = 0; sampling{}; request_id; prefix_hash_hex; trace_id; span_id; model_id; cache_prompt = true}.
+- **JobSnapshot** — {job_id; request_id; trace_id; model_id; phase; prompt_tokens = 0; reused_tokens = 0; prefill_done = 0; prefill_total = 0; generated_tokens = 0; elapsed_s = 0.0; queue_wait_s = 0.0; tok_s = 0.0; cancel_requested = false}.
+- **SchedulerStats** — {waiting = 0; running = 0; max_queue = 0}.
+
+### class Job
+- k_max_buffered_tokens = 512 (constexpr size_t).
+- ctor Job(JobSpec); ctor Job(vector<int32>&&, int max_new_tokens, Sampling); copy deleted.
+- Публичные константные поля: id, request_id, prefix_hash_hex, trace_id, span_id, model_id, prompt_ids, images, checkpoint_splits, checkpoint_split_count, tenant_ns, cache_parkable, max_new_tokens, sampling, submitted_at, cache_prompt.
+- cancel(reason = client_disconnect) noexcept — reason == none → return; CAS cancel_reason_ 0 → reason (acq_rel/acquire).
+- is_cancelled() → cancel_reason_ != 0 (acquire). cancel_reason() → static_cast<CancelReason>. cancel_token() → CancelToken{&cancel_reason_}.
+- set_wake_callback(cb); set_completion_sentinel(shared_ptr<void>); release_completion_sentinel() noexcept.
+- started_at() → optional<time_point>. reused_tokens()/cache_created_tokens()/prefill_done()/prefill_done_tokens()/prefill_total_tokens()/generated_tokens() — атомарные геттеры (acquire).
+- wait_stats() → GenerateStats (блокируется до finished_); try_stats() → optional<GenerateStats>; take(timeout) → JobBatch; try_take() → JobBatch.
+- Приватно (friend Scheduler): mark_started(); record_prefill_progress(done, total) noexcept; record_prefill(reused, created); record_generated(count) noexcept; record_stats(stats); push(tokens, logprobs); push_bounded(tokens, logprobs) → bool; fail(message, status = 500); finish(); drain_locked(); snapshot(is_active, now).
+- Поля: atomic<uint8> cancel_reason_{0}; atomic<int> reused_tokens_, cache_created_tokens_, prefill_done_tokens_, prefill_total_tokens_, generated_tokens_; atomic<bool> prefill_done_; mutable mutex mu_; mutable cv; wake_cb_; completion_sentinel_; deque<int32> tokens_; deque<TokenLogprob> logprobs_; optional<string> failure_; int failure_status_ = 500; optional<time_point> started_at_, first_token_at_; optional<GenerateStats> stats_; bool end_, finished_.
+
+### class Scheduler
+- ctor(Engine& engine, vector<int32> stop_ids, int max_queue); dtor; copy deleted.
+- submit(shared_ptr<Job>) → bool; withdraw(job, reason = client_disconnect); cancel_by_id(string_view id, reason = admin_cancel) → bool; in_flight() → vector<JobSnapshot>; set_max_queue(int) noexcept; max_queue() noexcept; stats() → SchedulerStats; close().
+- Приватно: worker_loop(); run_job(Job&).
+- Поля: Engine& engine_; const vector<int32> stop_list_; const unordered_set<int32> stop_set_; const int max_slots_; atomic<int> max_queue_{0}; mutex close_mu_; mutable mutex mu_; cv; deque<shared_ptr<Job>> waiting_; vector<shared_ptr<Job>> active_; bool closed_; vector<thread> workers_.
+
+## src/engine/scheduler.cpp (641 строка)
+
+Многопоточный scheduler задач генерации поверх Engine. Неймспейс seppia. Зависит от core/log.h, algorithm/chrono/cstdio/exception/functional/iterator/random/span/string/utility.
+
+### Анонимный неймспейс
+- **random_hex32()** — thread_local mt19937_64 (random_device ^ random_device<<32); buf[33]; snprintf "%016llx%016llx" двух вызовов rng; return string(buf, 32) — 32 hex-символа.
+- **make_simple_spec(prompt_ids&&, max_new_tokens, sampling)** — JobSpec{prompt_ids, max_new_tokens, sampling}.
+- **invoke_wake_noexcept(cb)** — !cb → return; try cb() catch exception → log::warn "scheduler wake callback threw: <what>" (если !log::is_zdr(), сам warn обёрнут в try/catch(...)); catch (...) → warn "unknown exception".
+
+### Job
+- **Job(JobSpec spec)** — id = "chatcmpl-" + random_hex32(); request_id/prefix_hash_hex/trace_id/span_id/model_id move; prompt_ids/images move; checkpoint_splits copy; checkpoint_split_count = clamp(spec, 0, 4); tenant_ns; cache_parkable; max_new_tokens; sampling move; submitted_at = Clock::now(); cache_prompt.
+- **Job(prompt_ids&&, max_new_tokens, sampling)** — делегирует Job(make_simple_spec(...)).
+- **set_wake_callback(cb)** — под mu_: finished_ → should_fire = (bool)cb, fire_cb = cb, wake_cb_ = {}; иначе wake_cb_ = cb; should_fire = wake_cb_ && (!tokens_.empty() || !logprobs_.empty() || failure_ || end_ || prefill_done_). Outside lock: invoke_wake_noexcept(fire_cb).
+- **set_completion_sentinel(sentinel)** — под mu_: finished_ → drop = sentinel; иначе drop = exchange(completion_sentinel_, sentinel). drop.reset() вне lock.
+- **release_completion_sentinel() noexcept** — под mu_: local = move(completion_sentinel_); local.reset().
+- **started_at()** — под mu_: return started_at_.
+- **wait_stats()** — unique_lock; cv_.wait(finished_). stats_ → *stats_. Иначе fallback GenerateStats{prompt_tokens = prompt_ids.size(), reused_tokens, cache_created_tokens}; is_cancelled() → finish = cancelled. return fallback.
+- **try_stats()** — под mu_: !finished_ → nullopt. stats_ → оно. Иначе тот же fallback.
+- **drain_locked()** — batch.tokens = tokens_ (assign + clear); batch.logprobs = move(logprobs_) (make_move_iterator + clear); batch.failure = exchange(failure_, nullopt); batch.failure_status = exchange(failure_status_, 500); batch.end = exchange(end_, false).
+- **take(timeout)** — unique_lock; cv_.wait_for(timeout, tokens не пуст || logprobs не пуст || failure || end_); return drain_locked().
+- **try_take()** — lock_guard; return drain_locked().
+- **mark_started()** — под mu_: started_at_ = Clock::now().
+- **record_prefill_progress(done, total) noexcept** — prefill_done_tokens_ = max(0, done); prefill_total_tokens_ = max(0, total) (release).
+- **record_prefill(reused, created)** — reused_tokens_ = max(0, reused); cache_created_tokens_ = max(0, created); to_prefill = max(0, prompt_ids.size() − max(0, reused)); prefill_total/prefill_done = to_prefill; prefill_done_ = true; cb = wake_cb_ под mu_; cv_.notify_all(); invoke_wake_noexcept(cb).
+- **record_generated(count) noexcept** — generated_tokens_ = max(0, count).
+- **record_stats(stats)** — под mu_: stats_ = stats; reused_tokens_ = max(0, stats.reused_tokens); cache_created_tokens_ = max(0, stats.cache_created_tokens).
+- **push(tokens, logprobs)** — (void)push_bounded(...).
+- **push_bounded(tokens, logprobs) → bool** — оба пусты → true. Под mu_: tokens_.size() + tokens.size() > 512 || logprobs_.size() + logprobs.size() > 512 → overflow = true; cancel(client_disconnect); !failure_ → failure_ = "slow_loris_cancel". Иначе: !first_token_at_ && !tokens.empty() → first_token_at_ = now; tokens_.insert; logprobs_.insert(move). cb = wake_cb_. cv_.notify_all(); invoke_wake_noexcept(cb). return !overflow.
+- **fail(message, status)** — под mu_: failure_ = message; failure_status_ = status; cb = wake_cb_. notify_all; invoke_wake_noexcept.
+- **finish()** — под mu_: end_ = true; finished_ = true; cb = move(wake_cb_). notify_all; invoke_wake_noexcept(cb).
+- **snapshot(is_active, now) → JobSnapshot** — job_id/request_id/trace_id/model_id; prompt_tokens; reused/prefill_done/prefill_total/generated — атомы; cancel_requested; elapsed_s = max(0, now − submitted_at). Под mu_: started, first_tok. !is_active → phase = "queued", queue_wait_s = elapsed_s. Иначе queue_wait_s = started ? max(0, started − submitted_at) : 0; phase = prefill_done_ ? "decode" : "prefill"; first_tok && generated > 1 → dec_s = max(1e-6, now − first_tok); tok_s = (generated − 1)/dec_s.
+
+### Scheduler
+- **Scheduler(engine, stop_ids, max_queue)** — stop_list_ = move; stop_set_ из stop_list_; max_slots_ = clamp(engine.max_batch_slots(), 1, 64); max_queue_ = max(0, max_queue). workers_.reserve(max_slots_). По max_slots_ потоков worker_loop; исключение → close(); throw.
+- **~Scheduler()** — close().
+- **submit(job) → bool** — !job → false. Под mu_: cap = max_queue_; in_flight = waiting_.size() + active_.size(); closed_ || in_flight ≥ max_slots_ + cap → false. waiting_.push_back(job). cv_.notify_one(); true.
+- **withdraw(job, reason)** — !job → return. job->cancel(reason). Под mu_: find в waiting_ → erase, removed = true. removed → job->finish(); job->release_completion_sentinel().
+- **cancel_by_id(id, reason) → bool** — id пуст → false. Под mu_: по active_: j->id == id || (request_id не пуст && == id) → matched_active. Иначе по waiting_: first по id → removed_queued, erase; не найден → второй проход по request_id.
+  - matched_active → cancel(reason); true.
+  - removed_queued → cancel(reason); try fail("request cancelled by admin") catch(...); finish(); release_completion_sentinel(); true.
+  - Иначе false.
+- **in_flight() → vector<JobSnapshot>** — под mu_: active_copy, waiting_copy. now = Clock::now(). По active_: snapshot(true, now); по waiting_: snapshot(false, now).
+- **set_max_queue(n) noexcept** — max_queue_ = max(0, n) (release).
+- **stats()** — под mu_: {waiting_.size(), active_.size(), max_queue_}.
+- **close()** — под close_mu_: drained deque; под mu_: closed_ = true; drained.swap(waiting_); по active_: cancel(shutdown). По drained: cancel(shutdown); try fail("server shutting down") catch; finish(); release_completion_sentinel(). cv_.notify_all(). По workers_: join. workers_.clear().
+- **worker_loop()** — try: цикл: unique_lock(mu_); cv_.wait(!waiting_.empty() || closed_); closed_ → return. job = waiting_.front(); pop_front; active_.push_back(job). Unlock. try run_job(*job) catch exception → log::error "scheduler worker exception: <what>" (если !is_zdr); job->fail("generation failed: <what>"). catch (...) → fail("generation failed: unknown exception"). Под mu_: find job в active_ → erase. job->finish(); release_completion_sentinel(). Внешний catch exception → log::error "scheduler fatal worker error: <what>"; catch (...) → "unknown".
+- **run_job(job)** — log::ScopedContext{request_id, trace_id, span_id, model = model_id}. job.is_cancelled() → return. job.mark_started(). queue_wait_s = duration(started_at().value_or(now) − submitted_at). log::emit("start", "id=<id> prompt=<N>").
+  - emitted = 0; batch vector<int32> (reserve 16); lp_batch vector<TokenLogprob>; pending_lp; lp_idx = 0; last_report = now. want_lp = job.sampling.logprobs; want_lp → lp_batch.reserve(16).
+  - on_token_logprobs лямбда (want_lp): pending_lp += rows.
+  - **on_tokens лямбда(tokens) → bool**: batch.clear(); lp_batch.clear(); reserve при росте. keep_going = true. По tok: job.is_cancelled() → keep_going = false, break. batch.push_back; ++emitted. is_stop = stop_set_.contains(tok). have_lp = want_lp && lp_idx < pending_lp.size() && pending_lp[lp_idx].token_id == tok. is_stop → (have_lp → ++lp_idx); keep_going = false; break. have_lp → lp_batch.push_back(move(pending_lp[lp_idx])); ++lp_idx. emitted ≥ max_new_tokens || is_cancelled → keep_going = false; break.
+  - job.record_generated(emitted). !batch.empty() && keep_going && now − last_report ≥ 200ms → last_report = now; log::progress("decode", "id=<id> generated=<N>").
+  - want_lp: keep_going → pending_lp.erase(begin, begin + lp_idx); иначе pending_lp.clear(); lp_idx = 0.
+  - !batch.empty() && sampling.constraint != null → constraint->commit().
+  - !job.push_bounded(batch, lp_batch) → keep_going = false. return keep_going.
+  - try: Prompt prompt{prompt_ids, images, checkpoint_splits, checkpoint_split_count, tenant_ns, cache_parkable, cache_prompt}. on_prefill лямбда(reused, created) → job.record_prefill + log::progress("prefilled", "id=<id> reused=<r> created=<c>"). on_prefill_progress(done, total) → job.record_prefill_progress.
+  - st = engine_.generate(prompt, max_new_tokens, sampling, stop_list_, on_tokens, cancel_token(), on_prefill, on_token_logprobs, on_prefill_progress). st.queue_wait_s = queue_wait_s. job.record_stats(st). safe_prompt = max(0, st.prompt_tokens); safe_reused = clamp(st.reused_tokens, 0, safe_prompt). log::emit("request", "id=<id> reuse=<name> reused=<r> prefilled=<p−r> generated=<g> prefill_s=<..> decode_s=<..>").
+  - catch invalid_argument → log::warn "invalid generation request: <what>"; job.fail(what, 400). catch exception → log::error "generation failed: <what>"; job.fail("generation failed: <what>", 500). catch (...) → job.fail("generation failed: unknown exception", 500).

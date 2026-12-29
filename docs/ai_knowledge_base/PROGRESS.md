@@ -140,8 +140,8 @@
 - [x] src/engine/options.h
 - [x] src/engine/plan.cpp
 - [x] src/engine/plan.h
-- [ ] src/engine/scheduler.cpp
-- [ ] src/engine/scheduler.h
+- [x] src/engine/scheduler.cpp
+- [x] src/engine/scheduler.h
 - [ ] src/engine/sources.cpp
 - [ ] src/engine/sources.h
 - [ ] src/engine/validate.cpp
