@@ -568,8 +568,8 @@
 - [x] src/models/nemochonk/prompt.cpp
 - [x] src/models/nemochonk/prompt.h
 - [x] src/models/nemochonk/spec.cpp
-- [ ] src/models/nemochonk/state.cpp
-- [ ] src/models/nemochonk/state.h
+- [x] src/models/nemochonk/state.cpp
+- [x] src/models/nemochonk/state.h
 - [ ] src/models/nemochonk/vision.cpp
 - [ ] src/models/nemochonk/vision.h
 - [ ] src/models/nemochonk/vision_layout.h
