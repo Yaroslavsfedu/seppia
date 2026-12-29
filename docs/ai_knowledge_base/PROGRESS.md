@@ -480,8 +480,8 @@
 - [x] src/models/deepseek/names.h
 - [x] src/models/deepseek/probe.cpp
 - [x] src/models/deepseek/probe.h
-- [ ] src/models/deepseek/prompt.cpp
-- [ ] src/models/deepseek/prompt.h
+- [x] src/models/deepseek/prompt.cpp
+- [x] src/models/deepseek/prompt.h
 - [ ] src/models/deepseek/state.cpp
 - [ ] src/models/deepseek/state.h
 - [ ] src/models/deepseek/vision.cpp

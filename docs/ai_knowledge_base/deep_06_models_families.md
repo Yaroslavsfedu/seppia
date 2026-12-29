@@ -588,3 +588,25 @@ CUDA-ядро vision-энкодера DeepSeek (SigLIP-подобный ViT). `s
 - **probe_vision(bundle, in) → Layout** (static) — find_first({"vision_model.patch_embed.proj.weight", "vision_tower.patch_embed.weight", "v.patch_embd.weight"}) нет → {}; has_projection({"aligner.fc2.weight", "mm.2.weight"}, hidden, hidden) нет → {}; schedule = from_model_path; return plan_vision_weights(schedule.vision, hidden).footprint().
 - **family() → const Family&** — static constexpr Family{kDeepSeekFamily: id = ArchFamily::deepseek, name = "deepseek", matches_arch, default_config, parse_json, parse_gguf, chat_dialect, probe_footprint = probe_deepseek_footprint, caps = FamilyCaps{has_runtime = true, supports_lora = true, supports_logprobs = false, default_drafter = dspark, default_drafter_requires_mtp = true, supported_kv_mask = kv_mask(bf16, fp8), supported_drafter_mask = drafter_mask(none, dspark, dflash2, suffix, hybrid), supports_peer_vram_experts = false, supports_ablation = false, supports_vision_resident = true, supports_tier_parking = true, max_verify_nodes = 8, batch = {max_slots = k_max_active_slots, recommended_max_slots = 8, checkpoint_slots = k_max_checkpoint_slots, max_spec_verify_rows = 0}}, drafter_for_path, probe_vision}.
 
+## src/models/deepseek/prompt.h (31 строк)
+
+Чат-токены DeepSeek. `seppia::models::deepseek`. Зависит от deepseek/arch.h, text/chat.h.
+
+### Константы (inline constexpr string_view)
+- k_bos_token = "<｜begin▁of▁sentence｜>"; k_eos_token = "<｜end▁of▁sentence｜>"; k_user_token = "<｜User｜>"; k_assistant_token = "<｜Assistant｜>"; k_think_open = "<think>"; k_think_close = "</think>".
+- DSML-теги: k_dsml_calls_open = "<｜DSML｜function_calls>"; k_dsml_calls_close = "</｜DSML｜function_calls>"; k_dsml_invoke_open = "<｜DSML｜invoke name=\""; k_dsml_invoke_name_close = "\">"; k_dsml_invoke_close = "</｜DSML｜invoke>"; k_dsml_param_open = "<｜DSML｜parameter name=\""; k_dsml_param_name_close = "\">"; k_dsml_param_close = "</｜DSML｜parameter>"; k_dsml_param_str_true = "\" string=\"true"; k_dsml_param_str_false = "\" string=\"false".
+- k_image_placeholder = "<｜image｜>".
+
+### Функция
+- **chat_dialect() → const text::ChatDialect& noexcept**.
+
+## src/models/deepseek/prompt.cpp (161 строка)
+
+Реализация chat_dialect. `seppia::models::deepseek`.
+
+### Анонимный неймспейс
+- **k_deepseek_default_template** — Jinja-шаблон (raw-string): макрос render_content (string → вывод; iterable → по элементам: string / {type: text} → text / {type: image|image_url} → "<｜image｜>"); макрос render_tool_calls ("<｜DSML｜function_calls>" + invoke/parameter с string="true"/"false" по типу аргумента); enable_thinking default true; reasoning_effort default none; drop_thinking default = !tools; budget = 0 (no thinking / 'none') | 50 (low/minimal) | 100 (max) | 75 (иначе); BOS; сборка system/developer-сообщений в ns.sys; "Reasoning Effort: {budget}"; tools → "## Tools" + tojson каждого; по messages: user → "<｜User｜>" + content; assistant → "<｜Assistant｜>" + (<think>reasoning_content|reasoning</think> если не drop или после last_user) + content + tool_calls + EOS; tool → "<｜User｜><｜DSML｜function_response>" + content + "</｜DSML｜function_response>"; add_generation_prompt → "<｜Assistant｜>" + (<think> если budget > 0 иначе <think></think>).
+
+### chat_dialect() → static constexpr ChatDialect
+{name = "deepseek41", framing = inline_tags, effort_policy = passthrough, strip_generation_tags = true, require_template = false, add_generation_prompt = true, normalize_content_parts = true, trim_stream_text = true, probe_token = k_user_token, probe_token_alt = k_assistant_token, turn_open = k_assistant_token, turn_close/text_channel/thinking_channel/tool_json_channel/tool_text_channel/tool_error_channel = {}, think_open/close = k_think_*, tool_open/close = k_dsml_calls_*, required_stops = {k_eos_token}, optional_stops/grammar_hard_stops = {}, image_placeholder = k_image_placeholder, fallback_image_placeholder_id = k_image_token_id (129264), fallback_template = k_deepseek_default_template, tag_tools = {invoke_open/invoke_name_close/invoke_close/param_open/param_name_close/param_close/param_string_true_attr/param_string_false_attr, unwrap_param_newlines = false}, tool_framing = inline_xml}.
+
