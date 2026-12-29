@@ -690,8 +690,8 @@
 - [x] src/text/pyjson.h
 - [x] src/text/tokenizer.cpp
 - [x] src/text/tokenizer.h
-- [ ] src/text/tool_args.cpp
-- [ ] src/text/tool_args.h
+- [x] src/text/tool_args.cpp
+- [x] src/text/tool_args.h
 - [ ] src/text/unicode.cpp
 - [ ] src/text/unicode.h
 - [x] src/tier/budget.h

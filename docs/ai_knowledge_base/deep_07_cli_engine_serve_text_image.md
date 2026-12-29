@@ -5420,3 +5420,52 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
 - **bos_token_id()/eos_token_id()/eos_token_ids()/pre_tokenizer()/split_rule()** → impl_ ? поле : default.
 - **is_special(id)/is_added(id)** — impl_ && id ≥ 0 && < size && special/added[id].
 - **added_tokens()** → impl_ ? поле : static k_empty. **vocab_size()** → impl_ ? vocab_count : 0.
+
+## src/text/tool_args.h (44 строки)
+
+`#pragma once`. Неймспейс seppia::text. Зависит от text/chat.h, nlohmann/json.
+
+### struct ParamKind — {bool is_string = false; bool is_nullable = false}.
+### struct ToolSchemaView — {const ordered_json* schema = null; const ordered_json* root = null}.
+
+### Объявления
+- [[nodiscard]] ToolSchemaView find_tool_param_schema(tools, function, param).
+- [[nodiscard]] bool tool_has_schema_properties(tools, function).
+- [[nodiscard]] ParamKind classify_tool_param(tools, function, param, optional<bool> attr = nullopt).
+- [[nodiscard]] bool may_be_nullable_literal(raw, const TagToolSpec&) noexcept.
+- [[nodiscard]] string collapse_repeated_tool_name(tools, name).
+- [[nodiscard]] string coerce_tool_args(tools, function, param, raw, bool force_non_string = false).
+
+## src/text/tool_args.cpp (363 строки)
+
+Реализация классификации параметров инструментов по JSON-схемам. Неймспейс seppia::text. Зависит от core/parse.h, text/{chat_internal,limits,pyjson}.h.
+
+### Анонимный неймспейс
+- **const Json& function_object(tool)** — func = get_field(tool, \"function\"); func object → *func; иначе tool.
+- **string_view declared_name(func)** — name = get_field(func, \"name\"); string → string_view; иначе {}.
+- **bool is_namespace(tool)** — type = get_field(tool, \"type\"); != null && *type == \"namespace\".
+- **bool is_dotted_repeat(name, unit)** — unit.empty() || !name.starts_with(unit) → false. name.remove_prefix(unit.size()). Цикл while name.starts_with('.') && name.substr(1).starts_with(unit) → name.remove_prefix(unit.size() + 1). return name.empty().
+- **const Json* resolve_json_pointer(root, ref)** — ref == \"#\" → &root. !ref.starts_with(\"#/\") → null. cur = &root; pos = 2. Цикл while pos ≤ ref.size(): slash = ref.find('/', pos); raw_seg = slash == npos ? ref.substr(pos) : ref.substr(pos, slash − pos). seg: '~' + '1' → '/'; '~' + '0' → '~'; иначе сам символ. !cur->is_object() → null. it = cur->find(seg); end → null. cur = &*it. slash == npos → break. pos = slash + 1. return cur.
+- **const Json* function_params_root(tools, function)** — !tools.is_array() → null. По tool: is_namespace → skip. func = function_object(tool). declared_name(func) != function → skip. params = get_field(func, \"parameters\") ?? get_field(func, \"input_schema\"). params object → params; иначе null.
+- **template walk_object_schema(node, root, depth, visited, on_props)** — !node.is_object() || depth > k_max_tool_schema_depth → null. node ∈ visited → null. visited.push_back(&node). finish лямбда — pop_back + return. $ref string → resolve_json_pointer(root, ref) → walk_object_schema(target, root, depth + 1, visited, on_props) → found → finish(found). properties object → hit = on_props(*props) → finish(hit). По comb ∈ {allOf, anyOf, oneOf}: branches array → по branch: walk_object_schema(branch, ...) → found → finish(found). finish(null).
+- **bool is_null_only_schema(schema, root, depth, visited)** — !is_object || depth > limit → false. visited → false. push. $ref string && root → resolve → is_null_only_schema(target, ...). type string → == \"null\". type array → !empty && all_of == \"null\". const → c->is_null(). enum array non-empty → all_of is_null. Иначе false.
+- **ParamKind classify_schema_impl(schema, root, depth, visited)** — !is_object || depth > limit → {}. visited → {}. push. nullable_field = get_field(\"nullable\"); nullable_flag = boolean && true.
+  - $ref string && root → resolve → sub = classify_schema_impl(target, ...); sub.is_string → sub.is_nullable ||= nullable_flag; return sub. Иначе return {}.
+  - type string → {*type == \"string\", *type == \"string\" && nullable_flag}.
+  - type array → has_str = has_null = nullable_flag; по t: \"null\" → has_null; \"string\" → has_str; иначе return {}. return {has_str, has_str && has_null}.
+  - allOf array non-empty → found_str = all_nullable = true; по branch: !is_object → skip; sub = classify_schema_impl(branch); sub.is_string → found_str = true; all_nullable &&= sub.is_nullable. Иначе type string != \"string\" → return {}. found_str → return {true, nullable_flag || all_nullable}.
+  - anyOf/oneOf array non-empty → has_str = false; has_null = nullable_flag; по branch: !is_object → return {}; is_null_only_schema → has_null = true; continue; sub = classify_schema_impl; !sub.is_string → return {}; has_str = true; has_null ||= sub.is_nullable. return {has_str, has_str && has_null}.
+  - const string → {true, nullable_flag}.
+  - type == null && enum array non-empty → по v: null → has_null; string → has_str; иначе return {}. return {has_str, has_str && has_null}.
+  - Иначе {}.
+- **bool starts_with_or_is_prefix_of_tag(tail, spec)** — по tag ∈ {param_close, invoke_close, param_open}: tag.empty() → skip; tail.starts_with(tag) || tag.starts_with(tail) → true. Иначе false.
+
+### Публичные функции
+- **ToolSchemaView find_tool_param_schema(tools, function, param)** — root = function_params_root; null → {}. visited; key = param. found = walk_object_schema(*root, *root, 0, visited, лямбда(props): props.find(key) != end ? &*it : null). return {found, root}.
+- **bool tool_has_schema_properties(tools, function)** — root; null → false. visited. return walk_object_schema(..., лямбда: props.empty() ? null : &props) != null.
+- **ParamKind classify_tool_param(tools, function, param, attr)** — attr.has_value() → {*attr, false}. view = find_tool_param_schema; schema == null → {}. visited. return classify_schema_impl(*view.schema, view.root, 0, visited).
+- **bool may_be_nullable_literal(raw, spec)** — spec.unwrap_param_newlines && raw.starts_with('\\n') → remove_prefix(1). raw = lstrip_ascii_spaces(raw). пусто → true. k_null = \"null\"; k_none = \"None\". raw.size() ≤ 4 → k_null.starts_with(raw) || k_none.starts_with(raw). raw.starts_with(k_null) || starts_with(k_none) → tail = lstrip_ascii_spaces(raw.substr(4)); return tail.empty() || starts_with_or_is_prefix_of_tag(tail, spec). Иначе false.
+- **string collapse_repeated_tool_name(tools, name)** — !tools.is_array() → string(name). collapsed = \"\". consider лямбда(declared): declared.size() > collapsed.size() && is_dotted_repeat(name, declared) → collapsed.assign(declared). По tool: !is_namespace → consider(declared_name(function_object(tool))); continue. ns = declared_name(tool); ns.empty() || !name.starts_with(ns) → continue. members = get_field(tool, \"tools\"); null || !array → continue. prefix = ns + \".\". По member: fn = declared_name(function_object(member)); !fn.empty() → consider(prefix + fn).
+  - collapsed.empty() || collapsed == name → string(name). is_ambiguous = any_of(tools): is_namespace && ns.size() ≥ collapsed.size() && name.size() > ns.size() && name.starts_with(ns) && name[ns.size()] == '.'. return is_ambiguous ? string(name) : collapsed.
+- **string coerce_tool_args(tools, function, param, raw, force_non_string)** — pk = force_non_string ? ParamKind{} : classify_tool_param(tools, function, param). pk.is_string → pk.is_nullable → lit = trim_ascii(raw); lit == \"null\" || \"None\" → return \"null\". return py::json_dumps(Json(string(raw))).
+  - lit = trim_ascii(raw). \"True\" → \"true\". \"False\" → \"false\". \"None\" → \"null\". try: value = py::json_loads(raw, true); !is_number_float() || isfinite(get<double>) → return py::json_dumps(value, true). catch JsonDecodeError → пусто. return py::json_dumps(Json(string(raw))).
