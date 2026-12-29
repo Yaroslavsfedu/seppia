@@ -3024,3 +3024,69 @@ launch_bounds(64, 16). Аргументы: (descs, num_layers, slots_dev, slot_a
 - **strided_slice_rows_bf16(src_bf16, src_stride_cols, dst_bf16, col_offset, copy_cols, rows, stream)** — rows/copy_cols ≤ 0 → return. CHECK(src && dst && col_offset ≥ 0 && col_offset + copy_cols ≤ src_stride_cols, "invalid arguments"). grid = ceil(rows·copy_cols/256); kernel<<<grid, 256>>>; cudaGetLastError.
 - **reorder_updates_rows_bf16(src_bf16, dst_bf16, rows, heads, updates, head_dim, stream)** — любое ≤ 0 → return. CHECK(src && dst && src != dst, "invalid or aliasing pointers"). grid = ceil(rows·heads·updates·head_dim/256); kernel<<<grid, 256>>>; cudaGetLastError.
 
+## src/models/nemochonk/kernels/gdp_wy.cu (933 строк)
+
+WY-представление GDP для prefill (chunked delta-rule scan). `seppia::models::nemochonk::kernels_nc`. Зависит от kernels.h, core/check.h, cuda/check.h, core/math.h, kernels/common/{dispatch,mma,numerics}.cuh.
+
+### Анонимный неймспейс — константы и структуры
+- k_chunk = 10; k_r = 3; k_l = k_chunk·k_r = 30; k_l_pad = 32; k_q_pad = 16; k_dk = 128; k_dv = 64; k_prep_threads = 128; k_l2_eps = 1e-6f; k_q_scale = 0.08838834764831844f.
+- **GdpChunkCtrl** (alignas 16, sizeof == 8144, static_assert) — {uint16 t00_b0/t00_b1/t00_b2/t11_b0/t11_b1/t11_b2/l10_b0/l10_b1/l10_b2 [16][16]; uint16 p_b0/p_b1/p_b2 [16][32]; float beta/exp_cg_k/exp_dec_k [32]; float exp_cg_q [16]; float chunk_decay; float pad[3]}. Тройная bf16-упаковка (split_bf16_3) матриц тайлов UT-pINV и P.
+- **GdpPrepSmem** (alignas 16, ≤ 24 KiB) — {uint16 k[32·128], q[16·128]; float a_mat[32][33], p_mat[16][33], cg/exp_cg/exp_dec [16], decay_mat[10][10], beta/inv_q [32/16], inv_k [32]}.
+- **GdpRingStage<VTile>** (alignas 16) — {uint16 k[32·128], q[16·128]; bf16 v[32][VTile]; GdpChunkCtrl ctrl}.
+- **GdpScanRingSmem<VTile, Stages>** (alignas 128, ≤ 96 KiB для <16,4> и <8,4>) — {stage[Stages]; uint64 full[Stages]; uint64 empty[Stages]}.
+
+### Device-хелперы
+- **div3_u32(u)** — (u·11) >> 5 (точное floor(u/3) для u ∈ [0, 31]).
+- **mbarrier_init(bar, arrive_count)** — PTX mbarrier.init.shared.b64.
+- **mbarrier_arrive_cp_async_noinc(bar)** — PTX cp.async.mbarrier.arrive.noinc.shared.b64.
+- **mbarrier_arrive(bar)** — PTX mbarrier.arrive.shared.b64.
+- **mbarrier_wait_parity(bar, parity)** — sm_90+: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 в цикле; иначе mbarrier.test_wait.parity.
+- **warp_sum(x)** — shfl_xor 16..1. **softplus_20(x)** — x > 20 ? x : log1pf(expf(x)).
+- **compute_log_decay(a_raw, neg_exp_a, dt_bias, decay_min)** — g = neg_exp_a·softplus_20(a_raw + dt_bias); decay_min < 0 → clamp в [decay_min, 0].
+- **sigmoid_f32(x)** — 1/(1 + expf(−x)).
+- **split_bf16_3(x, b0, b1, b2)** / **split_bf16x2_3(x0, x1, p0, p1, p2)** — обёртки kernels::split_bf16_3_sat / split_bf16x2_3_sat (тройное bf16-разложение).
+- **pack_reg16x8_bf16_3(y[4], b0[2], b1[2], b2[2])** — split_bf16x2_3(y[0], y[1]) → movmatrix_x1 в b0/b1/b2[0]; split(y[2], y[3]) → [1].
+- **mma6_bf16(c[4], a0[4], a1[4], a2[4], b0[2], b1[2], b2[2])** — 6 вызовов mma_m16n8k16_bf16 в порядке: (a2, b0), (a1, b1), (a0, b2), (a1, b0), (a0, b1), (a0, b0) — суммирование тройной декомпозиции.
+- `#if __CUDA_ARCH__ >= 1000`: **wy_fma_f32x2(a, b, c)** — PTX fma.rn.f32x2.
+- **state_decay_add4(s[4], ch_dec, upd[4])** — sm_100+: два f32x2-fma (s = s·ch_dec + upd); иначе fmaf-цикл.
+
+### Ядро gdp_prefill_prepare_kernel
+launch_bounds(128, 4). Аргументы: (qkv, a, b, neg_exp_a, dt_bias, ctrl_buf, strip_tokens, heads, channels, num_chunks, decay_min). Shared GdpPrepSmem. hi = blockIdx.x; ci = blockIdx.y; chunk_start = ci·10; rem = strip_tokens − chunk_start; valid = min(rem, 10). tid/wid/lane/gid/tig. k_off_base = heads·128; b_stride = 3·heads.
+- Загрузка cp_async (6 итераций по 128 тредов): idx = tid + p·128; vec = idx >> 4; c8 = idx & 15; d8 = c8·8. vec < 16 (Q) → src = qkv + (chunk_start + ct_safe)·channels + hi·128 + d8; cp_async16(smem.q + swizzle_chunk<16>(vec, c8), src, ok ? 16 : 0). Иначе u = vec − 16; ct = div3_u32(u); j = u − ct·3; ok = u < 30 && ct < valid; src = qkv + (chunk_start + ct_safe)·channels + k_off_base + (j·heads + hi)·128 + d8; cp_async16(smem.k + swizzle<16>(u, c8), …). cp_async_commit.
+- wid == 0: neg_exp_a_val/dt_bias_val = __ldg. По lane < valid: a_raw = f32(a[(chunk_start + lane)·heads + hi]); g_val = compute_log_decay. Прфикс-сумма по lane (shfl_up, off = 1..8 < 16): cg. g_end = shfl(cg, valid − 1). lane < 16 → smem.cg[lane] = cg; exp_cg[lane] = expf(cg); exp_dec[lane] = lane < valid ? expf(g_end − cg) : 0. По idx = lane, += 32 < 100: tr = idx/10; tc = idx % 10; decay_mat[tr][tc] = (tc ≤ tr && tr < valid) ? expf(cg[tr] − cg[tc]) : 0.
+- tid < 30: ct = div3_u32(tid); j = tid − ct·3; ct < valid → smem.beta[tid] = sigmoid(f32(b[(chunk_start + ct)·b_stride + j·heads + hi])); иначе 0. tid < 32 → beta = 0.
+- cp_async_wait<0>; __syncthreads.
+- По ct = wid, += 4 < 16: ct < valid → d = 4·lane; off = swizzle<16>(ct, d >> 3) + (d & 7); uint2 raw из smem.q; nsq = warp_sum(Σ²); inv_q_val = safe_rmsnorm_inv(nsq, eps)·k_q_scale. lane == 0 → smem.inv_q[ct] = inv_q_val.
+- a_row_ld = lane & 15; a_c2 = lane >> 4; b_row_ld = 8·(lane >> 4) + (lane & 7); b_c_ld = (lane >> 3) & 1.
+- wid < 3 (K×K и Q×K): mt = wid == 0 ? 0 : 1; np = wid == 2 ? 1 : 0. По kk < 8: a_f = ldmatrix_x4(smem.k + swizzle<16>(16·mt + a_row_ld, 2·kk + a_c2)); b_f = ldmatrix_x4(smem.k + swizzle<16>(16·np + b_row_ld, 2·kk + b_c_ld)); mma(c0, a_f, b_f[0..1]); mma(c1, a_f, b_f[2..3]). По nt < 2, q_i < 4: row = 16·mt + gid + 8·(q_i >> 1); col = 16·np + 8·nt + 2·tig + (q_i & 1). col < row → a_mat[row][col] = cs[nt][q_i]. col == row → inv_k[row] = row < valid·3 ? safe_rmsnorm_inv(cs[nt][q_i], eps) : 0; a_mat[row][col] = 0. col > row → a_mat = 0. (Верхняя треугольная обратная матрица (I − A) для UT-преобразования.)
+- wid ≥ 3 (P = Q·K^T): по np < 2: c0/c1 через ldmatrix q/k + mma. По nt, q_i: row = gid + 8·(q_i >> 1); col = 16·np + 8·nt + 2·tig + (q_i & 1); causal = row < valid && col ≤ row·3 + 2; p_mat[row][col] = causal ? cs[nt][q_i] : 0.
+- __syncthreads. dst = ctrl_buf[hi·num_chunks + ci].
+- wid == 0 || wid == 1 (построение T00/T11 — строк-преобразований): base_u = wid == 0 ? 0 : 16. tv[0] = lane == 0 ? 1 : 0. По r ∈ [1, 16): u_r = base_u + r; t_r = div3_u32(u_r); r_scale = u_r < 30 ? beta[u_r]·inv_k[u_r] : 0; acc = 0; по m < r: u_m = base_u + m; a_rm = (u_r < 30 && u_m < 30) ? r_scale·inv_k[u_m]·decay_mat[t_r][div3_u32(u_m)]·a_mat[u_r][u_m] : 0; acc = fmaf(−a_rm, tv[m], acc). tv[r] = lane < r ? acc : (lane == r ? 1 : 0). wid == 0 → lane == 0: dst.chunk_decay = exp_cg[valid − 1]; lane < 16: dst.exp_cg_q[lane] = exp_cg[lane]·inv_q[lane]; dst.beta[lane] = smem.beta[lane]; tc = div3_u32(lane); ok_u = lane < 30 && tc < valid; dst.exp_cg_k[lane] = ok_u ? exp_cg[tc]·inv_k[lane] : 0; dst.exp_dec_k[lane] = ok_u ? exp_dec[tc]·inv_k[lane] : 0; lane < 16 → по r < 16: split_bf16_3(tv[r], t00_b0/b1/b2[r][lane]). wid == 1, lane < 16 → t11_b0/b1/b2.
+- wid == 2 (L10): lane < 16 → inv_c = inv_k[lane]; t_c = div3_u32(lane); по r < 16: u_r = 16 + r; val = u_r < 30 ? beta[u_r]·inv_k[u_r]·inv_c·decay_mat[div3_u32(u_r)][t_c]·a_mat[u_r][lane] : 0; split → l10_b0/b1/b2[r][lane].
+- wid == 3 (P): inv_c = inv_k[lane]; t_c = div3_u32(lane); по r < 16: ok = r < valid && lane ≤ r·3 + 2; val = ok ? inv_q[r]·inv_c·decay_mat[r][t_c]·p_mat[r][lane] : 0; split → p_b0/b1/b2[r][lane].
+
+### Ядро gdp_prefill_scan_ring_kernel
+`template <int VTile, int Stages>`, launch_bounds((VTile/8 + 1)·32, Stages == 2 ? 2 : 1). Аргументы: (qkv, ctrl_buf, rec_state, out, strip_tokens, heads, channels, num_chunks). extern __shared__ → GdpScanRingSmem<VTile, Stages>. k_cons_warps = VTile/8; k_v_u4s = k_l·(VTile/8); k_ctrl_u4s = sizeof(GdpChunkCtrl)/16. hi = blockIdx.x; j0 = blockIdx.y·VTile; tid/wid/lane.
+- tid == 0 → mbarrier_init(full[s], 32); mbarrier_init(empty[s], k_cons_warps·32).
+- Обнуление хвостовых строк stage (q: строки 10..15, k: строки 30..31, v: строки 30..31) нулями по всем stage. __syncthreads.
+- **wid == k_cons_warps (producer-варп)**: k_off_base/v_off_base; ctrl_head_base = hi·num_chunks; k_stage_shift = Stages == 4 ? 2 : 1. По c < num_chunks (#pragma unroll 1): st = c & (Stages − 1); c ≥ Stages → mbarrier_wait_parity(empty[st], (c >> shift) − 1 & 1). cs = c·10; valid = min(strip_tokens − cs, 10). dst = stage[st]. Загрузка Q/K: по p < 20: idx = p·32 + lane; vec = idx >> 4; c8 = idx & 15; vec < 10 → cp_async16(dst.q + swizzle<16>(vec, c8), qkv + (cs + ct_safe)·channels + hi·128 + d8, ok ? 16 : 0); иначе u = vec − 10; ct = div3_u32(u); j = u − ct·3; cp_async16(dst.k + swizzle<16>(u, c8), qkv + (cs + ct_safe)·channels + k_off_base + (j·heads + hi)·128 + d8, …). Загрузка V: по idx = lane, += 32 < k_v_u4s: u = idx / k_cons_warps; v8 = (idx % k_cons_warps)·8; ct = div3_u32(u); j = u − ct·3; cp_async16(&dst.v[u][v8], qkv + (cs + ct_safe)·channels + v_off_base + (j·heads + hi)·64 + j0 + v8, ok ? 16 : 0). Загрузка ctrl: ctrl_src = (uint4*)&ctrl_buf[ctrl_head_base + c]; по i < k_ctrl_u4s/32: cp_async_ca16(ctrl_dst + i·32 + lane, ctrl_src + …); остаток lane < k_ctrl_u4s % 32. mbarrier_arrive_cp_async_noinc(&full[st]). return.
+- **Потребители (wid < k_cons_warps)**: gid = lane >> 2; tig = lane & 3; v0 = wid·8; vc = 2·tig. state_head_off = hi·64·128. s[8][4] — загрузка rec_state: r0 = state_head_off + (j0 + v0 + vc)·128 + 16·mt + gid; r1 = (… + vc + 1)·128 + …; s[mt][0..3] = rec_state[r0/r1/r0 + 8/r1 + 8].
+- По c < num_chunks (#pragma unroll 1): st = c & (Stages − 1); full_phase = (c >> shift) & 1. mbarrier_wait_parity(full[st], full_phase). cur = stage[st].
+  - xt0[4]/xt1[4]/qs[4] = 0. По mt < 8: pack_reg16x8_bf16_3(s[mt], sb0/sb1/sb2). ak0 = ldmatrix_x4(cur.k + swizzle<16>(a_row_ld, 2·mt + a_c2)); ak1 = ldmatrix_x4(cur.k + swizzle<16>(16 + a_row_ld, …)); aq = ldmatrix_x4(cur.q + swizzle<16>(a_row_ld, …)). mma(xt0, ak0, sb2); mma(xt1, ak1, sb2); mma(qs, aq, sb2); mma(xt0, ak0, sb1); mma(xt1, ak1, sb1); mma(qs, aq, sb1); mma(xt0, ak0, sb0); mma(xt1, ak1, sb0); mma(qs, aq, sb0). (xt = K·S^T в triple-bf16; qs = Q·S^T.)
+  - b00/b01 = ctrl.beta[gid/gid + 8]; e00/e01 = ctrl.exp_cg_k[те же]. y0[4] = {b00·fmaf(−e00, xt0[0], f32(cur.v[gid][v0 + vc])), b00·fmaf(−e00, xt0[1], f32(cur.v[gid][v0 + vc + 1])), b01·fmaf(−e01, xt0[2], …gid + 8…), b01·fmaf(−e01, xt0[3], …)}. u10 = 16 + gid; u11 = 24 + gid; b10/b11/e10/e11 аналогично; y1[4] по той же формуле.
+  - pack_reg16x8_bf16_3(y0, y0_b*). dt0[4] = 0: a0/a1/a2 = ldmatrix_x4(&ctrl.t00_b0/b1/b2[a_row_ld][8·a_c2]); mma6_bf16(dt0, a0, a1, a2, y0_b*). pack(y0 → … нет: pack(dt0, d0_b*)).
+  - l10_d0[4] = 0: l0/l1/l2 = ldmatrix_x4(&ctrl.l10_b*[a_row_ld][8·a_c2]); mma6_bf16(l10_d0, …, d0_b*). intra[4] = 0: p0/p1/p2 = ldmatrix_x4(&ctrl.p_b*[a_row_ld][8·a_c2]); mma6_bf16(intra, …, d0_b*). По q_i < 4: y1[q_i] −= l10_d0[q_i]. pack(y1 → y1_b*). dt1[4] = mma6(t11_b*, y1_b*). pack(dt1 → d1_b*). intra += mma6(p_b*[a_row_ld][16 + 8·a_c2], d1_b*).
+  - gid < valid → e0 = ctrl.exp_cg_q[gid]; dst0 = (cs + gid)·out_stride + hi·64 + j0 + v0 + vc; out[dst0..+1] = bf16x2(fmaf(e0, qs[0], intra[0]), fmaf(e0, qs[1], intra[1])). gid + 8 < valid → аналогично для qs[2..3]/intra[2..3].
+  - dec00/dec01/dec10/dec11 = ctrl.exp_dec_k[gid/gid + 8/u10/u11]. dd0[4] = {dt0[0]·dec00, dt0[1]·dec00, dt0[2]·dec01, dt0[3]·dec01}; dd1 аналогично. pack(dd0/dd1).
+  - ch_dec = ctrl.chunk_decay. По mt < 8, += 2: upd0/upd1 = 0. a0/a1 = ldmatrix_x4_trans(cur.k + swizzle<16>(b_row_ld, 2·mt + b_c_ld)) / (16 + b_row_ld, 2·(mt + 1) + b_c_ld). mma(upd0, a0, dd0_b2); mma(upd1, a1, dd0_b2); mma(upd0, a0, dd0_b1); mma(upd1, a1, dd0_b1); mma(upd0, a0, dd0_b0); mma(upd1, a1, dd0_b0). То же для dd1_b*. state_decay_add4(s[mt], ch_dec, upd0); state_decay_add4(s[mt + 1], ch_dec, upd1).
+  - mbarrier_arrive(empty[st]).
+- Запись rec_state: по mt < 8: s[mt][0..3] в r0/r1/r0 + 8/r1 + 8.
+
+### Хост
+- **current_device_sms() → int** — static atomic<int> cached_sms[32]. dev = cudaGetDevice; 0 ≤ dev < 32 → кэш (relaxed); miss → cudaDeviceGetAttribute(MultiProcessorCount) + store. Иначе прямой запрос.
+- **launch_scan_ring<VTile, Stages>(qkv, ctrl_buf, rec_state, out, strip_tokens, heads, channels, num_chunks, stream)** — k_smem = sizeof(GdpScanRingSmem<VTile, Stages>); kernels::set_dynamic_smem_once(kernel, k_smem); scan_grid = (heads, k_dv/VTile); kernel<<<scan_grid, (VTile/8 + 1)·32, k_smem, stream>>>; cudaGetLastError.
+- **gdp_prefill_wy_scratch_bytes(strip_tokens, shape) → size_t** — strip_tokens ≤ 16 || heads ≤ 0 → 0. clamped = min(strip_tokens, k_wy_strip_tokens); chunks = ceil(clamped/k_chunk); return align(heads·chunks·sizeof(GdpChunkCtrl), 256).
+- **gdp_prefill_wy(qkv_bf16, a_bf16, b_bf16, neg_exp_a, dt_bias, rec_state_f32, out_bf16, tokens, shape, scratch, scratch_bytes, stream)** — tokens ≤ 0 → return. CHECK(shape.heads > 0 && qk_dim == 128 && v_dim == 64 && num_updates == 3, "unsupported GDP shape"). tokens ≤ 16 → gdp_decode(…, true, null, stream); return. CHECK(указатели, "null pointer"); CHECK((qkv & 15) == 0, "qkv_bf16 must be 16-byte aligned"). max_strip = min(tokens, k_wy_strip_tokens); need = gdp_prefill_wy_scratch_bytes(max_strip, shape); CHECK(scratch && scratch_bytes ≥ need && (scratch & 15) == 0, "insufficient or unaligned scratch workspace").
+  - ctrl_buf = scratch. heads/channels/out_dim. sms = current_device_sms(); use_stage4 = heads·(64/16) ≤ sms.
+  - По t0 += k_wy_strip_tokens: strip_t = min(k_wy_strip_tokens, tokens − t0); num_chunks = ceil(strip_t/10). qkv_s/a_s (t0·heads)/b_s (t0·3·heads)/out_s (t0·out_dim). prep_grid = (heads, num_chunks); gdp_prefill_prepare_kernel<<<prep_grid, 128>>>(qkv_s, a_s, b_s, neg_exp_a, dt_bias, ctrl_buf, strip_t, heads, channels, num_chunks, shape.decay_min); cudaGetLastError. use_stage4 → launch_scan_ring<16, 4> иначе <16, 2>.
+
