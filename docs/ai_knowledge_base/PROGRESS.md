@@ -592,7 +592,7 @@
 - [x] src/models/qwen35/state.cpp
 - [x] src/models/qwen4/adapters.cpp
 - [x] src/models/qwen4/adapters.h
-- [ ] src/models/qwen4/arch.h
+- [x] src/models/qwen4/arch.h
 - [ ] src/models/qwen4/batch.cpp
 - [ ] src/models/qwen4/forward.cpp
 - [ ] src/models/qwen4/internal.h

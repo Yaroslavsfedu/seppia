@@ -4778,3 +4778,102 @@ LoRA-адаптеры семейства qwen4. Зависит от weights/io/c
 - aliases = build_alias_table(...). bundle.gguf() → aliases.expected_arch = kv_string("general.architecture").
 - linears = collect_dense_linears(...). return lora::open(files, linears, &aliases).
 
+## src/models/qwen4/arch.h (580 строк)
+
+Архитектурные константы и хелперы Qwen4 (гипотетическая 35B-конфигурация: hidden 2048, 40 слоёв, GDN + full-attn через слой, hyper-connections, PLE, QSA-indexer, MoE 256×8). Зависит от core/math.h, models/common/graph_host.h, models/qwen4/kernels/ple_tree.h, kernels/attn/gqa_qsa.h, seppia/{gpu_facts,kv,model_config,types,weights}.h.
+
+### Константы модели
+- k_hidden = 2048; k_layers = 40; k_full_interval = 4; k_full_layers = 10; k_gdn_layers = 30; k_hc_count = 4; k_hc_lowrank = 256; k_hc_dim = k_hc_count·k_hidden = 8192.
+- k_q_heads = 16; k_kv_heads = 2; k_head_dim = 256; k_rotary_dim = 64.
+- k_gdn_k_heads = 16; k_gdn_v_heads = 32; k_gdn_head_dim = 128; k_gdn_conv_k = 4; k_gdn_key_dim = 16·128 = 2048; k_gdn_val_dim = 32·128 = 4096; k_gdn_qkv_dim = 2·2048 + 4096 = 8192.
+- k_idx_q_heads = 4; k_idx_kv_heads = 1; k_idx_head_dim = 128; k_idx_budget = 2048; k_idx_compress = 4; k_idx_top_blocks = 2048/4 = 512.
+- k_experts = 256; k_top_k = 8; k_moe_inter = 512; k_shared_inter = 512.
+- k_ple_layer = 1; k_ple_embed_dim = 2048; k_ple_ngram_size = 3; k_ple_heads_per_ngram = 8; k_ple_n_heads = (3 − 1)·8 = 16; k_ple_head_dim = 2048/16 = 128; k_ple_conv_k = 4; k_ple_conv_hist = (4 − 1)·3 = 9.
+- k_max_decode_m = 8; k_max_ple_ngram = 4; k_max_ple_heads = 32; k_max_prefill_chunk_tokens = 16384; k_min_vram_clamped_chunk = 2048; k_ple_ring_floor_bytes = 8 MiB; k_ple_ring_default_cap_bytes = 32 MiB; k_ple_ring_max_cap_bytes = 128 MiB; k_ple_ring_align_bytes = 256; k_ple_async_min_tokens = 256; k_qwen4_base_pinned_ram_bytes = 64 MiB.
+
+### PLE ring
+- **needs_ple_staging_ring(has_ple, ple_uva_active, prefill_chunk_tokens)** — has_ple && (!ple_uva_active || chunk ≥ k_ple_async_min_tokens).
+- **should_note_ple_mmap_fallback(requested_io, resolved_io, facts)** — !is_unified_memory && requested == auto_pick && resolved == mmap.
+- **PleRingBudget** — {chunk_tokens, min_step_rows = 1, per_tok_bytes, vram_bytes, ram_avail_bytes, ram_headroom_bytes, host_pin_limit_bytes}. trivially_copyable.
+- **choose_ple_ring_bytes(in) → size_t** (constexpr):
+  - per_tok_bytes == 0 → 0. min_rows = max(1, min_step_rows). chunk = max(min_rows, min(chunk_tokens, k_max_prefill_chunk_tokens)).
+  - min_bytes = per_tok > max_aligned/min_rows ? max_aligned : min_rows·per_tok (saturation-защита). want_bytes аналогично для chunk.
+  - cap_bytes = vram_bytes > 0 ? clamp(vram/768, floor 8 MiB, max 128 MiB) : default 32 MiB.
+  - ram_avail/headroom > 0 → ram_excess = max(0, avail − headroom); ram_slot_cap = excess/2; cap = min(cap, max(floor, ram_slot_cap)).
+  - host_pin_limit > 0 → pin_slot_cap = limit/16; cap = min(cap, max(floor, pin_slot_cap)).
+  - bounded = max(min_bytes, min(want_bytes, cap)); return align_up(bounded, 256).
+
+### Слоичная арифметика
+- **is_full_attn(layer, interval = 4)** — interval > 0 && (layer + 1) % interval == 0.
+- **full_attn_index(layer, interval)** — interval > 0 ? layer/interval : layer.
+- **gdn_index(layer, interval)** — interval > 0 ? layer − (layer + 1)/interval : 0.
+- **num_full_layers(cfg)** — iv = full_attn_interval > 0 ? : 4; num_layers/iv.
+- **num_gdn_layers(cfg)** — num_layers − num_full_layers.
+
+### KV-форматы
+- k_supported_kv_formats = "bf16, fp8, int8, seal4, seal42, seal3, seal2".
+- **resolve_kv_format(requested) → optional<Format>** — bf16/fp8/int8/seal4/seal42/seal3/seal2 → requested; k8v4/int4/fp4/tq4/tq3 → nullopt.
+- **is_supported_kv_format(fmt)** / **require_kv_format(requested)** — throw invalid_argument "qwen4: unsupported KV format '<name>' (supported: ...)".
+- **KvLayerBytes** — {k, v, aux, pool; sum() = k + v + aux + pool}.
+- **qsa_pool_bytes_per_token(cfg)** — ratio = indexer_compress_ratio > 0 ? : 4; hd = indexer_head_dim > 0 ? : 128. num_full_layers·(hd/ratio).
+- **single_layer_kv_bytes(fmt, tokens, cfg)** — !supported || tokens ≤ 0 → {}. {gqa_k_bytes, gqa_v_bytes, gqa_aux_bytes(fmt, tokens, kv_heads, head_dim), ceil_div(tokens, ratio)·idx_hd}.
+- **kv_cache_bytes(fmt, max_ctx, cfg)** — !supported || ≤ 0 → 0. num_full_layers·(k + v + aux) + kv::fixed_bytes(fmt, cfg).
+
+### GDN/QSA/PLE state-размеры
+- **gdn_conv_layer_elems(cfg)** — qkv_dim = 2·kh·hd + vh·hd; (ck − 1)·qkv_dim.
+- **gdn_rec_layer_elems(cfg)** — vh·hd·hd.
+- **gdn_state_bytes(cfg)** — num_gdn_layers·(conv + rec)·4.
+- **qsa_index_bytes(max_ctx, cfg)** — max_blocks = ceil(max_ctx/ratio); tail_bytes = ratio·hd·4; pool_bytes = max_blocks·hd. num_full_layers·(tail + pool).
+- **ple_conv_state_elems(cfg)** — ple_layer_idx < 0 → 0. (ck − 1)·ng·(hc·hidden).
+- **ple_conv_state_bytes(cfg)** — elems·4.
+- **qsa_tail_slot_stride_elems(cfg)** — align_up(ratio·idx_hd, 64).
+- **ple_conv_slot_stride_elems(cfg, has_ple)** — has_ple ? align_up(ple_conv_state_elems, 64) : 0.
+
+### MegaRollbackLayout / plan_mega_rollback_arena
+- Структура: k_align_bytes = 256; ple_bytes, qsa_layer_bytes, seal_bytes, ple_offset, qsa_offsets[k_max_full_visits], seal_offset, total_bytes.
+- **plan_mega_rollback_arena(cfg, kv_fmt, has_ple)**: full_layers = clamp(num_full_layers, 0, k_max_full_visits). ple_bytes = ple_conv_slot_stride·4. qsa_layer_bytes = full_layers > 0 ? qsa_tail_slot_stride·4 : 0. seal_bytes = sealed && full_layers > 0 ? full_layers·2·max(0, kv_heads)·k_seal_ring_tokens·max(0, head_dim)·2 : 0. Всё нули → return out. Иначе bump-аллокатор (push с align 256): ple_offset; qsa_offsets по слоям; seal_offset. total_bytes = align_up(cursor, 256).
+- **mega_rollback_arena_bytes(cfg, kv_fmt, has_ple)** — plan(...).total_bytes.
+
+### Fp8BlockExpertPlanes
+- Поля: gate_w_bytes, gate_sc_bytes, down_w_bytes, down_sc_bytes, w13_total_bytes, w13_scale_total_bytes, w2_total_bytes, w2_scale_total_bytes; aligned_total_bytes() = сумма align_up(..., 256) по четырём тоталам.
+- **fp8_block_expert_planes(num_experts, inter, hidden)** — num_experts/inter/hidden ≤ 0 || inter % 128 || hidden % 128 → {}. Иначе gate_w = i·h; gate_sc = (i/128)·(h/128)·4; down_w = h·i; down_sc = (h/128)·(i/128)·4; w13_total = e·2·gate_w; w13_scale_total = e·2·gate_sc; w2_total = e·down_w; w2_scale_total = e·down_sc.
+
+### MoE-пути
+- **moe_cache_fits_decode(cache_active, live_slots, fetch_scratch_slots, experts, tokens, top_k)** — !cache_active || live_slots ≥ experts → true. (int64)tokens·top_k ≤ (int64)live_slots + fetch_scratch_slots.
+- **should_use_prefill_moe(is_prefill, tokens, decode_limit, cache_active, live_slots, fetch_scratch_slots, experts, top_k, allow_chunked_decode = false)** — fits_cache = moe_cache_fits_decode(...). is_prefill || !fits_cache → true. allow_chunked_decode && tokens ≤ 128 → false. return tokens > decode_limit.
+
+### Step-строки/флаги (arch.h, продолжение)
+- k_max_step_rows = 128; k_tight_gdn_stash_rows = 48.
+- **gdn_stash_row_bytes(cfg, kv_fmt, has_ple)** — qkv_dim = (2·k_heads + v_heads)·gdn_hd; hc_dim = hc_count·max(1, hidden); gdn_layers/full_layers. gdn_row = 2·gdn_layers·(2·qkv_dim + 2·v_heads)·2. ple_row = has_ple ? hc_dim·2 : 0. qsa_row = full_layers·idx_kv_heads·idx_hd·2. seal_row = sealed ? full_layers·2·kv_heads·head_dim·2 : 0. return сумма.
+- **resolve_gdn_stash_rows(max_slots, fitted_spec_verify_rows, has_drafter)** — clamped_slots = max(1, max_slots); base_rows = max(clamped_slots, fitted_spec_verify_rows); target = has_drafter ? max(base_rows, k_tight_gdn_stash_rows) : base_rows. return min(target, k_max_step_rows).
+- k_step_row_buckets = array<uint8, 13>{1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128}. static_assert(back == k_max_step_rows).
+- **pick_step_row_bucket(rows)** — первый bucket ≥ rows; иначе back.
+- **pick_solo_verify_rows(rows)** — rows ≤ k_max_decode_m → max(rows, 1); иначе pick_step_row_bucket.
+- k_head_prefill_last = 3.
+- Флаги шага: k_step_flag_paged = 1<<0; k_step_flag_cvec_steer = 1<<1; k_step_flag_has_modifiers = 1<<2; k_step_flag_has_bitmask = 1<<3; k_step_flag_sparse_qsa = 1<<4; k_step_flag_draft_ctx_proj = 1<<5; k_step_flag_batch_tree = 1<<6; k_step_flag_kv_resident = 1<<7.
+- **step_key_paged(k)** / **step_key_sparse_qsa(k)** / **step_key_draft_ctx_proj(k)** / **step_key_batch_tree(k)** — проверка бита.
+- **step_key_uses_solo_stash(k, format, full_layers)** — step_kind == solo_verify_only && bucket_rows > k_qwen4_max_tree_nodes && paged && is_sealed(format) && full_layers > 0.
+- **step_key_ple_slot(k)** — (uint8)(k.family_bits & 0xFF).
+- static_assert(k_qwen4_max_tree_nodes == k_max_decode_m).
+- **valid_solo_commit(live_rows, keep_rows)** — keep_rows > 0 && keep_rows ≤ live_rows && live_rows ≤ k_max_step_rows.
+- **should_chunk_fp8_decode_a16(is_prefill, is_fp8, rows, fp8_a16_max_m)** — !is_prefill && is_fp8 && rows > fp8_a16_max_m && rows ≤ k_max_step_rows.
+
+### M-RoPE
+- **MropeImageSpan** — {token_pos, grid_h, grid_w}.
+- **MropePositions** — {base_pos, rope_pos_delta (int64), thw (vector<int32>)}.
+- **build_mrope_positions(start_pos, total_tokens, prev_delta, images) → MropePositions**:
+  - total_tokens ≤ 0 → {max(0, start_pos), prev_delta, {}}.
+  - full_len = start_pos + total_tokens. incremental = start_pos > 0 && (images.empty() || images[0].token_pos ≥ start_pos). base_pos = incremental ? start_pos : 0. p = incremental ? start_pos + prev_delta : 0.
+  - out.thw.resize((full_len − base_pos)·3). img_idx = 0. По pos ∈ [base_pos, full_len): совпал с images[img_idx].token_pos → image; grid_h/w ≤ 0 → continue (пропуск без сдвига); image_tokens = grid_h·grid_w. По j < image_tokens (pos + j < full_len): offset = (pos + j − base_pos)·3; thw[offset..+2] = {p, p + j/grid_w, p + j%grid_w}. pos += image_tokens; p += max(grid_w, grid_h). Иначе: thw[offset..+2] = {p, p, p}; p++; pos++.
+  - out.rope_pos_delta = p − full_len. return out.
+
+### Объявления (определения в state.cpp/probe.cpp)
+- **estimate_slot_state_bytes(cfg, kv_fmt, has_ple, max_pages_per_slot = 1) → size_t**.
+- **estimate_spec_verify_row_bytes(cfg, kv_fmt, has_ple, num_taps = 0) → size_t**.
+
+### kernels_q4 / прочее
+- **supports_ple_uva_storage(storage)** — f32/f16/bf16/fp8_e4m3/q4_0/q4_1/q5_0/q5_1/q8_0/iq4_nl.
+- **can_map_ple(storage, head_dim)** — head_dim > 0 && head_dim % 32 == 0 && supports_ple_uva_storage(storage).
+- **supports_device_drafts(embed_on_host, has_ple, ple_uva)** — !embed_on_host && (!has_ple || ple_uva).
+- **dense_no_splitk_non_fp8(w, tokens, eff_sms)** — layout == s8tc_16x32 → ((rows + 15)/16)·((tokens + 7)/8) ≥ (tokens ≤ 8 ? 3·eff_sms : eff_sms). Иначе ((rows + 15)/16) ≥ eff_sms.
+
