@@ -3643,3 +3643,69 @@ Prometheus-экспорт метрик + гистограммы латентно
 
 ### string dump(const Json& value)
 - value.dump(-1, ' ', false, error_handler_t::replace).
+
+## src/serve/openapi.cpp (752 строки)
+
+Генерация OpenAPI 3.1.0 спецификации (schemas + paths + securitySchemes), кеш в static string. Неймспейс seppia::serve. Зависит от serve/{routes,i18n,openai}.h, seppia/types.h.
+
+### Анонимный неймспейс — JSON-schema хелперы
+- **prim(type)** — {type}. **nullable(type)** — {type: [type, "null"]}. **str_const(value)** — {type: string, const}. **str_enum(values)** — {type: string, enum}. **array_of(items)** — {type: array, items}. **int_range(lo, hi)** / **int_min(lo)** — {type: integer, minimum[, maximum]}. **num_range(lo, hi)** — {type: number, minimum, maximum}.
+- **obj_schema(props, required = {})** — {type: object[, required], properties}.
+- **schema_ref(name)** — {$ref: "#/components/schemas/<name>"}. **json_content(schema_name)** — {"application/json": {schema: ref}}. **json_or_sse_content(name)** — application/json + text/event-stream (string). **text_content(media_type)** — {<media_type>: {schema: prim(string)}}.
+- **public_auth_security()** — [{bearerAuth: []}, {apiKeyHeader: []}]. **admin_auth_security()** — [{adminApiKey: []}, {bearerAuth: []}, {apiKeyHeader: []}].
+- **error_response(description, anthropic = false)** — {description, content: json_content(anthropic ? AnthropicErrorResponse : ErrorResponse)}.
+- **lang_query_param()** — {name: lang, in: query, required: false, schema: {type: string, enum: коды supported_locales()}}.
+- **json_request_body(schema_name, required = true)** — {required, content: json_content}.
+- **make_get_op(op_id, summary, tag, ok_desc, ok_content)** — {operationId, summary, tags: [tag], responses: {200: {description, content}}}.
+- **make_authed_get_op(..., auth, unauth_desc = "Missing or invalid API key")** — get_op + security + responses.401 = error_response(unauth_desc).
+- **make_inference_post_op(op_id, summary, tag, req_schema, resp_schema, ok_desc, auth, sse, anthropic)** — {operationId, summary, tags, security, requestBody: json_request_body(req_schema), responses: {200 (sse ? json_or_sse : json), 400 "Invalid request", 401 "Missing or invalid API key", 404 "Model not found", 405 "Method not allowed", 413 "Payload too large", 429 "Rate limit exceeded", 503 "Server busy or draining"}}.
+- **make_admin_post_op(op_id, summary, req_schema, req_required, resp_schema, auth)** — {operationId, summary, tags: [Admin], security, responses: {200 "Operation succeeded", 400 "Invalid request", 401 "Missing or invalid admin API key", 403 "Forbidden"}}; !req_schema.empty() → requestBody.
+
+### Схемы (add_*_schemas)
+- **add_core_schemas**: ErrorDetail {message, type, param: nullable(string), code: [integer, string, null]} (required все); ErrorResponse {error: ref(ErrorDetail)}; AnthropicErrorResponse {type: const "error", error: {type, message}}; LivezResponse {status, alive}; ReadyResponse {status: enum(ok/loading/draining), ready, models_ready}; HealthResponse {status, ok, ready, model, waiting, running, max_queue}; SamplingDefaults {temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k: nullable(integer)}; ModelCard {id, object: const "model", created, owned_by, state, max_model_len, input_modalities: array(string), sampling_defaults: ref}; ModelListResponse {object: const "list", data: array(ref(ModelCard))}.
+- **add_openai_schemas**: Usage {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details: {cached_tokens}, completion_tokens_details: {reasoning_tokens}}; ChatMessage {role: enum(developer/system/user/assistant/tool), content: [string/array/null], name, reasoning_content/reasoning/thinking: nullable(string), tool_calls: array(object), tool_call_id} (required role); ChatCompletionRequest = inference_props({messages: array(ref(ChatMessage)), n: [1,1], best_of: [1,1], max_tokens: min 1, max_completion_tokens, stop: [string/array/null], stream_options: {include_usage}, tools: array(object), tool_choice: [string/object], parallel_tool_calls, response_format: object, modalities: array(enum(text)), store, logprobs, top_logprobs: [0,20], enable_thinking, thinking_budget_tokens: min 1, reasoning_effort: [string/number], chat_template_kwargs: object, user, metadata: object, service_tier, prompt_cache_key, safety_identifier}) (required messages); ChatCompletionResponse {id, object: const "chat.completion", created, model, choices: array(object), usage: ref(Usage)}; CompletionRequest = inference_props({prompt: [string/array], n, best_of, max_tokens, stop, stream_options, echo, suffix: nullable, logprobs: [integer/null] min 0 max 5}) (required prompt); CompletionResponse {id, object: const "text_completion", created, model, choices, usage}; ResponsesRequest = inference_props({input: [string/array], instructions, max_output_tokens: min 1, stop, parallel_tool_calls, store, tools, tool_choice, reasoning: object, text: object, include: array(string), metadata, service_tier, truncation: enum(disabled), user}) (required input); ResponsesObject {id, object: const "response", created_at, status, model, output: array(object), usage: object}.
+  - **inference_props(extra, with_logit_bias = true)** — model: string; temperature: [0, 2]; top_p: (0, 1]; top_k: min −1; min_p: [0, 1]; presence_penalty/frequency_penalty: [−2, 2]; repeat_penalty/repetition_penalty: > 0 (exclusiveMinimum 0); repeat_last_n: min −1; seed: integer; stream: boolean; cache_prompt: boolean default true; with_logit_bias → logit_bias: object; + extra.
+- **add_anthropic_and_telemetry_schemas**: AnthropicMessageRequest = inference_props({messages: array(object), system: string/array, max_tokens: min 1, stop_sequences: array(string), tools, tool_choice, thinking: object, output_config: {format: object, effort: string}, metadata, service_tier}, with_logit_bias = false) (required messages + max_tokens); AnthropicMessageResponse {id, type: const "message", role: const "assistant", model, content: array(object), stop_reason/stop_sequence: nullable(string), usage: object}; AnthropicCountTokensRequest {model, messages, system, tools, tool_choice, thinking, output_config} (required messages); AnthropicCountTokensResponse {input_tokens}; LiveStatsResponse {model, gpu: object, system: object, kv: object, queue: object, last_request: object, sampling_defaults: ref}; StatsHistoryResponse {capacity, interval_s, count, samples: array(object), recent_requests, percentiles: object, minmax: object, error: nullable(string)}; LogEntry {seq, time, ts_utc, level, msg, request_id, trace_id, span_id, model}; LogsResponse {logs: array(ref(LogEntry))}.
+- **add_admin_schemas**: RuntimeLimits {max_queue: [0, 4096], max_batch: min 1, max_connections: [1, 65536], rpm_limit: [0, 10^7], tpm_limit: [0, 10^9]} (required все); RuntimeLimitsPatch (те же props, без required); InFlightRequest {job_id, request_id, trace_id, model, protocol, phase, prompt_tokens, reused_tokens, prefill_done, prefill_total, generated_tokens, elapsed_s, queue_wait_s, tok_s, cancel_requested}; InFlightRequestsResponse {requests}; AdminCancelResponse {status, id}; AdminDrainRequest {wait: boolean, timeout_s: [0, 300]}; AdminDrainResponse {status, phase, in_flight, timed_out}; AdminResumeResponse {status, phase}; AdminCacheFlushRequest {model, tier: enum(all/l1/l2/l3)}; AdminCacheFlushResponse {status, model, tier}; AdminCacheParkRequest {model}; AdminCacheParkResponse {status, model, parked}; AdminModelOpRequest {model}; AdminModelOpResponse {status, model, state}; AdminLoraLoadRequest {model, adapter_id, path, strength: [−10, 10]} (required adapter_id + path); AdminLoraUnloadRequest {model, adapter_id} (required adapter_id); AdminLoraOpResponse {status, model, adapter_id}.
+
+### Json format_openapi_path_item(route, pub_auth, admin_auth, lang_params)
+- make_ready(op_id) лямбда — get_op("Readiness probe", Health, "Server is ready", ReadyResponse) + 503 {description: "Server is loading or draining"}; return {get: op}.
+- make_html(op_id, summary, tag, desc) — get_op с text/html; parameters = lang_params; {get}.
+- make_admin_post(op_id, summary, req_schema, req_required, resp_schema) — {post: make_admin_post_op(..., admin_auth)}.
+- По route.id:
+  - livez → get getLivez "Liveness probe" Health LivezResponse.
+  - ready/readyz → make_ready getReady/getReadyz.
+  - health → getHealth "Server health and queue status" HealthResponse.
+  - openapi → getOpenApiSpec "OpenAPI 3.1.0 specification document" UI & Discovery, application/json → prim(object).
+  - web_ui_root/web_ui_index → getWebUi/getWebUiIndex (HTML, UI & Discovery).
+  - hud → getHud "Live telemetry HUD web UI" (HTML, UI & Discovery).
+  - admin_ui → getAdminUi (HTML, Admin).
+  - models_list_v1 → listModels (authed GET, OpenAI, ModelListResponse, pub_auth).
+  - model_card_v1 → getModel + parameters [{name: model_id, in: path, required, schema: string}] + 404 "Model not found".
+  - chat_completions → post createChatCompletion (OpenAI, ChatCompletionRequest/Response, sse = true, anthropic = false).
+  - completions → post createCompletion (CompletionRequest/Response, sse).
+  - responses → post createResponse (ResponsesRequest/ResponsesObject, sse).
+  - messages → post createAnthropicMessage (Anthropic, sse, anthropic = true).
+  - messages_count_tokens → post countAnthropicTokens (sse = false, anthropic = true).
+  - stats → getLiveStats (Telemetry, LiveStatsResponse).
+  - stats_history → getStatsHistory (StatsHistoryResponse).
+  - logs → getRecentLogs (LogsResponse; "empty under --zdr").
+  - metrics → getPrometheusMetrics (text/plain; version=0.0.4).
+  - admin_events → streamAdminEvents (Admin, text/event-stream, admin_auth) + parameters [{name: n, in: query, schema: [1, 10000]}] + 503 "Max admin SSE subscribers reached".
+  - admin_requests → listInFlightRequests (InFlightRequestsResponse).
+  - admin_request_cancel → post cancelRequest + parameters [{name: request_id, in: path}] + 200 "Request cancelled" + 404 "Request not found".
+  - admin_drain → adminDrain (AdminDrainRequest не обязателен, AdminDrainResponse).
+  - admin_resume → adminResume + 409 "Server is not in draining phase".
+  - admin_cache_flush → adminCacheFlush; admin_cache_park → adminCachePark; admin_models_load/unload/sleep/wake → adminModelLoad/Unload/Sleep/Wake ("Park model weights from VRAM to RAM" / "Restore parked model weights to VRAM").
+  - admin_lora_load → adminLoraLoad (req required); admin_lora_unload → adminLoraUnload (req required).
+  - admin_limits → {get: getAdminLimits (RuntimeLimits), patch: patchAdminLimits (RuntimeLimitsPatch, required, RuntimeLimits)}.
+  - models_list_legacy/model_card_legacy → Json::object() (пустой).
+- По умолчанию → Json::object().
+
+### Json format_openapi_spec()
+- schemas: add_core_schemas + add_openai_schemas + add_anthropic_and_telemetry_schemas + add_admin_schemas.
+- paths: по k_http_routes (route.in_openapi): paths[pattern] = format_openapi_path_item(...).
+- return {openapi: "3.1.0", info: {title: "seppia", version: k_version, description: "OpenAI-compatible, Anthropic-compatible, telemetry, and admin HTTP/SSE inference API served by seppia."}, tags: [OpenAI, Anthropic, Health, Telemetry, "UI & Discovery", Admin], paths, components: {securitySchemes: {bearerAuth (http bearer), apiKeyHeader (header x-api-key), adminApiKey (header X-Admin-Key)}, schemas}}.
+
+### const string& openapi_spec_json()
+- static const string k_cached = dump(format_openapi_spec()); return k_cached.
