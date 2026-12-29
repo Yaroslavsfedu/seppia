@@ -597,7 +597,7 @@
 - [x] src/models/qwen4/forward.cpp
 - [x] src/models/qwen4/internal.h
 - [x] src/models/qwen4/kernels.h
-- [ ] src/models/qwen4/kernels/hc_cluster.cu
+- [x] src/models/qwen4/kernels/hc_cluster.cu
 - [ ] src/models/qwen4/kernels/ops.cu
 - [ ] src/models/qwen4/kernels/ple_dequant.cuh
 - [ ] src/models/qwen4/kernels/ple_tree.h
