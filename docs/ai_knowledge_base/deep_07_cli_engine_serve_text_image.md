@@ -3081,3 +3081,40 @@ Admin-эндпоинты (drain/resume/cache flush+park/model ops/LoRA load+unlo
   - mode == sse → handle.start_sse(session, move(base_headers)); weak_session; job->set_wake_callback([weak_session, handle]{ lock → job->try_stats().has_value() ? (!terminal_wake_sent.exchange(true) → handle.wake_sse()) : (!wake_pending.exchange(true) → handle.wake_sse()) }). handle.is_closed() → session->on_disconnect().
   - Иначе handle.set_disconnect_callback([session]{ session->on_disconnect(); }); handle.is_closed() → session->on_disconnect().
 - catch (...) → scheduler->withdraw(job, client_disconnect); job->release_completion_sentinel(); released; под session->session_mu: finished = true; released = clear_resources_locked(); released.reset(); !handle.is_closed() → metrics_.record_rejection(internal_error); send_protocol_error(handle, protocol, 500, "internal error", error_headers).
+
+## src/serve/completions.cpp (240 строк)
+
+Legacy Completions API (не-чат): парсинг запроса и JSON-ответы. Неймспейс seppia::serve. Зависит от serve/openai.h, text/unicode.h.
+
+### Анонимный неймспейс
+- **legacy_logprobs_json(rows, tok, text_offset_base) → Json** — rows == null → nullptr. tokens/token_logprobs/top_logprobs/text_offset arrays. offset = text_offset_base. По row: tok_str = tok ? utf8_lossy(tok->token_bytes_view(row.token_id)) : "". tokens.push(tok_str). token_logprobs.push(isfinite(logprob) ? logprob : −9999.0f). text_offset.push(offset); offset += tok_str.size(). top_map: по alt: alt_str = tok ? utf8_lossy(bytes_view(alt.token_id)) : to_string(alt.token_id); top_map[alt_str] = isfinite ? alt.logprob : −9999.0f. top_logprobs.push(top_map). return {tokens, token_logprobs, top_logprobs, text_offset}.
+- **legacy_usage_json(prompt_tokens, completion_tokens, cached_tokens)** — clamped_cached = clamp(cached, 0, max(0, prompt)). return {prompt_tokens, completion_tokens, total_tokens = prompt + completion, prompt_tokens_details: {cached_tokens}}.
+
+### ChatRequest parse_completions_request(body, fmt: ChatFormat, max_model_len, defaults: Sampling, supports_prompt_logprobs)
+- "model" задан: !is_string → BadRequest("'model' must be a string", "model").
+- parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1 → BadRequest("only n=1 is supported", "n"). best_of аналогично.
+- "prompt" нет → BadRequest("'prompt' is required", "prompt").
+- tok = fmt.tokenizer(); vocab_size = tok.vocab_size().
+- encode_str(s) лямбда: пуст → BadRequest("'prompt' must not be empty"); prompt_text = s; prompt_ids = tok.encode(s, true); пусто → BadRequest("'prompt' encoded to zero tokens").
+- append_token_array(arr) лямбда: пусто → BadRequest("'prompt' token array must not be empty"); по e: is_boolean || (!integer && !unsigned) → BadRequest("must contain integers"); tid = unsigned ? get<uint64> : get<int64>; < 0 || ≥ vocab → BadRequest("token id in 'prompt' is out of range [0, vocab)"); push int32.
+- prompt_val->is_string() → encode_str. is_array(): пусто → BadRequest("array must not be empty"). all_ints → append_token_array. size == 1 && [0].is_string() → encode_str([0]). size == 1 && [0].is_array() → append_token_array([0]). Иначе BadRequest("only a single prompt string or token array is supported"). Иначе BadRequest("'prompt' must be a string, 1-element string array, or token-id array").
+- image_ph = fmt.image_placeholder_id(); ≥ 0 && найден в prompt_ids → BadRequest("prompt must not contain unbacked image placeholder tokens").
+- room = max_model_len − prompt_ids.size() (int64); ≤ 0 → BadRequest("prompt has N tokens, which exceeds the model's maximum context length of M tokens (context_length_exceeded)").
+- req{}: is_legacy_completions = true; enable_thinking = false; prompt_ids = move.
+- max_tokens = parse_int_field(body, "max_tokens", Bound{1, "1"}). max_new_tokens = min(max_tokens.value_or(min(16, room)), room).
+- parse_sampling_fields(body, defaults, vocab_size, req.sampling). req.stop = parse_stop_field(body). parse_stream_options(body, req.stream, req.include_usage). req.cache_prompt = parse_bool_field("cache_prompt").value_or(true).
+- echo: find_non_null("echo"): !is_boolean → BadRequest("'echo' must be a boolean"); echo = get<bool>.
+- suffix: find_non_null("suffix"): !is_string → BadRequest("'suffix' must be a string"); req.suffix = string.
+- logprobs: parse_int_field(body, "logprobs", Bound{0, "0"}, Bound{5, "5"}) → req.want_logprobs = true; req.logprobs_top_k = *lp; req.sampling.logprobs = true; req.sampling.logprobs_top_k = logprobs_top_k.
+- echo && want_logprobs && !supports_prompt_logprobs → BadRequest("'echo=true' with 'logprobs' is not supported by this engine", "echo").
+- echo → req.echo_prefix = prompt_text.empty() ? tok.decode_lossy(req.prompt_ids) : move(prompt_text).
+- return req.
+
+### Json legacy_completion_json(id, created, model_id, text, finish_reason, prompt_tokens, completion_tokens, cached_tokens, logprobs, tok, text_offset_base)
+- {id, object: "text_completion", created, model, choices: [{text, index: 0, logprobs: legacy_logprobs_json(...), finish_reason: has_value ? *finish_reason : Json()}], usage: legacy_usage_json(...)}.
+
+### Json legacy_chunk_json(id, created, model_id, text, finish_reason, include_usage, logprobs, tok, text_offset_base)
+- Тот же выбор, что completion_json; include_usage → out["usage"] = nullptr.
+
+### Json legacy_usage_chunk_json(id, created, model_id, prompt_tokens, completion_tokens, cached_tokens)
+- {id, object: "text_completion", created, model, choices: [], usage: legacy_usage_json(...)}.

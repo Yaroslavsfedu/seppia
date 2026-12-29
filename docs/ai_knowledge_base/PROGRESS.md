@@ -643,7 +643,7 @@
 - [x] src/serve/auth.h
 - [x] src/serve/chat.cpp
 - [x] src/serve/chat.h
-- [ ] src/serve/completions.cpp
+- [x] src/serve/completions.cpp
 - [ ] src/serve/history.cpp
 - [ ] src/serve/history.h
 - [ ] src/serve/http.cpp
