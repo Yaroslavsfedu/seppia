@@ -3884,3 +3884,79 @@ Speculative-decode ops и drafter-фабрика Nemochonk. `seppia::models::nem
 - **clear_caches()** — model::clear_runtime_caches(invalidate_step_graphs-lambda, vision_->release_scratch-lambda, drafter_, scratch-reset-lambda: sync_setup; prefill_scratch.resize(0); hwm = 0; wide_verify_buf.reset(); dev_wide_logits = null; wide_verify_rows = 0).
 - **kv_memory_stats()** — kv_.kv_memory_stats().
 
+## src/models/nemochonk/vision.h (60 строк)
+
+Vision-энкодер Nemochonk (Pixtral ViT). `seppia::models::nemochonk`. Зависит от cuda/buffer.h, models/common/vision.h, models/nemochonk/{vision_layout,arch}.h, seppia/{gpu_facts,types}.h, weights/tile_layout.h.
+
+- **EncodedVisionImage** — {cuda::DeviceBuffer patch_embeddings; int merged_h = 0; int merged_w = 0; int total_tokens = 0}.
+- **class VisionEncoder**:
+  - ctor(path, vcfg, llm_hidden, facts, paths, stream, allow_resident = false, grant = nullopt).
+  - measure_image(height_px, width_px) → vision_host::ImageMemory.
+  - encode(rgb, height_px, width_px, q8_ws = {}) → EncodedVisionImage.
+  - is_resident() noexcept → storage_.is_resident(). config() noexcept → cfg_. host_bytes() noexcept → storage_.is_resident() ? 0 : layout_.total_bytes. release_scratch() noexcept → streamer_.drain().
+  - Приватно: measure_grid(grid) → ImageMemory; run_encode_pass(c, grid, resized_rgb, resized_elems, out_dev, streamer).
+  - Поля: cfg_; llm_hidden_ = k_hidden; facts_; paths_; stream_; vision_host::WeightStorage storage_; vision_host::LayerStreamer streamer_; VisionLayout layout_.
+
+## src/models/nemochonk/vision_layout.h (72 строки)
+
+Layout vision-весов. `seppia::models::nemochonk`. Зависит от models/common/vision/layout.h, models/nemochonk/arch.h.
+
+- **VisionLayerOffsets** — {ln1_w, ln2_w, wq, wk, wv, wo, w_gate, w_up, w_down (size_t, = 0)}.
+- **VisionEpilogueOffsets** — {pre_mm_norm_w, patch_merge_w, adapter_in_w, adapter_out_w}.
+- **VisionLayout : vision_host::TowerLayout** — {vision_host::TowerDims dims; size_t ln_pre_off = 0; VisionLayerOffsets layer_off; VisionEpilogueOffsets epi_off}.
+- **plan_vision_weights(cfg, llm_hidden) → VisionLayout** (inline) — validate_vision_config(cfg). tile = vision_host::area(patch_size, spatial_merge). side = max_image_size/tile; side > 0 → (void)dimension(product(side, side + 1)) (проверка переполнения). out.dims = tower_dims(hidden, ffn_hidden, patch_size, spatial_merge, llm_hidden). [d, inter, patch_in, merge_in, llm_d] = out.dims.
+  - pro_b: alloc_off(product(product(d, patch_in), 2)) — patch_conv (d·patch_in·2 байт, bf16). ln_pre_off = alloc_off(d·4). prologue_bytes = pro_b.used_bytes().
+  - lay_b: ln1_w = alloc_off(d·4); ln2_w = alloc_off(d·4); wq/wk/wv/wo = alloc_off(product(product(d, d), 2)); w_gate/w_up = alloc_off(product(product(inter, d), 2)); w_down = alloc_off(product(product(d, inter), 2)). layer_stride_bytes = lay_b.used_bytes().
+  - ep_b: pre_mm_norm_w = alloc_off(d·4); patch_merge_w = alloc_off(product(product(d, merge_in), 2)); adapter_in_w = alloc_off(product(product(llm_d, d), 2)); adapter_out_w = alloc_off(product(product(llm_d, llm_d), 2)). epilogue_bytes = ep_b.used_bytes(). finalize(num_layers). return out.
+
+## src/models/nemochonk/vision.cpp (350 строк)
+
+Реализация VisionEncoder Nemochonk. `seppia::models::nemochonk`. Зависит от vision.h, core/{bump,check,perf}.h, weights/io/checkpoint.h, cuda/check.h, image/image.h, kernels/blas/blas.h, kernels/norm/norm.h, models/nemochonk/{kernels,names,probe}.h, nn/ctx.h.
+
+### Анонимный неймспейс (часть 1)
+- **load_bf16_matrix(b, names, rows, cols, dst)** — n = rows·cols. ti = vision_host::find_first(b, names); null → memset(dst, 0, n·2). Иначе vals = read_f32(b, names, n, "nemochonk::vision"); по i: out[i] = __float2bfloat16_rn(vals[i]).
+- **load_f32_vec(b, names, n, fill_val, dst)** — ti null → fill_n(out, n, fill_val). Иначе read_f32 + memcpy n·4.
+
+### VisionEncoder::VisionEncoder(path, vcfg, llm_hidden, facts, paths, stream, allow_resident, grant)
+- cfg_ = vcfg; llm_hidden_/facts_/paths_/stream_. Bundle bundle(path). bundle.gguf() → parse_vision_gguf_metadata(*gf, cfg_). layout_ = plan_vision_weights(cfg_, llm_hidden_). [d, inter, patch_in, merge_in, llm_d] = layout_.dims. vision_host::verify_layout(layout_.footprint(), grant).
+- host = storage_.alloc_host(layout_.total_bytes, "nemochonk_vision_unpinned", true).
+- load_bf16_matrix({"vision_encoder.patch_conv.weight", "mm_embeddings.vision_encoder.patch_conv.weight", "v.patch_embd.weight"}, d, patch_in, host + prologue_off).
+- load_f32_vec({"vision_encoder.ln_pre.weight", "mm_embeddings...ln_pre.weight", "v.pre_ln.weight"}, d, 1.0f, host + prologue_off + ln_pre_off).
+- run_parallel_load(num_layers, layer-lambda, epilogue-lambda):
+  - layer-lambda(l): lb = host + layers_off + l·layer_stride_bytes. p0 = "vision_encoder.transformer.layers.<l>."; p1 = "mm_embeddings." + p0; gp = "v.blk.<l>.". ln1 = {p0 + "attention_norm.weight", p1 + ..., gp + "ln1.weight"} → load_f32_vec(d, 1.0f). ln2 = {ffn_norm.weight..., ln2.weight}. wq/wk/wv/wo = {attention.w{q,k,v,o}.weight..., attn_{q,k,v,out}.weight} → load_bf16_matrix(d, d). w_gate = {feed_forward.w1.weight..., ffn_gate.weight} → (inter, d). w_up = {w3.weight..., ffn_up.weight} → (inter, d). w_down = {w2.weight..., ffn_down.weight} → (d, inter).
+  - epilogue-lambda: eb = host + epilogue_off. pre_mm_norm = {"pre_mm_projector_norm.weight", "mm_embeddings.pre_mm_projector_norm.weight", "v.post_ln.weight", "mm.norm.weight", "mm.input_norm.weight"} → load_f32_vec(d, 1.0f). patch_merge = {"patch_merger.merging_layer.weight", "mm_embeddings.patch_merger.merging_layer.weight", "mm.patch_merger.weight"} → (d, merge_in). adapter_in = {"vision_language_adapter.w_in.weight", "vision_language_projection.0.weight", "mm.0.weight", "mm.1.weight"} → (llm_d, d). adapter_out = {"vision_language_adapter.w_out.weight", "vision_language_projection.2.weight", "mm.2.weight"} → (llm_d, llm_d).
+- allow_resident → storage_.promote_resident(stream_). Иначе perf::state().note("vision_streaming", "nemochonk: Pixtral ViT running in host-streaming mode").
+
+### Анонимный неймспейс (часть 2)
+- k_vision_mlp_chunk_patches = 2048.
+
+### VisionEncoder::run_encode_pass(c, p, resized_rgb, resized_elems, out_dev, streamer)
+- d = cfg_.hidden; inter = cfg_.ffn_hidden; merge_in = spatial_merge²·d. stage_plan = layout_.stage().
+- stage_ws = c.alloc_ws(resident ? 0 : stage_plan.total_bytes). blas_ws = c.alloc_ws(k_blas_ws_bytes). x_dev/xn_dev = alloc<bf16>(n_patches, d). stage = StageBuffer{resident ? null : stage_ws.data, slot_stride_bytes, bytes}.
+- **prologue scope**: rgb_f32_dev = alloc<float>(target_h·target_w, 3). !measuring → H2D resized_rgb. pro = streamer->begin_prologue_and_layer0(storage_, stage, prologue_off, prologue_bytes, layers_off, layer_stride_bytes, num_layers, stream). kernels_nc::pixtral_patch_conv(rgb_f32_dev, pro.data(), xn_dev, target_h, target_w, patch_size, d, true, stream). kernels::norm::rms_norm(xn_dev, pro.data() + ln_pre_off, n_patches, d, norm_eps, x_dev, stream).
+- measure_layers = measuring ? min(1, num_layers) : num_layers. По l < measure_layers:
+  - layer = measuring ? Pin{} : streamer->acquire_layer(storage_, l, num_layers, stage, layers_off, layer_stride_bytes, stream). lb = layer.data().
+  - **attn scope**: use_fa = pixtral_vit_attn_fa_supported(heads, head_dim). seq_padded = use_fa ? pixtral_vit_attn_fa_seq_padded(n_patches) : n_patches. q_dev/k_dev/v_dev = alloc<bf16>(n_patches, d). use_fa → q_pad/k_pad/v_pad = alloc<bf16>(area(heads, seq_padded), head_dim). attn_out = alloc<bf16>(seq_padded, d). !measuring →
+    - rms_norm(x_dev, lb + ln1_w, n_patches, d, norm_eps, xn_dev).
+    - bf16_gemm(xn_dev, d, lb + wq, d, q_dev, d, false, n_patches, d, d, blas_ws, stream, prefill_gemm, sms). Аналогично wk → k_dev, wv → v_dev.
+    - pixtral_rope_2d_interleaved(q_dev, k_dev, grid_h, grid_w, heads, head_dim, rope_theta, stream).
+    - pixtral_vit_attn_fa_bf16(q_dev, k_dev, v_dev, attn_out, q_pad, k_pad, v_pad, n_patches, seq_padded, heads, head_dim, stream).
+    - bf16_gemm(attn_out, d, lb + wo, d, xn_dev, d, false, n_patches, d, d, ...). add_inplace(x_dev, xn_dev, n_patches·d, stream).
+  - **mlp scope**: mlp_chunk = min(n_patches, 2048). gate_dev/up_dev = alloc<bf16>(mlp_chunk, inter). !measuring →
+    - rms_norm(x_dev, lb + ln2_w, n_patches, d, norm_eps, xn_dev).
+    - По row += mlp_chunk: cur = min(mlp_chunk, n_patches − row). xn_row = xn_dev + row·d. bf16_gemm(xn_row, d, lb + w_gate, d, gate_dev, inter, false, cur, inter, d, ...). bf16_gemm(xn_row, d, lb + w_up, d, up_dev, inter, ...). swiglu_split(gate_dev, up_dev, gate_dev, cur·inter, stream). bf16_gemm(gate_dev, inter, lb + w_down, inter, xn_row, d, false, cur, d, inter, ...).
+    - add_inplace(x_dev, xn_dev, n_patches·d, stream).
+- **epilogue scope**: merged_dev = alloc<bf16>(merged_tokens, merge_in); pm_dev = alloc<bf16>(merged_tokens, d); ad1_dev = alloc<bf16>(merged_tokens, llm_hidden_). !measuring →
+  - ep = streamer->acquire_epilogue(storage_, stage, epilogue_off, epilogue_bytes, stream). ep_base = ep.data().
+  - rms_norm(x_dev, ep_base + pre_mm_norm_w, n_patches, d, norm_eps, xn_dev).
+  - pixtral_patch_merge_channel_major(xn_dev, merged_dev, grid_h, grid_w, d, spatial_merge, stream).
+  - bf16_gemm(merged_dev, merge_in, ep_base + patch_merge_w, merge_in, pm_dev, d, false, merged_tokens, d, merge_in, ...).
+  - bf16_gemm(pm_dev, d, ep_base + adapter_in_w, d, ad1_dev, llm_hidden_, false, merged_tokens, llm_hidden_, d, ...).
+  - gelu_tanh → kernels::norm::gelu_tanh(ad1_dev, merged_tokens·llm_hidden_, stream); иначе gelu_exact.
+  - bf16_gemm(ad1_dev, llm_hidden_, ep_base + adapter_out_w, llm_hidden_, out_dev, llm_hidden_, false, merged_tokens, llm_hidden_, llm_hidden_, ...).
+
+### VisionEncoder::measure_image / measure_grid / encode
+- **measure_image(height_px, width_px)** — grid = encode_grid(vision_grid_spec(cfg_), height_px, width_px, spatial_merge, patch_size). return measure_grid(grid).
+- **measure_grid(grid)** — output = embedding_bytes(grid.merged_tokens, llm_hidden_). m = Ctx::measure(). run_encode_pass(m, grid, null, 0, null, null). return {output, m.total_bytes()}.
+- **encode(rgb, height_px, width_px, q8_ws)** — CHECK rgb != null "null image". grid = encode_grid(...). memory = measure_grid(grid). resized = image::resize_bicubic_opencv(span(rgb, height·width·3), height_px, width_px, grid.target_h, grid.target_w). out = DeviceBuffer(memory.output_bytes). work = DeviceBuffer(memory.temporary_bytes). c = Ctx::over(work.data, work.bytes, stream_, {}, q8_ws). run_encode_pass(c, grid, resized.data(), resized.size(), out.data(), &streamer_). cuda::sync_setup(stream_). return {move(out), grid.merged_h, grid.merged_w, grid.total_tokens}.
+

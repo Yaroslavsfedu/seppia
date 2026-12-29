@@ -570,9 +570,9 @@
 - [x] src/models/nemochonk/spec.cpp
 - [x] src/models/nemochonk/state.cpp
 - [x] src/models/nemochonk/state.h
-- [ ] src/models/nemochonk/vision.cpp
-- [ ] src/models/nemochonk/vision.h
-- [ ] src/models/nemochonk/vision_layout.h
+- [x] src/models/nemochonk/vision.cpp
+- [x] src/models/nemochonk/vision.h
+- [x] src/models/nemochonk/vision_layout.h
 - [ ] src/models/qwen35/adapters.cpp
 - [ ] src/models/qwen35/adapters.h
 - [ ] src/models/qwen35/arch.h
