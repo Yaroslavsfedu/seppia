@@ -134,8 +134,8 @@
 - [x] src/engine/loop_decode.cpp
 - [x] src/engine/loop.h
 - [x] src/engine/loop_tier.cpp
-- [ ] src/engine/memory_map.cpp
-- [ ] src/engine/memory_map.h
+- [x] src/engine/memory_map.cpp
+- [x] src/engine/memory_map.h
 - [ ] src/engine/options.cpp
 - [ ] src/engine/options.h
 - [ ] src/engine/plan.cpp

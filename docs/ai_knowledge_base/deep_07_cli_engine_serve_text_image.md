@@ -1889,3 +1889,38 @@ Tier-операции Loop: парковка KV-веток в tier-сторед�
 - **drain_bg_park() noexcept** — !joinable → return. unique_lock; bg_park_idle_cv_.wait(stopping || (queue.empty() && !busy)).
 - **stop_bg_park() noexcept** — cancel_bg_park(); joinable → join.
 - **bg_park_main() noexcept** — Цикл: Под unique_lock: bg_park_cv_.wait(stopping || !queue.empty()). stopping → queue.clear(); queued = 0; idle_cv.notify_all; return. queue.empty() → idle_cv.notify_all; continue. job = move(front); pop_front; job_bytes = blob.size(); queued −= job_bytes; inflight += job_bytes; bg_park_active_entry_ = job.entry; busy = true. try { store_ → id = store_->park_bytes(job.entry, job.blob, job.protected_id); drain_store_evictions(); id && *id != 0 → attach_tier_entry(tokens, digests, tenant, *id, tier_level_for_store, submit_generation) } catch std::exception → note "tier_bg_park_failed" (what); catch (...) → note "tier_bg_park_failed" ("background KV tier park threw an unknown exception"). job.blob = {}. Под lock: inflight −= inflight_bytes; busy = false; active_entry = {}; stopping → queue.clear(); queued = 0; idle notify; return. queue.empty() → idle notify.
+
+## src/engine/memory_map.cpp (142 строки)
+
+Сборка карты памяти (tier-бюджеты + сегменты + резидентность слоёв) для live-статистики/serve. Неймспейс seppia::engine. Зависит от engine/memory_map.h, algorithm, string.
+
+### Анонимный неймспейс
+- **non_neg(v)** — uint64(max(0, v)) (защита отрицательных счётчиков слоёв/слотов).
+- **append_tiers(map, in, stats, card)** — vram_cap = in.plan ? plan->vram_budget_bytes.value_or(0) : 0; vram_floor = card ? card->vram_floor_bytes : 0. Push три MemoryTierBudget:
+  1. {tier = vram, label = "GPU <device_index>" + (gpu_name.empty() ? "" : " · " + gpu_name), total = stats.vram_total_bytes, used = stats.vram_used_bytes, budget_cap = vram_cap, floor = vram_floor, pinned = 0}.
+  2. {tier = pinned_ram, label = "Host RAM", total = in.host_total_bytes, used = in.host_used_bytes, budget_cap = in.host_pin_cap_bytes, floor = 0, pinned = in.host_pinned_bytes}.
+  3. Если stats.parking.disk && (budget_bytes > 0 || used_bytes > 0): {tier = disk, label = "NVMe L3", total = disk->budget_bytes, used = disk->used_bytes, budget_cap = disk->budget_bytes, floor = 0, pinned = 0}.
+- **append_segments(map, in, stats, card)** — лямбда add_seg(tier, kind, owner, label, used, reserved, slots_used, slots_max) → map.segments.push_back(MemorySegment{...}).
+  - card != null: static_weights_bytes > 0 → сегмент {vram, "weights", "core.weights", "Dense + Attention Weights", used = reserved = static_weights_bytes, slots_used = non_neg(resident_layers), slots_max = non_neg(total_layers)}. expert_vram_bytes > 0 || moe_cache_max_slots > 0 → {vram, "moe_cache", "moe.cache", "MoE Hot Expert Cache", used = reserved = expert_vram_bytes, slots = non_neg(moe_cache_live_slots)/non_neg(moe_cache_max_slots)}. scratch_and_graph_bytes > 0 → {vram, "scratch", "cuda.arena", "Scratch Arenas & Graphs", used = reserved = scratch_and_graph_bytes, slots_used = non_neg(batch_size_current), slots_max = max(1, batch_size_max)}.
+  - kv_committed = kv_vmm_committed_bytes > 0 ? kv_vmm_committed_bytes : kv_bytes; kv_reserved = max(kv_committed, kv_vmm_reserved_bytes). kv_committed > 0 || kv_reserved > 0 → {vram, "kv", "kv.vmm", "KV Cache L1 (" + kv::name_of(kv_format) + ")", used = kv_committed, reserved = kv_reserved, slots = non_neg(kv_mapped_pages)/non_neg(kv_reserved_pages)}.
+  - drafter_workspace_bytes > 0 → {vram, "drafter", "draft." + draft::name_of(drafter), label = drafter_label.empty() ? "Speculative Drafter" : drafter_label, used = reserved = workspace, slots 0/0}.
+  - plan_ram_experts = in.plan ? plan->expert_ram_bytes : 0. host_moe_bytes = plan_ram_experts > 0 ? max(plan_ram_experts, spill.off_gpu_expert_bytes) : spill.off_gpu_expert_bytes. > 0 → {pinned_ram, "moe_spill", "moe.spill", "Spilled MoE Experts", used = reserved = host_moe_bytes, slots = non_neg(spilled_layers)/non_neg(total_layers)}.
+  - parking.host && (used > 0 || budget > 0) → {pinned_ram, "kv", "tier.l2", "Parked KV L2 (Host)", used = used_bytes, reserved = max(used_bytes, budget_bytes), slots_used = non_neg(host->slots_used), slots_max = 0}.
+  - in.plan && plan->ple_host_ram_bytes > 0 → {pinned_ram, "ple", "io.stage", "PLE + Pinned Staging", used = reserved = ple_host_ram_bytes, 0/0}.
+  - parking.disk && (used > 0 || budget > 0) → {disk, "kv", "tier.l3", "Parked KV L3 (NVMe)", used = used_bytes, reserved = max(used_bytes, budget_bytes), slots_used = non_neg(disk->slots_used), 0}.
+
+### MemoryMap build_memory_map(const MemoryMapInput& in)
+- map{}; in.stats == null → return пустую карту.
+- card = (in.plan && !plan->cards.empty()) ? &plan->cards.front() : null.
+- append_tiers(map, in, *stats, card); append_segments(map, in, *stats, card).
+- map.layers.assign(in.layer_residency.begin(), in.layer_residency.end()). return map.
+
+## src/engine/memory_map.h (24 строки)
+
+`#pragma once`. Зависит от mem/layout.h, seppia/engine.h, cstdint, span. Неймспейс seppia::engine.
+
+### struct MemoryMapInput
+- {const LiveStats* stats = null; const gpu::MemoryPlan* plan = null; int device_index = 0; uint64_t host_total_bytes = 0; host_used_bytes = 0; host_pin_cap_bytes = 0; host_pinned_bytes = 0; std::span<const LayerResidency> layer_residency{}}.
+
+### Функция
+- **MemoryMap build_memory_map(const MemoryMapInput& in)** — строит MemoryMap (tiers/segments/layers, определения в seppia/engine.h) из живого LiveStats + опционального MemoryPlan.
