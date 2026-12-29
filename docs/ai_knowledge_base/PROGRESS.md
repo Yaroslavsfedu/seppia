@@ -363,7 +363,7 @@
 - [x] src/models/common/dflash2/kernels/attn.cu
 - [x] src/models/common/dflash2/kernels/device.cuh
 - [x] src/models/common/dflash2/kernels/gemv.cu
-- [ ] src/models/common/dflash2/kernels.h
+- [x] src/models/common/dflash2/kernels.h
 - [ ] src/models/common/dflash2/kernels/q4_topk.cu
 - [ ] src/models/common/dflash2/kernels/select_common.cuh
 - [ ] src/models/common/dflash2/kernels/select_tree.cu

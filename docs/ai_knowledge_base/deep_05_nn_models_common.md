@@ -696,3 +696,30 @@ int4 GEMV/GEMV-SwiGLU ядра DFlash2 + params-ядра. `seppia::dflash2::kern
 - **`int4_gemv_swiglu_bf16(x, m, w, out, facts, paths, stream)`** — аналогично, dispatch_int4_swiglu.
 - **`override_draft_tokens(params_dev, host_tokens, count, stream)`** — CHECK count ∈ [0, k_max_block_size]; DraftTokenPack по значению; kernel<<<1, 32>>>.
 
+## src/models/common/dflash2/kernels.h (156 строк)
+
+Объявления CUDA-ядер DFlash2. `seppia::dflash2::kernels`. Зависит от kernels/head/topk_lm_head.h, dflash2_config.h, seppia/gpu_facts.h. Forward: DeviceParams, BatchCommitRings, BatchDeviceParams.
+
+- using-реэкспорт из kernels/head: prewarm_topk_attributes, q6k_lm_head_topk, supports_q6k_lm_head_topk, topk_candidates, topk_merge.
+- **`set_params(params_dev, anchor_token, anchor_dev, mask_token_id, block_size, prefix_len, temperature, stream, top_k = 0, top_p = 1, seed = 0, tree_temp = 0, tree_depth_decay = 0.95, tree_max_width = 4, suffix_hint = {}, rope_pos_offset = 0, vocab_size = 0, tree_target_nodes = 0, tree_evict_nodes = 0)`**.
+- **`set_commit_pos(params_dev, commit_start_pos, stream)`**.
+- **`set_advance_params(...)`** — тот же профиль + commit_start_pos обязателен (пишет его).
+- **`supports_int4_gemv(w, m)` / `supports_int4_gemv_swiglu(w, m)`** — noexcept-предикаты.
+- **`quantize_int4_g128/g32(w_bf16, rows, cols, out_qwords, out_scales_f16, stream)`**.
+- **`int4_gemv_bf16(x, m, w, out, add_to_out, facts, paths, stream)`**; **`int4_gemv_swiglu_bf16(x, m, w, out, facts, paths, stream)`**.
+- **`supports_compact_q4_head(w)` / `supports_q4_lm_head_topk(w, m, top_k)`** — noexcept.
+- **`repack_to_q4_tiles(w, max_rows, dst_q4_tiles, stream)`**.
+- **`q4_lm_head_topk(x, m, k, q4_tiles, prefix_vocab, hot_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, facts, paths, stream)`**.
+- **`grouped_conv_add_norm(x, delta, base, norm_w, residual, h_out, tokens, hidden, block_size, taps, group_size, delta_row_stride, delta_side_offset, rms_norm_eps, stream)`**.
+- **`fused_qkv_norm_rope(qkv, q_norm_w, k_norm_w, q, k, v, block_size, q_heads, kv_heads, head_dim, rms_norm_eps, rope_theta, prefix_lens_dev, prefix_len, stream, num_slots = 1, rope_offset_dev = null, apply_rope = true)`**.
+- **`fused_kv_norm_rope_store(kv, k_norm_w, k_ring, v_ring, tokens, kv_heads, head_dim, rms_norm_eps, rope_theta, start_pos_dev, start_pos, ring_slots, stream, apply_rope = true)`**.
+- **`fused_kv_norm_rope_store_dev(kv, k_norm_w, rings_dev, total_rows, kv_heads, head_dim, rms_norm_eps, rope_theta, ring_slots, stream, apply_rope = true)`**.
+- **`gather_pred_rows_bf16(h, out, num_slots, block_size, hidden, shift_label, stream)`**.
+- **`override_draft_tokens(params_dev, host_tokens, count, stream)`**.
+- **`grouped_conv(x, delta, base, out, tokens, hidden, block_size, taps, group_size, delta_row_stride, delta_side_offset, add_to_out, stream)`**.
+- **`block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim, num_slots = 1) → size_t`** (noexcept).
+- **`block_attention` ×2** — solo (k_ring/v_ring, prefix_len_dev/prefix_len, split_scratch) и batched (k_rings_dev/v_rings_dev, prefix_lens_dev, num_slots).
+- **`selector_walk` ×2** — solo (anchor_dev/anchor_token, temperature_dev/temperature, conf_threshold, draft_tokens/count/confidences out, top_k_dev/top_p_dev/seed_dev, sparse_ids/probs out, step_cost_ratio, c0_ratio) и batched (BatchDeviceParams, num_slots, draft_slots_per_req).
+- **`selector_tree(cand_ids, unary_logits, h_sel, pred_codebook, succ_codebook, params_dev, pred_slots, top_k, rank, post_softcap, stream, max_nodes_tier = 16)`**.
+- **`selector_tree_slots(..., BatchDeviceParams, num_slots, pred_slots_per_req, ..., max_nodes_tier = 16)`**.
+
