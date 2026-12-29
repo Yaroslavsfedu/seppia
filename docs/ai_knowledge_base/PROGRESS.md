@@ -121,7 +121,7 @@
 - [x] src/cuda/vmm.h
 - [x] src/engine/grammar_async.cpp
 - [x] src/engine/grammar_async.h
-- [ ] src/engine/kv_hash.cpp
+- [x] src/engine/kv_hash.cpp
 - [ ] src/engine/kv_pool.cpp
 - [ ] src/engine/kv_pool.h
 - [ ] src/engine/kv_pool_tier.cpp

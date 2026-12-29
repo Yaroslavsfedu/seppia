@@ -1039,3 +1039,24 @@ smoke700 = ESC[38;2;57;52;49m; smoke600 = 89;84;80; smoke500 = 132;127;122; smok
 - prefetch(slot_id, request_id, seq_tokens, shared_ptr<TokenConstraint>, word_count, stride_words); acquire(slot_id, request_id, seq_tokens, TokenConstraint*, word_count, stride_words) → GrammarBitmaskView; cancel_slot(slot_id) noexcept; cancel_all() noexcept; shutdown() noexcept; max_slots() noexcept; worker_count() noexcept.
 - Приватно: **SlotJobState : uint8** — {idle = 0, queued, running, ready}. **SlotBuf** — {words (vector<uint32>), request_id (u64), seq_tokens (int, −1), constraint_ptr (const TokenConstraint*), word_count, stride_words, has_mask, is_valid (bool), error (exception_ptr)}. **SlotEntry** — {banks (array<SlotBuf, 2>), front_bank (u8), state, generation (u64), job_request_id, job_seq_tokens, job_constraint (shared_ptr), job_word_count, job_stride_words, job_bank (u8, = 1)}. **QueueItem** — {slot_id (i32, −1), generation (u64)}. worker_main() noexcept.
 - Поля: max_slots_ (int); mu_ (mutable mutex); work_cv_, done_cv_; is_stopping_ (bool); slots_ (vector<SlotEntry>); queue_ (deque<QueueItem>); workers_ (vector<thread>).
+
+## src/engine/kv_hash.cpp (259 строк)
+
+SHA-256 и хеши KV-страниц/изображений для KV-пула. Неймспейс seppia. Зависит от engine/kv_pool.h, core/math.h.
+
+### Анонимный неймспейс
+- **k_sha256_round** — array<uint32, 64> раундовых констант SHA-256 (0x428a2f98 ... 0xc67178f2).
+- **rotr32(v, bits)** — (v >> bits) | (v << (32 − bits)).
+- **class Sha256** — потоковый SHA-256:
+  - **update(data, len_bytes)** — total_bytes_ += len. buf_len_ > 0 → take = min(len, 64 − buf_len_); memcpy в buf_; buf_len_ += take; buf_len_ == 64 → compress + buf_len_ = 0. Пока off + 64 ≤ len → compress(data + off), off += 64. Хвост → buf_.
+  - **update_u32_le(v)** — 4 байта LE → update. **update_u64_le(v)** — два u32 LE (младшее слово первым).
+  - **finish() → array<u64, 4>** — bit_len = total_bytes·8; pad 0x80; buf_len_ > 56 → 64 − buf_len_ нулей; иначе 56 − buf_len_ нулей; 8 байт длины big-endian; state → 4×u64 big-endian (state[2i] << 32 | state[2i+1]).
+  - **compress(block[64])** — w[0..16) из block big-endian; w[16..64): s0 = rotr(w[i−15], 7) ^ rotr(w[i−15], 18) ^ (w[i−15] >> 3); s1 = rotr(w[i−2], 17) ^ rotr(w[i−2], 19) ^ (w[i−2] >> 10); w[i] = w[i−16] + s0 + w[i−7] + s1. Инициализация a..h = state_. 64 раунда: s1 = Σ rotr(e, 6/11/25); ch = (e & f) ^ (~e & g); temp1 = h + s1 + ch + k[i] + w[i]; s0 = Σ rotr(a, 2/13/22); maj = (a&b)^(a&c)^(b&c); temp2 = s0 + maj; сдвиг h=g, g=f, f=e, e=d+temp1, d=c, c=b, b=a, a=temp1+temp2. state_[i] += a..h.
+  - state_ = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19}; buf_[64]; buf_len_; total_bytes_.
+
+### Публичные функции
+- **sha256_bytes(data) → array<u64, 4>** — Sha256; data не пуст → update; finish.
+- **compute_image_rgb_digest(width_px, height_px, rgb, grid) → array<u64, 4>** — d = grid.dims(height, width); update_u32_le: width, height, d.rows, d.cols, grid.tile_px, row_extra_tokens, image_extra_tokens, max_side_px, resize_policy; rgb не пуст → update(rgb); finish.
+- **compute_image_digests(images, grid) → vector<tier::ImageDigest>** — grid.tile_px ≤ 0 → invalid_argument "tile_px must be > 0". По img: !rgb || height ≤ 0 || width ≤ 0 || token_pos < 0 → "invalid PromptImage metadata"; rgb.size() != height·width·3 → "RGB buffer size mismatch". digest = (cached_digest.valid && cached_digest.grid == grid) ? cached.sha256 : compute_image_rgb_digest(...). push {token_pos, d.tokens, digest}.
+- **compute_page_image_digest(page_start_token, page_tokens, images, has_image_out) noexcept → array<u64, 4>** — has_image_out = false; images пусты || page_tokens ≤ 0 → {}. page_end = start + tokens. По img: token_count ≤ 0 → skip; img_end = start_token + token_count; пересечение [start_token, img_end) с [page_start, page_end) → первый: update_u32_le(page_start_token), update_u32_le(page_tokens); затем update_u32_le(img.start_token), update_u32_le(img.token_count), по word: update_u64_le. Не найден → {}. Иначе has_image_out = true; finish.
+- **kv_page_chain_hash(parent_hash, tenant_ns, has_image, image_digest, tokens) noexcept → uint64** — h = splitmix64(parent_hash ^ tenant_ns). has_image → h = splitmix64(h ^ 0xd1b54a32d192ed03); по word: h = splitmix64(h ^ word). По токенам парами: lo = u32(tokens[i]), hi = u32(tokens[i+1]); h = splitmix64(h ^ (lo | (hi << 32))). Нечётный остаток → h = splitmix64(h ^ u32(tokens[i])).
