@@ -449,8 +449,8 @@
 - [x] src/models/common/step_graph.h
 - [x] src/models/common/vision.h
 - [x] src/models/common/vision/host.cpp
-- [ ] src/models/common/vision/kernels/device.cuh
-- [ ] src/models/common/vision/kernels.h
+- [x] src/models/common/vision/kernels/device.cuh
+- [x] src/models/common/vision/kernels.h
 - [ ] src/models/common/vision/kernels/vit_merger.cu
 - [ ] src/models/common/vision/layout.h
 - [ ] src/models/common/vision/probe.cpp
