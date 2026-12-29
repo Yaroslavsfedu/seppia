@@ -634,8 +634,8 @@
 - [x] src/nn/mlp.h
 - [x] src/nn/moe.cpp
 - [x] src/nn/moe.h
-- [ ] src/nn/norm.cpp
-- [ ] src/nn/norm.h
+- [x] src/nn/norm.cpp
+- [x] src/nn/norm.h
 - [x] src/nn/tensor.h
 - [ ] src/serve/admin.cpp
 - [ ] src/serve/admin.h

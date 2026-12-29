@@ -353,3 +353,20 @@ MoE-примитив. `seppia::nn`. Зависит от kernels/{blas, moe/cache
 - **`prefill_routed(...)`** — shape-проверки (invalid_argument); gate_up↔act; x.empty → return; !measuring && logits null && router_w null → invalid_argument; run_prefill_routed_impl(combine_out = {}).
 - **`prefill(...)`** — shape-проверки; use_cache; nvfp4_bf16tc_eligible = !lora_up && !lora_down && top_idx_out null && tokens ≤ k_nvfp4_max_decode_m && supports; use_nvfp4_bf16tc = !use_cache && eligible; eligible → путь: idx/wts/act/out_f32/counts alloc; logits (router_proj); wb.scratch = nvfp4_down_slots_scratch_bytes; bind_scratch success → topk + up_nvfp4_bf16tc + down_nvfp4_bf16tc + f32_to_bf16(out) + perf moe_mma.hit(true) + return; иначе общий путь: wts + down_buf (tokens·top_k × hidden) + run_prefill_routed_impl(combine_out = out).
 
+## src/nn/norm.h (76 строк)
+
+Нормализационные примитивы. `seppia::nn`. Зависит от nn/{ctx,tensor}.h, seppia/types.h.
+
+- **`RmsNorm<ActT, WeightT = ActT>`** (static_assert: ActT ∈ {Bf16, F16}; WeightT ∈ {ActT, float}; trivially copyable) — {const WeightT* weight; float eps = 1e-6f}; operator()(Ctx, x) → Tensor<ActT>; forward(c, x, out).
+- **`RmsNormRef`** (trivially copyable) — {enum WeightKind : uint8_t {none = 0, bf16 = 1, f32 = 2}; kind; const void* weight; float eps}; constexpr-конструкторы из RmsNorm<Bf16> и RmsNorm<Bf16, float>; active() = kind != none; apply(c, x, out) — диспатч по kind.
+- **`LayerNorm<ActT, WeightT>`** (static_assert ActT/WeightT ∈ {Bf16, F16, float}; trivially copyable для (float, Bf16)) — {const WeightT* weight; const WeightT* bias; float eps = 1e-6f}; operator(); forward.
+- **`add_inplace(c, dst, src)`** — in-place сложение Bf16.
+
+## src/nn/norm.cpp (63 строки)
+
+- **`to_dev_ptr<T>(p)`** — Bf16/const Bf16 → as_bf16; F16/const F16 → as_f16; иначе как есть.
+- **`RmsNorm<ActT, WeightT>::forward`** — shape mismatch → invalid_argument; x.empty() || measuring → return; kernels::norm::rms_norm(to_dev_ptr(x), to_dev_ptr(weight), rows, cols, eps, to_dev_ptr(out), stream).
+- **`LayerNorm<ActT, WeightT>::forward`** — аналогично kernels::norm::layer_norm (+ bias).
+- Явные инстанциации: RmsNorm<Bf16,Bf16>, <Bf16,float>, <F16,F16>, <F16,float>; LayerNorm<Bf16,Bf16>, <Bf16,float>, <F16,F16>, <float,Bf16>, <float,float>.
+- **`add_inplace`** — shape-проверка; kernels::norm::add_inplace(as_bf16(dst), as_bf16(src), numel, stream).
+
