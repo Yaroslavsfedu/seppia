@@ -3134,3 +3134,81 @@ Pixtral/ViT vision-ядра Nemochonk. `seppia::models::nemochonk::kernels_nc`. 
 - **pixtral_patch_merge_channel_major** — grid_h/grid_w/hidden ≤ 0 → return. CHECK(указатели && merge_size > 0 && grid_h % merge_size == 0 && grid_w % merge_size == 0). total = mh·mw·hidden·merge_size²; grid = ceil(total/256); block 256.
 - **pixtral_scatter_image_tokens** — img_tok_count ≤ 0 → return. CHECK(указатели && dst_offset_rows ≥ 0 && img_tok_start ≥ 0 && grid_h > 0 && grid_w > 0 && hidden > 0). total = img_tok_count·hidden; grid = ceil(total/256); block 256.
 
+## src/models/nemochonk/kernels/wide_residual.cu (1035 строк)
+
+Ядра wide-residual streams Nemochonk (3-слотовый residual с mix/write/read/RMSNorm) + NVFP4-квантование + compaction taps/QSA. `seppia::models::nemochonk::kernels_nc`. Зависит от kernels.h, core/check.h, cuda/{check,buffer}.h, kernels/attn/gqa_qsa.h, kernels/common/{dispatch,l2,mma,nvfp4_quant,pdl,q8_quant}.cuh, seppia/kv.h.
+
+### Константы (анонимный неймспейс)
+- k_wr_nt = 256; k_wr_nw = 8; k_wr_c4_nt = 192; k_wr_c4_nw = 6; k_wr_c4_dim = 3072; k_wr_c4_n_vec = 768; k_wr_c4_max_tokens = 8; k_wr_fused_max_dim = 6144. static_assert'ы: k_wr_c4_nw·32 == k_wr_c4_nt; k_wr_c4_nt·4 == k_wr_c4_n_vec.
+
+### Device-хелперы
+- **bf16x4_to_f4(uint2 v)** — lo/hi bf16x2 → float2 → float4.
+- **f4_to_bf16x4(float4 v)** — обратное: __float22bfloat162_rn по парам → uint2.
+- **wr_warp_sum(x)** — shfl_xor 16..1.
+- **emit_norm_from_smem<EmitQ8, NeedsSum>(s_mix, norm_w, out_row, q8_qs, q8_ds, tok, dim, inv_rms, warp, lane)** — nblocks = dim >> 5; по blk = warp, += k_wr_nw: c = blk·32 + lane; w = ld_ro_weight_f32(norm_w + c); bf = bf16_rn(s_mix[c]·inv_rms·w); out_row[c] = bf. EmitQ8 → qv = f32(bf); gblk = tok·nblocks + blk; kernels::q8::quantize_f32_warp32<NeedsSum>(qv, q8_qs + gblk·8, d, &s, lane); lane == 0 → q8_ds[gblk] = {d, s}.
+- **f32_to_e2m1_nib_sw(x)** — sign = x < 0 ? 8 : 0; mag по порогам |x| ≥ 5 → 7, 3.5 → 6, 2.5 → 5, 1.75 → 4, 1.25 → 3, 0.75 → 2, 0.25 → 1; return sign | mag.
+- **quant_bf16x8_e2m1(uint4 v, inv_q)** — unpack_bf16x8 → f[8]; по i: val = isfinite ? f[i]·inv_q : 0; out |= nib << (4i).
+
+### Ядро wide_res_init_kernel
+launch_bounds(256, 4). (emb uint2*, streams float4*, n_vec). tok = blockIdx.x; v = blockIdx.y·256 + tid; v ≥ n_vec → return. x = bf16x4_to_f4(pdl_load_gpu_relaxed_u2(emb + tok·n_vec + v)). base = tok·3·n_vec. streams[base + v] = streams[base + n_vec + v] = streams[base + 2·n_vec + v] = x (инициализация всех трёх слотов одним embedding-ом).
+
+### Ядро wide_res_fused_kernel
+`template <bool HasWrite, bool DualOut, bool EmitQ8, bool NeedsSum, bool HasTap>`, launch_bounds(256, 2). Аргументы: (streams float4*, mix_w3, write_w3, update uint2*, extra_update uint2*, steer_f32 float4*, read0_w3, norm0_w, out0 bf16, q8_qs int32*, q8_ds float2*, read1_w3, norm1_w, out1 bf16, tap_out uint2*, tap_stride_vec, dim, inv_dim, eps, zero_opaque). extern shared s_mix; shared s_w[2][8].
+- tok = blockIdx.x; n_vec = dim >> 2. r00/r01/r02 = ld_ro_weight_f32(read0_w3 + 0/1/2); DualOut → r10/r11/r12 из read1_w3. HasWrite → m0..m2 (mix_w3), w0..w2 (write_w3).
+- kernels::pdl_wait_fenced(zero_opaque). base = tok·3·n_vec; s0/s1/s2 = streams + base/+n_vec/+2·n_vec. smix0 = s_mix; DualOut → smix1 = s_mix + dim.
+- По v = tid, += 256 < n_vec: h0/h1/h2 = pdl_load_gpu_relaxed_f32x4(s0/s1/s2 + v). HasWrite → u = bf16x4_to_f4(update[tok·n_vec + v]); extra_update → u += e; steer_f32 → u += sv. h_i = fmaf(m_i, h_i, w_i·u) (компонентно); запись s0/s1/s2[v].
+- a0 = fmaf-цепочка (r00·h0 + r01·h1 + r02·h2) по x/y/z/w. HasTap → tap_out[tok·tap_stride_vec + v] = f4_to_bf16x4(a0). smix0[v·4..] = a0 (float4 store). ss0 += Σa0². DualOut → a1 по r1*, smix1, ss1.
+- ss0 = wr_warp_sum; lane 0 → s_w[0][warp]. DualOut → ss1 аналогично. __syncthreads.
+- warp == 0: tot0 = Σ s_w[0][lane < 8]; lane 0 → s_w[0][0] = rsqrtf(fmaf(tot0, inv_dim, eps)). DualOut → warp == 1 аналогично. __syncthreads.
+- emit_norm_from_smem<EmitQ8, NeedsSum>(smix0, norm0_w, out0 + tok·dim, q8_qs, q8_ds, tok, dim, inv_rms0, warp, lane). DualOut → emit_norm_from_smem<false, false>(smix1, norm1_w, out1 + tok·dim, …). pdl_trigger.
+
+### Ядро wide_res_fused_c4_kernel (cluster)
+`template <bool HasWrite, bool DualOut>`, launch_bounds(192, 2). Только #if __CUDA_ARCH__ >= 900, иначе __trap(). Аргументы: (streams, mix_w3, write_w3, update, extra_update, steer_f32, read0_w3, norm0_w float4*, out0 uint2*, read1_w3, norm1_w float4*, out1 uint2*, inv_dim, eps, zero_opaque). Shared s_w[2][6], s_part[2]. cta = %cluster_ctaid.x; tok = blockIdx.y; v = cta·192 + tid (dim == 3072 фиксирован: 4 CTA × 192 тредов × 4 = 3072).
+- r00..r02; nw0 = ld_ro_weight_f32x4(norm0_w + v); DualOut → r10..r12, nw1. HasWrite → m0..m2, w0..w2, sv (steer).
+- pdl_wait_fenced. base = tok·3·768; s0/s1/s2. h0/h1/h2 = pdl_load_f32x4. HasWrite → u (+extra/steer), h_i = fmaf(m_i, h_i, w_i·u), запись.
+- a0 = r0-комбинация; ss0 = Σa0²; warp_sum; lane 0 → s_w[0][warp]. DualOut → a1/ss1 → s_w[1][warp]. __syncthreads.
+- warp 0: cta_ss0 = warp_sum(s_w[0][lane < 6]); lane 0 → s_part[0] = cta_ss0. DualOut → warp 1 → s_part[1]. __syncthreads.
+- barrier.cluster.arrive.release.aligned + barrier.cluster.wait.acquire.aligned (PTX).
+- warp 0: lane < 4 → mapa.shared::cluster.u32 + ld.shared::cluster.f32 (чужой s_part[0] по rank lane); val0 = warp_sum; lane 0 → s_w[0][0] = rsqrtf(fmaf(val0, inv_dim, eps)). DualOut → warp 1 аналогично для s_part[1]. __syncthreads.
+- Второй cluster barrier (запрет раннего выхода CTA, пока рантаймы читают s_part по DSMEM).
+- out0_row[v] = f4_to_bf16x4(a0·inv_rms0·nw0); DualOut → out1_row[v] аналогично. pdl_trigger.
+
+### Ядро wide_res_read_norm_2pass_kernel
+launch_bounds(256, 2). (streams, read_w3, norm_w float4*, out uint2*, n_vec, inv_dim, eps). Shared s_w[8]. pdl_wait. tok = blockIdx.x. r0/r1/r2. base = tok·3·n_vec.
+- Проход 1: по v = tid, += 256: ax/ay/az/aw = r-комбинация h0/h1/h2; ss += Σ. ss = warp_sum → s_w[warp]. __syncthreads. warp 0: tot = warp_sum(s_w[lane < 8]); lane 0 → s_w[0] = rsqrtf(fmaf(tot, inv_dim, eps)). __syncthreads. inv_rms = s_w[0].
+- Проход 2: по v: та же r-комбинация + w = ld_ro_weight_f32x4(norm_w + v); out_row[v] = f4_to_bf16x4((ax·inv_rms·w.x, …)). pdl_trigger.
+
+### Ядро wide_res_write_mix_kernel
+launch_bounds(256, 4). (streams, mix_w3, write_w3, update, extra_update, steer_f32, n_vec). pdl_wait. tok = blockIdx.x; v = blockIdx.y·256 + tid; v ≥ n_vec → return. u = bf16x4_to_f4(update[tok·n_vec + v]) (+extra, +steer). m0..m2/w0..w2. s0/s1/s2. h0/h1/h2 = pdl_load. Запись fmaf(m_i, h_i, w_i·u) покомпонентно. pdl_trigger.
+
+### Ядро concat_bf16_rows_kernel
+launch_bounds(256, 4). (a uint2*, b uint2*, dst uint2*, n_vec). row = blockIdx.x; v = blockIdx.y·256 + tid; v ≥ n_vec → return. src_off = row·n_vec + v; dst_row = row·2·n_vec. dst[dst_row + v] = a[src_off]; dst[dst_row + n_vec + v] = b[src_off].
+
+### Ядро wide_res_read_bf16_kernel
+launch_bounds(256). (streams, read_w3, tap_out uint2*, tap_stride_vec, n_vec). pdl_wait. tok = blockIdx.x. r0/r1/r2. base = tok·3·n_vec. По v = tid, += 256: a = r-комбинация; dst = tap_out + tok·tap_stride_vec; dst[v] = f4_to_bf16x4(a). pdl_trigger.
+
+### Ядро compact_taps_rows_bf16_kernel
+launch_bounds(256). (src_taps uint2*, dst_taps uint2*, commit_dev, row_vec). step = blockIdx.x; count = commit_dev->count; step ≥ count → return. src_row = commit_dev->path[step]. По v = tid, += 256 < row_vec: d[v] = s[v].
+
+### compact_qsa_idx_pool
+- **CompactQsaPoolsArg** — {uint8_t* pools[kv::k_max_full_visits]}. static_assert(kernels::attn::k_kv_page_tokens == 16).
+- **compact_qsa_idx_pool_kernel** (128 threads) — (pools_arg, pos0, head_dim, block_table, max_pages, commit_dev). layer = blockIdx.x; tid; count = commit_dev->count; tid ≥ head_dim || count ≤ 1 → return. pool = pools_arg.pools[layer] (через unroll-цикл с присваиванием, чтобы избежать индексации); null → return. phys_pos(logical): logical < 0 → −1; block_table == null || max_pages ≤ 0 → logical; lpage = logical >> 4; off = logical & 15; lpage вне [0, max_pages) → −1; pp = block_table[lpage]; pp < 0 → −1; иначе pp·16 + off. По step = 1, < count: src_node = path[step]; src_node == step → continue; src_p/dst_p = phys_pos(pos0 + src_node / pos0 + step); любой < 0 → continue; pool[dst_p·head_dim + tid] = pool[src_p·head_dim + tid]. (Компакция QSA idx-пула под tree-commit: перенос строк принятых узлов на их слоты в path.)
+
+### NVFP4-квантование
+- **bf16_global_amax_kernel** (256) — (src8 uint4*, n_vec8, amax_bits u32*). Shared sm[8]. Grid-stride: local = max(local, nvfp4::bf16x8_finite_amax(src8[idx])). warp_reduce_max; lane 0 → sm[warp]. __syncthreads. tid < 32: best = tid < 8 ? sm[tid] : 0; warp_reduce_max; tid == 0 → atomicMax(amax_bits, float_as_uint(best)).
+- **pack_bf16_to_nvfp4_kernel** (256) — (src8, n_blk16, global_scale, inv_global_scale, out_codes uint2*, out_scales u8*). idx = blockIdx.x·256 + tid; idx ≥ n_blk16 → return. v0/v1 = src8[2·idx]/[2·idx + 1]. blk_amax = max(amax(v0), amax(v1)). raw_sc = blk_amax·inv_global_scale·(1/k_e2m1_max). sc = nvfp4::f32_to_ue4m3_rn(raw_sc). denom = fp8x::e4m3_pos_to_f32(sc)·global_scale. raw_inv_q = sc > 0 && denom > 0 ? __frcp_rn(denom) : 0; inv_q = isfinite ? raw_inv_q : 0. out_codes[idx] = {quant_bf16x8_e2m1(v0, inv_q), quant_bf16x8_e2m1(v1, inv_q)}; out_scales[idx] = sc. (Блочное NVFP4: 16 bf16 → 16 e2m1 nibble + 1 e4m3 scale.)
+
+### Хост-функции
+- **wide_res_init(emb_bf16, streams_f32, tokens, dim, stream)** — tokens ≤ 0 → return. CHECK(dim > 0 && dim % 4 == 0) "dim must be positive multiple of 4"; CHECK(указатели) "null pointer". n_vec = dim/4. grid = (tokens, ceil(n_vec/256)); block 256. wide_res_init_kernel.
+- **dispatch_wide_res_fused_one<HasWrite, DualOut, EmitQ8, NeedsSum, HasTap>(grid, block, dyn_smem, s, enable_pdl, …)** — dyn_smem + 64 > 49152 → kernels::set_dynamic_smem_once(kernel, dyn_smem). CUDA_CHECK(kernels::pdl_launch(wide_res_fused_kernel<…>, grid, block, dyn_smem, s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2, steer4, r0, n0, o0, q8_qs, ds2, r1, n1, o1, tap2, tap_stride_vec, dim, inv_dim, eps, 0u)).
+- **launch_wide_res_fused<HasWrite, DualOut>(streams_f32, mix_w3, write_w3, update_bf16, extra_update_bf16, steer_f32, out0, out1, tokens, dim, eps, stream, enable_pdl, use_clusters)** — inv_dim = 1/dim. emit_q8 = out0.q8_qs && out0.q8_ds. needs_sum = emit_q8 && out0.q8_needs_sum. has_tap = out0.tap_bf16 && tap_stride_elems ≥ dim. #if CUDART_VERSION ≥ 11080: use_clusters && dim == 3072 && tokens ≤ 8 && !emit_q8 && !has_tap → pdl_cluster_launch(wide_res_fused_c4_kernel<HasWrite, DualOut>, cgrid(4, tokens), cblock(192), cluster 4, 0, s, enable_pdl, …); success → return; != cudaErrorNotSupported → CUDA_CHECK. dyn_smem = (DualOut ? 2 : 1)·dim·4. grid(tokens), block(256). dispatch lambda по has_tap (true_type/false_type): !emit_q8 → <false, false>; needs_sum → <true, true>; иначе <true, false>.
+- **wide_res_read_norm(streams_f32, read_w3, norm_w, out_bf16, tokens, dim, eps, stream, q8_qs = null, q8_ds = null, q8_needs_sum = false, enable_pdl = false, use_clusters = false)** — tokens ≤ 0 → return. CHECK(dim > 0 && dim % 4 == 0); CHECK(указатели). can_fused = dim ≤ 6144 && (dim & 31) == 0 → launch_wide_res_fused<false, false>(streams, null, null, null, null, null, WideResOutSpec{read_w3, norm_w, out_bf16, q8_qs, q8_ds, q8_needs_sum}, null, …); return. Иначе CHECK(q8_qs == null && q8_ds == null, "Q8 emit requires dim <= 6144 and dim % 32 == 0"). pdl_launch(wide_res_read_norm_2pass_kernel, (tokens), (256), …, n_vec, inv_dim, eps).
+- **wide_res_read_norm_dual(streams_f32, out0, out1, tokens, dim, eps, stream, enable_pdl = false, use_clusters = false)** — tokens ≤ 0 → return. CHECK(dim % 4 == 0); CHECK(все 6 указателей read_w3/norm_w/out_bf16 × 2). dim ≤ 6144 && (dim & 31) == 0 → launch_wide_res_fused<false, true>(…, out0, &out1, …). Иначе — два последовательных wide_res_read_norm (второй без q8).
+- **wide_res_write_mix(streams_f32, mix_w3, write_w3, update_bf16, extra_update_bf16, tokens, dim, stream, steer_f32 = null, enable_pdl = false)** — tokens ≤ 0 → return. CHECK(dim % 4 == 0); CHECK(streams/mix/write/update). grid = (tokens, ceil(n_vec/256)); pdl_launch(wide_res_write_mix_kernel, …).
+- **wide_res_write_mix_read_norm(streams_f32, mix_w3, write_w3, update_bf16, extra_update_bf16, steer_f32, out0, out1 = null, tokens, dim, eps, stream, enable_pdl = false, use_clusters = false)** — tokens ≤ 0 → return. CHECK(dim % 4 == 0); CHECK(streams/mix/write/update/out0.read_w3/out0.norm_w/out0.out_bf16). dual = out1 && out1->out_bf16; dual → CHECK(out1->read_w3 && out1->norm_w, "null out1 weights"). dim ≤ 6144 && (dim & 31) == 0 → launch_wide_res_fused<true, dual>(…); return. Иначе: wide_res_write_mix → (out0.tap_bf16 && tap_stride_elems ≥ dim → wide_res_read_bf16) → wide_res_read_norm(out0 с q8) → dual → wide_res_read_norm(out1 без q8).
+- **wide_res_read_bf16(streams_f32, read_w3, tap_bf16, tap_stride_elems, tokens, dim, stream, enable_pdl = false)** — tokens ≤ 0 → return. CHECK(dim > 0 && dim % 4 == 0 && tap_stride_elems ≥ dim && tap_stride_elems % 4 == 0) "invalid dim or tap_stride_elems"; CHECK(указатели). pdl_launch(wide_res_read_bf16_kernel, (tokens), (256), …, tap_stride_elems >> 2, dim >> 2).
+- **compact_taps_rows_bf16(src_taps_bf16, dst_taps_bf16, commit_dev, row_elems, stream)** — CHECK(указатели) "null pointer"; CHECK(row_elems > 0 && row_elems % 4 == 0). grid = (k_nemochonk_max_tree_nodes = 8), block 256; kernel; cudaGetLastError.
+- **compact_qsa_idx_pool(pools_host, layers, pos0, head_dim, block_table, max_pages, commit_dev, stream)** — layers ≤ 0 || commit_dev == null → return. CHECK(pools_host && layers ≤ kv::k_max_full_visits && head_dim > 0 && head_dim ≤ 128). CompactQsaPoolsArg arg{}; по l < layers: arg.pools[l] = pools_host[l]. grid = (layers), block 128; kernel; cudaGetLastError.
+- **concat_bf16_rows(a_bf16, b_bf16, dst_bf16, rows, dim, stream)** — rows ≤ 0 → return. CHECK(dim > 0 && dim % 4 == 0); CHECK(указатели). grid = (rows, ceil(n_vec/256)); kernel; cudaGetLastError.
+- **pack_bf16_to_nvfp4(src_bf16, rows, cols, out_codes, out_scales, out_global_scale_host, stream)** — CHECK(указатели); CHECK(rows > 0 && cols > 0 && cols % 16 == 0) "cols must be positive multiple of 16". elems = rows·cols; n_vec8 = elems/8; n_blk16 = elems/16. cuda::DeviceBuffer amax_buf(4); cudaMemsetAsync(amax_buf, 0, 4, stream). amax_blocks = min(ceil(n_vec8/256), 512); bf16_global_amax_kernel<<<amax_blocks, 256>>>. cudaGetLastError. cudaMemcpyAsync(&amax_bits, amax_buf, 4, D2H, stream); cuda::sync_setup(stream). memcpy(amax_bits → amax float). valid = isfinite(amax) && amax > nvfp4::k_amax_floor. global_scale = valid ? max(amax/(k_e2m1_max·k_e4m3_max), k_amax_floor) : 1.0. inv_global_scale = valid ? 1/global_scale : 0. *out_global_scale_host = global_scale. pack_blocks = ceil(n_blk16/256); pack_bf16_to_nvfp4_kernel<<<pack_blocks, 256>>>(src8, n_blk16, global_scale, inv_global_scale, out_codes, out_scales); cudaGetLastError.
+

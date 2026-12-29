@@ -550,7 +550,7 @@
 - [x] src/models/nemochonk/kernels/gdp_wy.cu
 - [x] src/models/nemochonk/kernels.h
 - [x] src/models/nemochonk/kernels/vision.cu
-- [ ] src/models/nemochonk/kernels/wide_residual.cu
+- [x] src/models/nemochonk/kernels/wide_residual.cu
 - [ ] src/models/nemochonk/load.cpp
 - [ ] src/models/nemochonk/load.h
 - [ ] src/models/nemochonk/load_host.cpp
