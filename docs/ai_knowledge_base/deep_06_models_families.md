@@ -5695,3 +5695,11 @@ CUDA-ядра qwen4: HC-init broadcast, HC silu-div-inject, pre-mix (wide/prefil
 ### dispatch_ple_uva_storage
 - **template <class Dispatcher> inline bool dispatch_ple_uva_storage(weights::Storage storage, Dispatcher&& fn)** — switch по storage: f32/f16/bf16/fp8_e4m3/q4_0/q4_1/q5_0/q5_1/q8_0/iq4_nl → fn.template operator()<Storage::...>(); return true. default → return false. Runtime-диспетчер на compile-time шаблоны для всех PLE-совместимых квантов.
 
+## src/models/qwen4/kernels/ple_tree.h (33 строки)
+
+`#pragma once`; include kernels/common/tree_spec.h (TreeSpec/TreeCommit — host/device-структуры speculative tree). Неймспейс seppia::models::qwen4 (не kernels_q4).
+
+- **k_qwen4_max_tree_nodes = 8** — inline constexpr int; максимум узлов спекулятивного дерева PLE на шаг.
+- **SEPPIA_PLE_HD** — макрос: `__host__ __device__ __forceinline__` под __CUDACC__, иначе `inline`;#undef в конце файла.
+- **resolve_ple_anc(parent, t, anc[3])** — SEPPIA_PLE_HD void noexcept. Разрешает трёхуровневых предков узла t в дереве: cur = t; цикл hop = 1..9: cur ≥ 0 → cur = (cur == 0) ? −1 : parent[cur] (узел 0 — корень, его «родитель» кодируется −1); cur < 0 → --cur (отрицательные индексы = позиции вне дерева, отображаются в состояние conv-слайса через 9 + idx). На hop == 3 → anc[2] = cur; hop == 6 → anc[1] = cur; hop == 9 → anc[0] = cur. Итого anc[0..2] = предки на глубинах 9/6/3 (старший → младший), int8.
+
