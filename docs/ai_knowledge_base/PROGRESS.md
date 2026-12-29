@@ -555,8 +555,8 @@
 - [x] src/models/nemochonk/load.h
 - [x] src/models/nemochonk/load_host.cpp
 - [x] src/models/nemochonk/load_host.h
-- [ ] src/models/nemochonk/mtp/forward.cpp
-- [ ] src/models/nemochonk/mtp.h
+- [x] src/models/nemochonk/mtp/forward.cpp
+- [x] src/models/nemochonk/mtp.h
 - [ ] src/models/nemochonk/mtp/load.cpp
 - [ ] src/models/nemochonk/names.cpp
 - [ ] src/models/nemochonk/names.h
