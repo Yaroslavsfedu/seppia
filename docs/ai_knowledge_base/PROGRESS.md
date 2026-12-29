@@ -644,8 +644,8 @@
 - [x] src/serve/chat.cpp
 - [x] src/serve/chat.h
 - [x] src/serve/completions.cpp
-- [ ] src/serve/history.cpp
-- [ ] src/serve/history.h
+- [x] src/serve/history.cpp
+- [x] src/serve/history.h
 - [ ] src/serve/http.cpp
 - [ ] src/serve/http.h
 - [ ] src/serve/i18n.cpp

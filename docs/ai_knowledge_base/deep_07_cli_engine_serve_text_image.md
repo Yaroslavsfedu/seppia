@@ -3118,3 +3118,77 @@ Legacy Completions API (не-чат): парсинг запроса и JSON-от
 
 ### Json legacy_usage_chunk_json(id, created, model_id, prompt_tokens, completion_tokens, cached_tokens)
 - {id, object: "text_completion", created, model, choices: [], usage: legacy_usage_json(...)}.
+
+## src/serve/history.h (188 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от core/log.h, engine/scheduler.h, seppia/engine.h, serve/{reactor,metrics,openai,telemetry}.h, STL.
+
+### Структуры
+- **GpuHistorySample** — {device_index = 0; optional<uint64> vram_used_bytes/vram_total_bytes; optional<int> util_pct/mem_util_pct/temp_c; optional<double> power_w; uint64 throttle_mask = 0}.
+- **HistorySample** — {int64 ts_ms = 0; string ts_utc; vector<GpuHistorySample> gpus; optional vram_used/vram_total/gpu_util_pct/gpu_mem_util_pct/gpu_temp_c/gpu_power_w; uint64 ram_used_bytes/ram_total_bytes = 0; optional<double> cpu_pct; double decode_tok_s/prefill_tok_s/spec_accept_rate = 0.0; int kv_used_tokens/kv_max_tokens = 0; double kv_l1_ratio/kv_l2_ratio/kv_l3_ratio = 0.0; int running/waiting/batch_size = 0}.
+- **RequestRecord** — {ts_utc; job_id; request_id; trace_id; model; protocol; int prompt_tokens/reused_tokens/generated_tokens = 0; double queue_wait_s/ttft_s/prefill_s/decode_s/e2e_s/decode_tok_s/prefill_tok_s/spec_accept_rate = 0.0; string reuse; finish}.
+- **MinMaxBucket** — {uint64 count = 0; double ttft_min_s/ttft_max_s/decode_tok_s_min/decode_tok_s_max/prefill_tok_s_min/prefill_tok_s_max = 0.0}. void observe(const RequestRecord&) noexcept.
+
+### Функции
+- **Json stats_json(stats: LiveStats, queue: SchedulerStats, tel_opt: telemetry::Snapshot* = null, device_index = 0)**.
+- **RequestRecord make_request_record(job, model_id, protocol, stats, output_tokens, e2e_s, ttft_s, spec_rate, finish_str)**.
+
+### class StatsHistory
+- k_default_capacity = 240; k_max_capacity = 4096; k_recent_requests_cap = 100; k_max_sse_subscribers = 16; k_sse_subscriber_queue_cap = 64.
+- explicit StatsHistory(size_t capacity = k_default_capacity, int interval_ms = 1000, bool zdr = false); ~StatsHistory() noexcept; copy deleted.
+- size_t capacity() noexcept; double interval_s() noexcept (interval_ms_.load(acquire)/1000).
+- void start_sampler(function<HistorySample()>, int interval_ms = 1000); void stop_sampler() noexcept.
+- void record_sample(HistorySample); void record_request(RequestRecord); void record_log(const log::Entry&).
+- bool attach_sse(AsyncResponseHandle, headers, int max_events = 0); size_t sse_subscriber_count() const; size_t recent_request_count() noexcept; void close_all_sse() noexcept.
+- Json history_json(const Metrics* = null) const.
+- Приватно: struct SseHub; struct SseClient final : SseStream {mutex mu; deque<string> frames; AsyncResponseHandle handle; weak_ptr<SseHub> hub; int max_events = 0, emitted = 0; bool closed = false; PumpStatus pump(string&) override; void on_disconnect() override}; struct SseHub {mutable mutex mu; bool closed = false; vector<shared_ptr<SseClient>> subscribers; void remove(const SseClient*) noexcept}.
+- stop_sampler_locked(); broadcast_sse(string_view event_name, string_view json_payload).
+- Поля: const size_t capacity_; atomic<int> interval_ms_{1000}; const bool zdr_ = false; mutable mutex history_mu_; deque<HistorySample> samples_; deque<RequestRecord> recent_requests_; MinMaxBucket cold_minmax_/hot_minmax_; string last_error_; shared_ptr<SseHub> hub_; mutex sampler_lifecycle_mu_; mutex sampler_mu_; condition_variable sampler_cv_; bool stop_sampler_ = false; thread sampler_thread_.
+
+## src/serve/history.cpp (667 строк)
+
+История метрик (сэмплы GPU/RAM/KV + recent requests) и SSE-трансляция. Неймспейс seppia::serve. Зависит от core/os.h.
+
+### Анонимный неймспейс
+- **opt_json(optional<T> v)** — has_value ? Json(*v) : Json().
+- **tier_usage_json(optional<tier::Usage> u)** — нет → nullptr; иначе {slots_used, used_bytes, budget_bytes, allocated_bytes}.
+- **gpu_sample_json(g)** — {device_index, vram_used_bytes, vram_total_bytes, util_pct, mem_util_pct, temp_c, power_w, throttle_mask} (опциональные через opt_json).
+- **sample_to_json(s)** — {ts_ms, ts_utc, gpus: [...], vram_used_bytes, vram_total_bytes, gpu_util_pct, gpu_mem_util_pct, gpu_temp_c, gpu_power_w, ram_used_bytes, ram_total_bytes, cpu_pct, decode_tok_s, prefill_tok_s, spec_accept_rate, kv_used_tokens, kv_max_tokens, kv_l1_ratio, kv_l2_ratio, kv_l3_ratio, running, waiting, batch_size}.
+- **request_to_json(r)** — все поля RequestRecord.
+- **minmax_to_json(b)** — {count, ttft_min_s, ttft_max_s, decode_tok_s_min/max, prefill_tok_s_min/max}.
+- **log_entry_to_json(e)** — {seq, time, ts_utc, level, msg: e.message, request_id, trace_id, span_id, model}.
+- **percentiles_for(h: Histogram)** — {p50: h.quantile(0.50), p95: 0.95, p99: 0.99}.
+- **perf_gates_json(g: PerfGates)** — {decode_graph, spec_graph, mega_graph, wide_suffix, batch_tree, l2_hints, l2_persist, prefill_gemm_pin, sliding_l2_split, moe_mma, live_graph_inst_count, fallback_notes: [{tag, count}]}.
+- **memory_map_json(map)** — {tiers: [{tier: name_of, label, total_bytes, used_bytes, budget_cap_bytes, floor_bytes, pinned_bytes}], segments: [{tier, kind, owner, label, used_bytes, reserved_bytes, slots_used, slots_max}], layers: [{l: layer_idx, gpu: gpu_slots, total: total_slots}]}.
+
+### void MinMaxBucket::observe(r) noexcept
+- count == 0 → min = max = значения r. Иначе min/max-обновление ttft_s/decode_tok_s/prefill_tok_s. ++count.
+
+### Json stats_json(s: LiveStats, q: SchedulerStats, tel_opt, device_index)
+- lr = s.last_request; tel = tel_opt ? *tel_opt : telemetry::sample(device_index). safe_prompt = max(0, lr.prompt_tokens); safe_reused = clamp(lr.reused_tokens, 0, safe_prompt); prefilled = safe_prompt − safe_reused.
+- prefill_tok_s = lr.prefill_s > 0 ? prefilled/lr.prefill_s : 0. decode_tok_s = (decode_s > 0 && generated > 1) ? (generated−1)/decode_s : 0. spec_tpr = spec_rounds > 0 ? (accepted + rounds)/rounds : 0.
+- loras array по s.active_loras: {id, path: path_utf8, strength, mode: name_of}.
+- return {model, gpu: {name, cc, sms, vram_used_bytes, vram_total_bytes, util_pct, mem_util_pct, power_w, power_limit_w, temp_c, ecc_corrected, ecc_uncorrected, throttle: {mask, thermal, sw_thermal, power, hw_slowdown}}, system: {cpu_name, cpu_pct, ram_used_bytes, ram_total_bytes, swap_used_bytes, swap_total_bytes}, ready_s, precision, dense, kv: {format, bytes, vmm_committed_bytes, vmm_reserved_bytes, mapped_pages, reserved_pages, used_tokens, max_tokens, resident_active, resident_pages, resident_hit_pct}, live: {prefill_tok_s, decode_tok_s}, moe_cache: {live_slots, max_slots, direct_experts}, prefill_chunk_tokens, drafter: {kind, label, min_confidence, workspace_bytes}, edit: name_of(edit_kind), has_vision, pruned_unembed_active, batch: {current, max: max(1, batch_size_max)}, preemptions, parked_requests, perf_gates, spill: {active, mode, hit_pct, cpu_misses, promotions, crossover_tokens, miss_frac_ema, measured_pcie_gbps, off_gpu_expert_bytes, elastic_layers, spilled_layers, min_layer_live_slots, max_layer_slots, direct_experts}, memory_map, active_loras, parking: {host, disk}, queue: {running, waiting, max_queue}, last_request: {prompt_tokens, reused_tokens, generated_tokens, queue_wait_s, prefill_s, decode_s, ttft_s, prefill_tok_s, decode_tok_s, spec_rounds, spec_accepted_tokens, spec_tokens_per_round, reuse, finish}}.
+
+### RequestRecord make_request_record(job, model_id, protocol, stats, output_tokens, e2e_s, ttft_s, spec_rate, finish_str)
+- prompt_tokens = max(0, prompt_ids.size()). safe_reused = clamp(stats.reused_tokens, 0, prompt_tokens). prefilled = prompt_tokens − safe_reused. prefill_tok_s/decode_tok_s аналогично stats_json.
+- return RequestRecord{ts_utc = os::utc_time_iso8601_ms(), job_id = job.id, request_id, trace_id, model, protocol, prompt_tokens, reused_tokens = safe_reused, generated_tokens = output_tokens, queue_wait_s, ttft_s, prefill_s, decode_s, e2e_s, decode_tok_s, prefill_tok_s, spec_accept_rate, reuse = name_of(stats.reuse), finish = finish_str.value_or(name_of(stats.finish))}.
+
+### StatsHistory
+- **ctor(capacity, interval_ms, zdr)** — capacity_ = min(capacity, 4096); interval_ms_ = max(10, interval_ms); zdr_; hub_ = make_shared<SseHub>().
+- **SseHub::remove(sub)** — под mu: erase-remove по s.get() == sub.
+- **SseClient::pump(out) → PumpStatus** — под mu: while !frames.empty(): max_events > 0 && emitted ≥ max_events → closed = true, break; out += front; pop; ++emitted. max_events > 0 && emitted ≥ max_events → closed = true. done = closed. done → hub.lock() → remove(this); return eof_clean. Иначе more.
+- **SseClient::on_disconnect()** — под mu: closed = true; frames.clear(). hub.lock() → remove(this).
+- **~StatsHistory()** — stop_sampler(); close_all_sse().
+- **start_sampler(sample_fn, interval_ms)** — capacity_ == 0 || !sample_fn → return. Под sampler_lifecycle_mu_: stop_sampler_locked(). clamped_ms = max(10, interval_ms); interval_ms_ = clamped_ms (release). Под sampler_mu_: stop_sampler_ = false. sampler_thread_ = thread [this, fn = move, ms = clamped_ms]: unique_lock(sampler_mu_); while !stop_sampler_: unlock; try { s = fn(); под history_mu_: last_error_.clear(); record_sample(move(s)) } catch exception → last_error_ = what; catch (...) → "unknown sampler error". lock; stop_sampler_ → break; sampler_cv_.wait_for(ms, stop_sampler_).
+- **stop_sampler() noexcept** — lifecycle_lk; stop_sampler_locked().
+- **stop_sampler_locked() noexcept** — под sampler_mu_: stop_sampler_ = true. sampler_cv_.notify_all(). joinable → join.
+- **record_sample(sample)** — ts_utc пуст → utc_time_iso8601_ms(). ts_ms == 0 → system_clock ms. !gpus.empty() && !vram_used_bytes.has_value() → из gpus[0]: vram_used/total, gpu_util_pct, gpu_mem_util_pct, gpu_temp_c, gpu_power_w. payload = dump(sample_to_json(sample)). capacity_ > 0 → под history_mu_: while samples_.size() ≥ capacity_: pop_front; push_back(move(sample)). broadcast_sse("sample", payload).
+- **record_request(record)** — ts_utc пуст → utc. suppress = zdr_ || log::is_zdr(). payload = suppress ? "" : dump(request_to_json(record)). Под history_mu_: record.reused_tokens > 0 → hot_minmax_.observe; иначе cold_minmax_.observe. !suppress → while recent_requests_.size() ≥ 100: pop_front; push_back(move(record)). !suppress → broadcast_sse("request", payload).
+- **record_log(entry)** — zdr_ || log::is_zdr() → return. payload = dump(log_entry_to_json(entry)). broadcast_sse("log", payload).
+- **broadcast_sse(event_name, json_payload)** — под hub_->mu: closed || subscribers.empty() → return. targets: erase null/is_closed; иначе push. targets.empty() → return. frame = "event: <name>\ndata: <payload>\n\n" (reserve + sizes + 18). По sub: под sub->mu: !closed → while frames.size() ≥ 64: pop_front; push_back(frame); wake = true. wake → sub->handle.wake_sse().
+- **attach_sse(handle, headers, max_events) → bool** — sub = make_shared<SseClient>; handle; hub = hub_; max_events = max(0, max_events). Под hub_->mu: closed → false. erase null/closed. subscribers.size() ≥ 16 → false. push_back(sub). handle.start_sse(move(sub), move(headers)). true.
+- **sse_subscriber_count()** — под hub_->mu: subscribers.size().
+- **recent_request_count()** — под history_mu_: recent_requests_.size().
+- **close_all_sse()** — под hub_->mu: closed = true; targets.swap(subscribers). По sub: под sub->mu: closed = true; frames.clear(). handle.wake_sse().
+- **history_json(metrics) → Json** — под history_mu_: samples_copy, requests_copy, cold/hot MinMaxBucket, error = last_error_. samples_array/request_array через sample_to_json/request_to_json. percentiles: metrics → {ttft_s: percentiles_for(ttft_histogram), itl_s, tpot_s}; иначе нули {p50: 0, p95: 0, p99: 0}. return {capacity, interval_s, count: samples_array.size(), samples, recent_requests, percentiles, minmax: {cold, hot}, error: error.empty() ? null : error}.
