@@ -437,7 +437,7 @@
 - [x] src/models/common/spill/avx2_vnni.cpp
 - [x] src/models/common/spill/avx512.cpp
 - [x] src/models/common/spill/forward.cpp
-- [ ] src/models/common/spill/host.cpp
+- [x] src/models/common/spill/host.cpp
 - [ ] src/models/common/spill/host.h
 - [ ] src/models/common/spill_moe.h
 - [ ] src/models/common/spill/quant_avx2.cpp
