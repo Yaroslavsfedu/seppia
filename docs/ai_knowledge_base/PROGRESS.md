@@ -630,8 +630,8 @@
 - [x] src/nn/linear.h
 - [x] src/nn/mla.cpp
 - [x] src/nn/mla.h
-- [ ] src/nn/mlp.cpp
-- [ ] src/nn/mlp.h
+- [x] src/nn/mlp.cpp
+- [x] src/nn/mlp.h
 - [ ] src/nn/moe.cpp
 - [ ] src/nn/moe.h
 - [ ] src/nn/norm.cpp

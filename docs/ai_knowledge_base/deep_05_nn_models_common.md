@@ -282,3 +282,26 @@ Dual-latent attention (MLA) примитив. `seppia::nn`. Зависит от 
 12. O-путь: group_in = q_heads·head_dim / o_groups; supports_fused_grouped_proj(wo_a.format) → dense::grouped_proj (один вызов); иначе по группам g: slice_rows(wo_a, g·o_lora_rank, o_lora_rank); tokens == 1 → прямой Linear на срезе; иначе cudaMemcpy2DAsync grp_in (pitch = o_groups·row_in) → lin_g.forward → cudaMemcpy2DAsync обратно.
 13. lin_ob.forward(o_grouped → out).
 
+## src/nn/mlp.h (48 строк)
+
+MLP-примитив. `seppia::nn`. Зависит от nn/{ctx,dispatch,linear,norm,tensor}.h, seppia/types.h.
+
+- **`Mlp`** (trivially copyable) — {Linear fc1; Linear up; Linear fc2; Activation act = swiglu; int chunk_rows = 4096; float act_clamp = 0.0f}; is_split_gate() = up.out_features() > 0; in_features() = fc1.in_features(); hidden_features() = fc2.in_features(); out_features() = fc2.out_features(); operator()(Ctx, x) → Tensor<Bf16>; forward(c, x, y); operator()(Ctx, RmsNormRef, x); forward(c, norm, x, y); add_to(c, x, h); add_to(c, norm, h).
+
+## src/nn/mlp.cpp (250 строк)
+
+- **`SwigluPair`** — {Dense gate; Dense up; bool valid}.
+- **`resolve_swiglu_pair(mlp, allow_null_data)`** — act != swiglu → {}; split-gate: bias у fc1/up → {}; иначе {fc1.w, up.w, true}; fused: act_clamp != 0 || fc1.bias → {}; hidden ≤ 0 || fc1.out != 2·hidden → {}; slice_rows(0/hidden) → {g, u, true} либо {}.
+- **`run_activation_inplace(act, act_clamp, buf, stream)`** — gelu_tanh/gelu_exact/silu/squared_relu_tanh (kernels::norm).
+- **`run_mlp(mlp, c, norm, x, out_kind, dst_buf)`**:
+  - Shape-проверки (invalid_argument): x.cols; split → act == swiglu && fc1.out == up.out == hidden && up.in == in_cols; fused → fc1.out == (swiglu ? 2·hidden : hidden); dst shape; dim ≤ 0 → return.
+  - step = effective_chunk(rows, chunk_rows); swiglu_pair = resolve_swiglu_pair(…, measuring).
+  - По чанкам r0 (scope): in = slice; norm.active() → norm.apply в norm_tmp.
+  - in_aligned16 = measuring || norm.active() || 16-выравнен; use_fused_mx_pair = swiglu_pair.valid && (n ≤ k_max_decode_m || in_aligned16) && pick_mlp_path(...) == fused_mx_mma_pair.
+  - **fused_mx_pair**: act_buf (n × hidden); mx_mma_scratch_bytes(hidden, in_cols, n, facts, true); mx_mma_gate_up_bf16(in → act_buf).
+  - **split**: gate_buf + up_buf (scope); fc1.forward(in → gate); up.forward(in → up); swiglu_split(gate, up → gate).
+  - **swiglu (fused)**: fuse_swiglu_nvfp4 = !fc2.bias && fc2.format == nvfp4 && act.scale > 0 && hidden % 16 == 0 && n ≤ fc2.chunk_rows && supports_fused_quant_act(fc2_probe, n, nvfp4, …, allow_nvfp4_lt): m_pad = align_up(n, 16); x_fp4 (m_pad × hidden/2); x_sc_ws (nvfp4_swizzled_scale_bytes); fc1.forward(in → fc1_out); swiglu_quantize_bf16_to_nvfp4_swz(fc1_out → x_fp4, scale = 1/fc2.act.scale); QuantAct::fused(nvfp4, …); fc2.forward/add_to(empty_in, slice, &act); continue. Иначе: act_buf; fc1.forward(in → fc1_out); norm::swiglu(fc1_out → act_buf).
+  - **иначе**: fc1_out (n × hidden); fuse_sqrelu_q8 = squared_relu_tanh && write_y && !fc2.bias && n ≤ k_max_decode_m && hidden % 32 == 0 && can_prepare_q8_1(fc2.w, n); squared_relu_tanh && !fuse → fc1.forward_with_epilogue(squared_relu_tanh, act_clamp); иначе fc1.forward; fuse_sqrelu_q8 → q8_1_scratch_bytes + bind_q8_1_scratch + squared_relu_tanh_to_q8_1 + gemv_bf16_prepared(fc1_out → dst slice); continue; иначе run_activation_inplace.
+  - fc2: write_y → fc2.forward(act_in, slice); add_h → fc2.add_to.
+- **Методы**: forward(c, x, y) → run_mlp(write_y); forward(c, norm, x, y); add_to(c, x, h) → run_mlp(add_h); add_to(c, norm, h) → run_mlp(add_h) с x = h (in-place residual).
+
