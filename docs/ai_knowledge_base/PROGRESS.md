@@ -528,13 +528,13 @@
 - [x] src/models/muse_glimmer/internal.h
 - [x] src/models/muse_glimmer/kernels.h
 - [x] src/models/muse_glimmer/kernels/ops.cu
-- [ ] src/models/muse_glimmer/load.cpp
-- [ ] src/models/muse_glimmer/muse_glimmer.cpp
+- [x] src/models/muse_glimmer/load.cpp
+- [x] src/models/muse_glimmer/muse_glimmer.cpp
 - [x] src/models/muse_glimmer/muse_glimmer.h
-- [ ] src/models/muse_glimmer/names.cpp
+- [x] src/models/muse_glimmer/names.cpp
 - [x] src/models/muse_glimmer/names.h
-- [ ] src/models/muse_glimmer/probe.cpp
-- [ ] src/models/muse_glimmer/probe.h
+- [x] src/models/muse_glimmer/probe.cpp
+- [x] src/models/muse_glimmer/probe.h
 - [ ] src/models/muse_glimmer/prompt.cpp
 - [ ] src/models/muse_glimmer/prompt.h
 - [ ] src/models/muse_glimmer/state.cpp
