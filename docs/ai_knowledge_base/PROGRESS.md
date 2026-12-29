@@ -610,8 +610,8 @@
 - [x] src/models/qwen4/ple.h
 - [x] src/models/qwen4/probe.cpp
 - [x] src/models/qwen4/probe.h
-- [ ] src/models/qwen4/prompt.cpp
-- [ ] src/models/qwen4/prompt.h
+- [x] src/models/qwen4/prompt.cpp
+- [x] src/models/qwen4/prompt.h
 - [ ] src/models/qwen4/qwen4.cpp
 - [ ] src/models/qwen4/qwen4.h
 - [ ] src/models/qwen4/spec.cpp
