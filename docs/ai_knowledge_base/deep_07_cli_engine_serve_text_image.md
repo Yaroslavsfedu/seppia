@@ -2860,3 +2860,224 @@ Admin-эндпоинты (drain/resume/cache flush+park/model ops/LoRA load+unlo
 
 ### inline bool has_forbidden_query_key(query) noexcept
 - По pair (до '&'): name = до '='. iequals(name, "api_key"/"admin_api_key"/"admin_key"/"key"/"token") → true. Конец → false.
+
+## src/serve/chat.h (195 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от core/string_map.h, engine/scheduler.h, seppia/engine.h, serve/{admin,history,media,metrics,openai,pipeline,protocol,reactor,router,trace}.h, text/chat.h, STL.
+
+### struct ServerOptions
+- {max_queue = 4; max_model_len = 0; model_id; sampling{}; images: ImageOptions{}; structured_outputs = true; default_effort; thinking_max_tokens = 0; thinking_answer_reserve_tokens = 0; thinking_loop_ngram_tokens = 0; thinking_close_note = text::k_default_thinking_close_note; thinking_loop_note = text::k_default_thinking_loop_note; api_key; admin_api_key; cache_isolation = global; cors_origin = "*"; zdr = false; initially_ready = true; lazy_models = false; admin_host = "127.0.0.1"; admin_port = 0; separate_admin_listener = false; stats_history_capacity = StatsHistory::k_default_capacity; stats_history_interval_ms = 1000; lora_dir; default_lang = "en"; rpm_limit = 0; tpm_limit = 0; http: AsyncServerOptions{}}.
+
+### struct MultiModelVisionInput
+- {initial_has_vision = false; explicit_vision_off = false; use_preset = false}.
+
+### Функции
+- **ImageOptions effective_image_options(base, engine)** — см. chat.cpp.
+- **bool is_multi_model_vision_enabled(span<const ModelSpec> specs, MultiModelVisionInput) noexcept**.
+
+### class Chat
+- ctor(ModelRouter& router, Metrics& metrics, ServerOptions options = {}, StatsHistory* stats_history = null, RateLimit* rate_limit = null); ~Chat(); copy deleted.
+- Публичные: const string& model_id() noexcept; int max_model_len() noexcept; bool is_zdr() noexcept; const Zdr& zdr() noexcept; Caches& caches() noexcept (+ const); Json model_card(const ModelSnapshot&); Json models_list_json(); optional<Json> model_card_by_id(string_view id); Json health_json(bool is_ready, bool is_draining); Json live_stats_json();
+- string protocol_for_job(string_view job_id); vector<JobSnapshot> pending_requests(); bool cancel_pending(string_view id, CancelReason = admin_cancel); void cancel_all_pending(CancelReason = shutdown) noexcept.
+- void submit(HttpRequest, AsyncResponseHandle, ApiProtocol, string request_id, Trace, vector<pair<string,string>> base_headers, string_view presented_api_key, RequestPin pin = {}); void submit_count_tokens(HttpRequest, AsyncResponseHandle, headers, presented_api_key = {}, RequestPin = {}).
+- void wait_drained(double timeout_s, const atomic<bool>* abort_wait = null) noexcept; void wake_drain_waiters() noexcept; int active_requests() noexcept (acquire); void stop_pools() noexcept; void close() noexcept.
+- Приватные структуры (определены в .cpp): ActivePin, JobKeepalive, PendingCall, PendingSwapEntry, JobSession.
+- Приватные методы: reject(handle, protocol, status, reason, message, headers, param = nullopt, retry_after = {}); send_cancelled_if_open(handle, protocol, reason, headers); send_caught_request_error(protocol, handle, base_headers, grammar_param = nullopt); dispatch(request, handle, protocol, request_id, trace, base_headers, presented_api_key, count_tokens_only, pin); enqueue_work(TaskPool&, busy_message, prefetch_media, PendingCall); try_cancel_queued_swap(entry, reason) noexcept; register_job_protocol(job_id, protocol); unregister_job_protocol(job_id); register_pending_swap(entry); unregister_pending_swap(entry) noexcept; record_completed(job, model_id, protocol, stats, output_tokens, first_token_at, finish_str); parse_protocol_request(pin, call, cancel, tenant_ns, out) → bool; run_request(call, pre_acquired_pin = {}, existing_cancel = {}); start_session(pin, request, protocol, handle, request_id, trace, prefix_hash, tenant, base_headers, active_pin).
+- Поля: ModelRouter& router_; Metrics& metrics_; StatsHistory* stats_history_ = null; RateLimit* rate_limit_ = null; const string default_model_id_; const int max_model_len_override_; const Sampling sampling_defaults_; const ImageOptions image_options_; const bool structured_outputs_; const string default_effort_; const int thinking_max_tokens_; const int thinking_answer_reserve_tokens_; const int thinking_loop_ngram_tokens_; const string thinking_close_note_; const string thinking_loop_note_; const tier::CacheIsolation cache_isolation_;
+- atomic<int> active_requests_{0}; mutable mutex drain_mu_; condition_variable drain_cv_; mutable mutex job_proto_mu_; StringMap<string> job_protocols_; mutable mutex pending_mu_; vector<shared_ptr<PendingSwapEntry>> pending_swaps_; Caches caches_; unique_ptr<TaskPool> swap_pool_/sync_drain_pool_/media_pool_.
+
+## src/serve/chat.cpp (1820 строк)
+
+Оркестрация chat-запросов: диспетчизация, rate limit, media prefetch, SSE/sync-сессии стриминга. Неймспейс seppia::serve. Зависит от core/{log,os,parse}.h.
+
+### Анонимный неймспейс (часть 1)
+- k_max_sse_tokens_per_pump = 16; k_max_swap_queue = 256; k_max_media_queue = 64.
+- **elapsed_s(d)** — duration<double>(d).count().
+- **is_abort_cancel(reason)** — reason != none && reason != stop_sequence.
+- **encode_base64(data)** — стандартный base64 (таблица A–Za–z0–9+/), padding '=' по остатку 1/2.
+- **visit_remote_https_image_urls(node, fn, depth = 0) → bool** — depth > 32 → true. array → рекурсия по элементам (false прерывает). !object → true. node["type"] строка: "image_url"/"input_image" → node["image_url"]: строка starts_with_icase "https://" → fn(*iu); object с "url"-строкой https → fn(*u); return true. "image" → node["source"] object с type == "url" && url https → fn(*u); return true. "tool_use"/"function_call" → return true (не спускаться). Иначе рекурсия по object-значениям.
+- **collect_remote_https_urls(node, out, limit)** — fn: out.size() < limit → push_back(&slot); return out.size() < limit.
+- **has_remote_https_image_url(body)** — body["messages"] → visit с fn {found = true; return false}.
+- **prefetch_remote_images_before_pin(body, opts, cancel, error_out) → bool** — max_imgs = max(1, opts.max_images). targets: collect из body["messages"] с limit max_imgs+1. targets пусты || > max_imgs → true (лимит изображений проверится позже). deadline = now + max(1, fetch_total_timeout_ms) ms. По target: fetch_remote_image_bytes(url, deadline, cancel, body_bytes, error_out) → false. *slot = "data:application/octet-stream;base64," + encode_base64(body_bytes). return true.
+
+### ImageOptions effective_image_options(base, engine)
+- opts = base; opts.enabled &&= engine.has_vision(); !enabled → return opts.
+- grid = engine.vision_grid(); opts.limits.grid = grid; opts.limits.tile_px = grid.tile_px.
+- !engine.supports_sliced_vision() → chunk_cap = engine.live_stats().prefill_chunk_tokens; > 0 → opts.limits.max_tokens = min(max_tokens, chunk_cap).
+- return opts.
+
+### Анонимный неймспейс (часть 2)
+- **feed_job_batch(batch, tok_idx, lp_idx, max_tokens, job, parser, metrics, first_token_at, last_token_at, lp_rows, deltas, failure, failure_status, batch_ended)** — deltas.clear(). batch.failure задан → failure/failure_status. aborted = failure || is_abort_cancel(job.cancel_reason()). aborted → (batch.end → batch_ended = true); batch = {}; idx = 0; return.
+  - fed = 0; while tok_idx < batch.tokens.size() && fed < max_tokens: tok = tokens[tok_idx++]; ++fed. have_lp = lp_idx < logprobs.size() && logprobs[lp_idx].token_id == tok. parser.finished() → (have_lp → ++lp_idx); continue.
+  - now = Clock::now(). !first_token_at → first_token_at = now; metrics.observe_ttft(elapsed(now − job.submitted_at)). Иначе last_token_at → metrics.observe_itl(elapsed(now − *last_token_at)). last_token_at = now.
+  - before = parser.num_tokens(). parser.feed(tok, deltas). have_lp && parser.num_tokens() > before → lp_rows.push_back(move(logprobs[lp_idx])). have_lp → ++lp_idx. parser.finished() → job.cancel(stop_sequence).
+  - tok_idx ≥ tokens.size(): end = batch.end; batch = {}; idx = 0; end → batch_ended = true. abort_now = failure || is_abort_cancel. !abort_now && (parser.finished() || end) → parser.finish(deltas).
+- **protocol_name(ApiProtocol)** — chat_completions/legacy_completions→"completions"/anthropic_messages→"anthropic_messages"/openai_responses→"openai_responses"; default "chat_completions".
+- **send_protocol_error(handle, protocol, status, message, headers, param = nullopt, close_conn = false)** — response = make_json_response(status, protocol_error_body(...), headers); close_connection = close_conn; handle.send.
+- **parse_model_field(body, err) → optional<string>** — "model" нет → nullopt. !is_string → err = "'model' must be a string", nullopt. Иначе string.
+- **log_completion(job, output_tokens, finish, first_token_at, zdr)** — zdr → return. queued_s = elapsed(started_at.value_or(now) − submitted_at). ttft_s = first_token ? elapsed(*first − submitted) : 0. tok_s = (first && output > 1) ? (output−1)/max(elapsed(now−first), 1e−9) : 0. log::emit("chat", "id=... prompt=... completion=... finish=... queued_s=... ttft_s=... tok_s=...").
+- **RouterErrMap {int status; RejectReason reason}**; **map_router_err(RouterError)** — none → {200, internal_error}; unknown_model → {404, unknown_model}; server_draining → {503, draining}; queue_full/queue_timeout/busy → {503, server_busy}; unsupported → {400, bad_request}; load_failed → {500, internal_error}; default {500, internal_error}.
+- **pick_target_model(router, body, allow_fallback_single, target_out, status_out, reason_out, err_out) → bool** — requested = parse_model_field; err → {400, bad_request, err}. requested задан и не пуст → target = оно. Иначе catalog_size == 1 → default_model_id(). Иначе {400, bad_request, "'model' is required when serving multiple models"}. !router.has_model(target) → allow_fallback_single && catalog_size == 1 → default; иначе {404, unknown_model, "model not found: <t>"}. true.
+- **trigger_cancel_reason(shared_ptr<atomic<uint8>>, reason)** — null || none → return. CAS 0 → reason (acq_rel/acquire).
+- **attach_disconnect_cancel(handle, on_disconnect_extra = {}) → shared_ptr<atomic<uint8>>** — cancel_reason = make_shared(0). handle.set_disconnect_callback: trigger_cancel_reason(client_disconnect); extra() (catch ...). return cancel_reason.
+
+### is_multi_model_vision_enabled(specs, input) noexcept
+- input.explicit_vision_off → false. input.use_preset || input.initial_has_vision → true.
+- По spec: overrides.vision_preference == off → continue. has_vision_path = vision_path задан и не пуст. specs.size() > 1 || has_vision_path || preference != auto_pick → true.
+- Иначе false.
+
+### struct Chat::ActivePin
+- {Chat* chat = null; RequestPin drain_pin}. ctor(chat, pin) → active_requests_.fetch_add(1, acq_rel). dtor → remaining = fetch_sub(1, acq_rel) − 1; remaining ≤ 0 → chat->wake_drain_waiters(); drain_pin.release(). Move-only.
+
+### struct Chat::JobKeepalive
+- {ModelPin pin; shared_ptr<ActivePin> active_pin; Chat* chat = null; string job_id}. ctor(pin, active_pin, chat, job_id, protocol) → chat && !job_id.empty() → register_job_protocol(job_id, protocol). dtor → unregister_job_protocol(job_id). Move-only.
+
+### struct Chat::PendingCall
+- {HttpRequest request; AsyncResponseHandle handle; ApiProtocol protocol = chat_completions; string request_id; Trace trace{}; vector<pair<string,string>> base_headers; string presented_api_key; Json body; CacheBreakpointPlan cache_plan{}; string target_model; bool count_tokens_only = false; shared_ptr<ActivePin> active_pin}.
+
+### struct Chat::PendingSwapEntry
+- {string request_id, trace_id, model_id, protocol; time_point submitted_at = now; shared_ptr<atomic<uint8>> cancel_reason; TaskPool* pool = null; uint64 task_id = 0; AsyncResponseHandle handle; ApiProtocol api_protocol = chat_completions; vector<pair<string,string>> headers; bool tracked = false}.
+
+### Chat::Chat(router, metrics, options, stats_history, rate_limit)
+- default_model_id_ = options.model_id.empty() ? router.default_model_id() : move. max_model_len_override_ = options.max_model_len. sampling_defaults_/image_options_/structured_outputs_ из options. default_effort_ = normalize_default_effort(options.default_effort). thinking_* из options. cache_isolation_ = options.cache_isolation.
+- caches_(Zdr::make(options.zdr), ImageCacheConfig{.enabled = !options.zdr}, &router, stats_history).
+- swap_pool_ = TaskPool(4, "swap", max(k_max_swap_queue, max(1, options.max_queue)·4)). sync_drain_pool_ = TaskPool(2, "sync drain"). media_pool_ = TaskPool(4, "media fetch", k_max_media_queue).
+- thinking_max_tokens_ < 0 → invalid_argument "thinking_max_tokens must be >= 0". thinking_answer_reserve_tokens_ < 0 → аналогично. thinking_loop_ngram_tokens_ != 0 && (< k_min || > k_max) → invalid_argument "thinking_loop_ngram_tokens must be 0 or in [8, 128]".
+- По router_.list(): metrics_.register_model(snap.id).
+
+### ~Chat() — close().
+
+### Методы Chat
+- **try_cancel_queued_swap(entry, reason) → bool noexcept** — !entry || pool == null || task_id == 0 → false. !pool->cancel_queued(task_id) → false. entry->tracked → unregister_pending_swap. try send_cancelled_if_open(handle, api_protocol, reason, headers) catch(...). true.
+- **cancel_all_pending(reason)** — под pending_mu_: entries = pending_swaps_. По: trigger_cancel_reason; try_cancel_queued_swap. wake_drain_waiters().
+- **stop_pools()** — media_pool_->stop(); swap_pool_->stop(); sync_drain_pool_->stop().
+- **close()** — caches_.disable(); cancel_all_pending(shutdown); stop_pools(); под pending_mu_: dropped_entries.swap(pending_swaps_); clear.
+- **wake_drain_waiters()** — под drain_mu_: drain_cv_.notify_all().
+- **wait_drained(timeout_s, abort_wait)** — timeout ≤ 0 || !isfinite → return. unique_lock(drain_mu_). deadline = now + clamp_timeout_duration(timeout). drain_cv_.wait_until(deadline, active_requests_ ≤ 0 || (abort_wait && abort_wait->load())).
+- **max_model_len()** — snap = router_.find(default_model_id_); snap && snap->max_model_len > 0 → оно. Иначе max_model_len_override_.
+- **register_job_protocol(job_id, protocol)** — под job_proto_mu_: job_protocols_[job_id] = protocol_name(protocol). **unregister_job_protocol** — erase.
+- **register_pending_swap(entry)** — под pending_mu_: push_back. **unregister_pending_swap** — erase-remove.
+- **pending_requests() → vector<JobSnapshot>** — под pending_mu_: snap = pending_swaps_. now. По e: JobSnapshot{job_id = request_id, request_id, trace_id, model_id, phase = "queued", elapsed_s = max(0, now − submitted_at), queue_wait_s = elapsed_s, cancel_requested = cancel_reason && load() != 0}.
+- **cancel_pending(id, reason) → bool** — id пуст → false. Под pending_mu_: поиск entry->request_id == id → match. !match → false. trigger_cancel_reason; try_cancel_queued_swap. true.
+- **protocol_for_job(job_id) → string** — под job_proto_mu_: find → оно. Иначе под pending_mu_: по pending_swaps_: request_id == job_id → entry->protocol. Иначе "".
+- **record_completed(job, model_id, protocol, stats, output_tokens, first_token_at, finish_str)** — e2e_s = max(0, now − submitted_at). metrics_.observe_queue_wait(stats.queue_wait_s); observe_e2e(e2e_s). output_tokens > 1 && decode_s > 0 → observe_tpot(decode_s/(output−1)). record_tokens(model_id, prompt_size, reused, output, reuse, reuse_location). record_request(model_id, protocol, stats.finish). finish == cancelled → record_cancellation(model_id, job.cancel_reason()). spec_rate = spec_rounds > 0 ? accepted/rounds : 0. spec_rounds > 0 || draft > 0 → record_spec(model_id, draft, accepted, spec_rate). rate_limit_ && output > 0 → charge_completion(output). stats_history_ → ttft_s = first_token ? max(0, elapsed) : stats.ttft_s; caches_.record_request(make_request_record(job, model_id, protocol_name, stats, output, e2e_s, ttft_s, spec_rate, finish_str)).
+- **reject(handle, protocol, status, reason, message, headers, param, retry_after)** — metrics_.record_rejection(reason). !retry_after.empty() → headers += Retry-After. send_protocol_error.
+- **send_cancelled_if_open(handle, protocol, reason, headers)** — handle.is_closed() || reason == none || client_disconnect → return. admin_cancel → body = anthropic ? anthropic_error_body(503, "request cancelled by admin") : {error: {message, type: server_error, param: null, code: request_cancelled}}; send 503. Иначе is_timeout = (reason == timeout) → reject(504/503, server_busy/draining, "request timed out"/"server is shutting down").
+- **send_caught_request_error(protocol, handle, base_headers, grammar_param)** — throw; catch: RequestCancelled → return. BadRequest → reject(e.status, bad_request, zdr().redact_error(e.what()), headers, e.param). text::ChatError → reject(400, bad_request, redact, headers, e.param). text::GrammarError → reject(400, bad_request, redact, headers, grammar_param). invalid_argument → reject(400, ...). exception → zdr().allows_telemetry_payload() → log::error "completions error: ..."; reject(500, internal_error, redact_internal("internal error: ", e.what()), headers). (...) → reject(500, internal_error, "internal error", headers).
+- **sampling_defaults_json(Sampling s)** (анонимный неймспейс) — {temperature, top_p, min_p, presence_penalty, frequency_penalty, repeat_penalty, top_k: значение или null}.
+- **model_card(snapshot)** — {id, object: "model", created, owned_by: "seppia", state: name_of(phase), max_model_len, input_modalities: (image_options_.enabled && snapshot.has_vision) ? ["text", "image"] : ["text"], sampling_defaults}.
+- **models_list_json()** — {object: "list", data: [model_card по router_.list()]}.
+- **model_card_by_id(id)** — router_.find; nullopt или model_card.
+- **health_json(is_ready, is_draining)** — по router_.list(): phase == ready → waiting += queue.waiting; running += queue.running; max_queue = max(max_queue, queue.max_queue). return {status: draining ? "draining" : (ready ? "ok" : "loading"), ok: true, ready: is_ready && !is_draining, model: default_model_id_, waiting, running, max_queue}.
+- **live_stats_json()** — found = false; fallback_device = −1. По router_.list(): fallback_device < 0 && !device_indices.empty() → fallback_device = [0]. phase == ready && live.has_value() → live = *snapshot.live; !id.empty() → live.model_id = id; max_ctx ≤ 0 → snapshot.max_model_len; memory_map.tiers пуст → router_.memory_map(id). device_index = device_indices.empty() ? 0 : [0]. out = stats_json(live, snapshot.queue, null, device_index); out["sampling_defaults"] = sampling_defaults_json; found = true; break.
+  - !found → out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{}, null, fallback_device < 0 ? 0 : fallback_device); out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_).
+  - zdr().allows_telemetry_payload() → out["image_cache"] = {enabled, entries, bytes, hits, misses, evictions, bypasses}.
+  - return out.
+- **submit_count_tokens(request, handle, base_headers, presented_api_key, drain_pin)** — dispatch(..., ApiProtocol::anthropic_messages, {}, Trace{}, ..., count_tokens_only = true, ...).
+- **submit(...)** — dispatch(..., count_tokens_only = false, ...).
+
+### void Chat::enqueue_work(pool, busy_message, prefetch_media, call)
+- task_id = pool.alloc_id(). entry = make_shared<PendingSwapEntry>: request_id, trace_id = trace_id_hex(trace), model_id = target_model, protocol = protocol_name, pool = &pool, task_id, handle, api_protocol, headers = base_headers, tracked = !count_tokens_only.
+- weak_entry = weak_ptr(entry). entry->cancel_reason = attach_disconnect_cancel(handle, [this, weak_entry] { locked → try_cancel_queued_swap(locked, client_disconnect) }).
+- !count_tokens_only → register_pending_swap(entry).
+- submitted = pool.submit(task_id, лямбда [this, prefetch_media, call = move, entry] mutable:
+  - PendingScope unreg{this, entry, !count_tokens_only} — dtor: active → unregister_pending_swap.
+  - cancel = CancelToken{entry->cancel_reason.get()}. call.handle.is_closed() → return. cancel.is_requested() → send_cancelled_if_open; return.
+  - prefetch_media: snapshot = router_.find(target_model). skip_fetch = snapshot && phase == ready && !has_vision. !skip_fetch → fetch_error; !prefetch_remote_images_before_pin(call.body, image_options_, cancel, fetch_error) → handle.is_closed() → return; cancel.is_requested() → send_cancelled_if_open, return; reject(400, bad_request, fetch_error, headers, "messages"), return.
+  - run_request(move(call), ModelPin{}, entry->cancel_reason).
+- !submitted → fail_untrack → unregister_pending_swap; reject(fail_handle, fail_protocol, 503, server_busy, busy_message, fail_headers, nullopt, "1").
+
+### void Chat::dispatch(request, handle, protocol, request_id, trace, base_headers, presented_api_key, count_tokens_only, drain_pin)
+- parse_json_object(request.body, false, caches_.is_zdr(), raw_body, parse_error) → fail: !count_tokens_only && allows_telemetry_payload → log::warn "chat bad JSON: ..."; reject(400, bad_request, parse_error); return. request.body.clear(); shrink_to_fit().
+- pick_target_model(router_, raw_body, true, target_model, status, reject_reason, model_error) → fail: reject(status, reason, model_error, headers, "model"); return.
+- cache_plan{}; work_body. try:
+  - legacy_completions → validate_completions_body_cheap(raw_body); work_body = move(raw_body).
+  - anthropic_messages → work_body = anthropic_to_chat_body(raw_body, !count_tokens_only, count_tokens_only ? null : &cache_plan); validate_chat_body_cheap(work_body, structured_outputs_).
+  - openai_responses → work_body = responses_to_chat_body(raw_body); validate_chat_body_cheap.
+  - иначе → validate_chat_body_cheap(raw_body, structured_outputs_); work_body = move(raw_body).
+  - catch (...) → send_caught_request_error(protocol, handle, base_headers); return.
+- rate_limit_ → adm = try_admit_rpm(); status != ok → reject(429, rate_limit, "rate limit exceeded", headers, nullopt, to_string(max(1, retry_after_s))); return.
+- handle.is_closed() → return.
+- needs_remote_fetch = image_options_.enabled && allow_remote_urls && zdr().allows_remote_fetch() && protocol != legacy_completions && has_remote_https_image_url(work_body).
+- PendingCall call{request = move, handle = move, protocol, request_id = move, trace, base_headers = move, presented_api_key, body = move(work_body), cache_plan, target_model = move, count_tokens_only, active_pin = make_shared<ActivePin>(this, move(drain_pin))}.
+- needs_remote_fetch → enqueue_work(*media_pool_, "server busy: media fetch queue is full", true, move(call)); return.
+- ready_acq = router_.try_acquire_ready(target_model). ready_acq.status.ok() → run_request(move(call), move(ready_acq.pin)); return.
+- ready_acq.status.error != busy → mapped = map_router_err(error); reject(handle, protocol, mapped.status, mapped.reason, detail, headers, nullopt, mapped.status == 503 ? "1" : ""); return.
+- busy_message = count_tokens_only ? "server busy: swap queue is full" : "server busy: model swap queue is full". enqueue_work(*swap_pool_, busy_message, false, move(call)).
+
+### bool Chat::parse_protocol_request(pin, call, cancel, tenant_ns, parsed)
+- try: legacy_completions → parsed = parse_completions_request(call.body, pin->fmt, pin->max_model_len, pin->sampling_defaults, pin->engine->supports_prompt_logprobs()); true.
+- Иначе: img_opts = effective_image_options(image_options_, *pin->engine); img_opts.allow_remote_urls &&= zdr().allows_remote_fetch(). ParseOptions opts{structured_outputs, check_room = !count_tokens_only, cache_plan = (!count_tokens_only && (cache_plan.count > 0 || has_tools_breakpoint)) ? &call.cache_plan : null, default_effort, cancel, image_cache = caches_.image_cache_for_request(), tenant_ns, cache_prompt_allowed = zdr().allows_cache()}.
+- parsed = parse_request(call.body, pin->fmt, pin->max_model_len, pin->sampling_defaults, img_opts, opts).
+- cancel.is_requested() → send_cancelled_if_open; false. count_tokens_only → true.
+- inner: parsed.response_format.is_constrained() → inner = pin->grammar.create_constraint(parsed.response_format, parsed.prefill_ids); caches_.suppress_grammar_if_zdr(pin->grammar). Иначе parsed.tool_choice.is_constrained() → inner = pin->grammar.create_tool_constraint(parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls, parsed.enable_thinking, parsed.prefill_ids); suppress_grammar_if_zdr.
+- has_tools = parsed.tools.is_array() && !empty && tool_choice.kind != none. budget = effective_thinking_budget(parsed.max_new_tokens, parsed.thinking_budget_tokens, thinking_answer_reserve_tokens_, has_tools, thinking_max_tokens_).
+- parsed.enable_thinking && (budget > 0 || thinking_loop_ngram_tokens_ > 0) → ThinkingGuardOptions{budget_tokens, loop_ngram_tokens, max_new_tokens, close_note, loop_note}; parsed.sampling.constraint = pin->grammar.wrap_thinking_guard(guard, parsed.prefill_ids, move(inner)). Иначе parsed.sampling.constraint = move(inner).
+- return true. catch (...) → grammar_param = parsed.tool_choice.is_constrained() ? "tool_choice" : "response_format"; send_caught_request_error(protocol, handle, base_headers, grammar_param); false.
+
+### void Chat::run_request(call, pre_acquired_pin, existing_cancel)
+- trace_id/span_id = count_tokens_only ? "" : trace_id_hex/span_id_hex(call.trace). log::ScopedContext{request_id, trace_id, span_id, target_model}.
+- error_headers = base_headers. try:
+  - handle.is_closed() → return. cancel_reason = existing_cancel ? move : attach_disconnect_cancel(handle). cancel = CancelToken{cancel_reason.get()}. check_cancelled лямбда: handle.is_closed() → true; !cancel.is_requested() → false; send_cancelled_if_open; true. check_cancelled() → return.
+  - pin = move(pre_acquired_pin). !pin → acq = router_.acquire(target_model, cancel). !ok → check_cancelled → return; mapped = map_router_err; reject(mapped..., detail, headers, nullopt, 503 ? "1" : ""); return. pin = move(acq.pin). check_cancelled → return.
+  - tenant = caches_.derive_tenant(header("X-Seppia-Cache-Namespace"), presented_api_key, cache_isolation_).
+  - parsed. !parse_protocol_request(pin, call, cancel, tenant.ns, parsed) → return. check_cancelled → return.
+  - count_tokens_only → handle.send(make_json_response(200, {input_tokens: parsed.prompt_ids.size()}, headers)); return.
+  - parsed.want_logprobs && !pin->engine->supports_logprobs() → reject(400, bad_request, "'logprobs' is not supported by this model", headers, "logprobs"); return.
+  - rate_limit_ → adm = try_admit_tpm(parsed.prompt_ids.size()). exceeds_tpm_limit → reject(400, bad_request, "prompt token count exceeds configured tpm_limit"); rate_limited → reject(429, rate_limit, "rate limit exceeded", headers, nullopt, retry_after). check_cancelled → return.
+  - prefix_hash = compute_prefix_hash_hex(pin->model_id, tenant.ns, parsed.prompt_ids, pin->model_hash, pin->edit_hash). base_headers += X-Seppia-Prefix-Hash.
+  - start_session(move(pin), move(parsed), protocol, handle, move(request_id), trace, prefix_hash, tenant, move(base_headers), move(active_pin)).
+- catch exception → !handle.is_closed() → allows_telemetry_payload → log::error "run_request error: ..."; reject(500, internal_error, redact_internal("internal error: ", what), error_headers). catch (...) → reject(500, "internal error").
+
+### struct Chat::JobSession final : SseStream
+- DeliveryMode : uint8 {sync = 0, sse = 1}.
+- Поля: mode; shared_ptr<JobKeepalive> keepalive; Chat* chat; const string model_id; ApiProtocol protocol; shared_ptr<Job> job; text::StreamParser parser; AsyncResponseHandle handle; base_headers; echo_prefix; suffix; optional<SseWriter> writer; JobBatch pending_batch; size_t pending_tok_idx/pending_lp_idx = 0; bool batch_ended = false; vector<TokenLogprob> lp_rows; vector<text::Delta> deltas; optional<time_point> first_token_at/last_token_at; optional<string> failure; int failure_status = 500; bool want_logprobs/has_explicit_cache_control/prefill_notified/finished/recorded = false; string initial_frames;
+- atomic<bool> wake_pending{false}, terminal_wake_sent{false}. mutex sync_mu, session_mu; bool sync_running/sync_pending = false.
+- ctor(mode, keepalive, chat, protocol, job, parser, handle, headers) — model_id = keepalive && keepalive->pin ? pin->model_id : "".
+- **is_slow_loris_cancel()** — failure && *failure == "slow_loris_cancel".
+- **effective_output_tokens()** — max(parser.num_tokens(), job->generated_tokens()).
+- **clear_resources_locked()** — pending_batch = {}; idx = 0; writer.reset(); return move(keepalive).
+- **is_terminal_locked()** — parser.finish_reason().has_value() || batch_ended || failure.has_value() || is_abort_cancel(job->cancel_reason()).
+- **drain_batch_locked(sse_out)** — emit_sse = sse_out != null. emit_sse && !prefill_notified && job->prefill_done() && writer → prefill_notified = true; created = has_explicit_cache_control ? job->cache_created_tokens() : 0; writer->on_prefill_ready(*sse_out, job->reused_tokens(), created). max_tokens = emit_sse ? 16 : SIZE_MAX. Цикл: pending_batch пуст → pending_batch = job->try_take(); idx = 0. пуст → break. feed_job_batch(...). emit_sse && writer && !deltas.empty() → writer->set_cache_usage(reused, created); !lp_rows.empty() → push_logprobs + clear; n = parser.num_tokens(); по merge_deltas(deltas): writer->write_delta(*sse_out, delta, n). is_terminal_locked() → break. emit_sse && !sse_out->empty() → break.
+- **TerminalOutcome** — {ok = true; abort_close = false; is_admin_cancel = false; status = 200; out_tokens = 0; message}.
+- **fallback_cancel_stats()** — job->try_stats().value_or(GenerateStats{prompt_tokens, reused, cache_created, finish = cancelled}).
+- **record_once_locked(stats, output_tokens, finish_str)** — recorded → return. chat->record_completed(...); recorded = true.
+- **classify_terminal_locked(stats) → TerminalOutcome** — cancel_reason = job->cancel_reason(). is_abort = is_slow_loris_cancel() || is_abort_cancel || failure. output_tokens = is_abort ? effective : parser.num_tokens(). log_completion(...). record_cancel = {stats.finish = cancelled; record_once(..., "cancelled")}.
+  - slow_loris || client_disconnect → record_cancel; {false, true, false, 503, out, "client disconnected"}.
+  - shutdown → record_cancel; metrics.record_rejection(draining); {false, false, false, 503, out, "server is shutting down"}.
+  - timeout → record_cancel; record_rejection(server_busy); {false, false, false, 504, out, "request timed out"}.
+  - admin_cancel → record_cancel; {false, false, true, 503, out, "request cancelled by admin"}.
+  - failure → status_code = (failure_status == 400) ? 400 : 500; record_rejection(bad_request/internal_error); record_once(stats, out, "error"); {false, false, false, status_code, out, redact_error(*failure)}.
+  - Иначе record_once(stats, out, parser.finish_reason()); {true, false, false, 200, out, ""}.
+- **abort_on_exception_locked(sse_out, raw_message, record_500, scheduler_out, keepalive_out)** — finished = true; job->cancel(client_disconnect). keepalive->pin → scheduler_out = pin->scheduler. record_500 → metrics.record_rejection(internal_error). record_once(fallback_cancel_stats(), effective_output_tokens(), "error"). sse_out && writer → try writer->fail(*sse_out, redact_internal("", raw_message), effective, 500) catch(...). keepalive_out = clear_resources_locked().
+- **finish_sse_locked(out, stats, released_keepalive) → PumpStatus** — finished = true. outcome = classify_terminal_locked(stats). status_out = eof_clean. !outcome.ok → abort_close → abort_close; writer → writer->fail(out, message, out_tokens, status). Иначе: !lp_rows.empty() && writer → push_logprobs + clear; created = has_explicit_cache_control ? stats.cache_created_tokens : 0; writer → writer->finish(out, parser.finish_reason(), parser.stop_sequence(), out_tokens, stats.reused_tokens, parser.reasoning_tokens(), created). released_keepalive = clear_resources_locked(). return status_out.
+- **check_stall() override → bool** — !job->try_stats().has_value() → false. return is_abort_cancel(job->cancel_reason()).
+- **pump(out) override → PumpStatus** — wake_pending = false (seq_cst). released_keepalive; scheduler_to_withdraw. result = more. Под session_mu: finished → eof_clean. try: !initial_frames.empty() → out.append + clear + shrink_to_fit. drain_batch_locked(&out). is_terminal_locked() && (stats = job->try_stats()).has_value() → result = finish_sse_locked(out, *stats, released_keepalive). catch exception → log (если allows_telemetry_payload) "pump_sse error"; abort_on_exception_locked(&out, what, false, ...); result = abort_close. catch (...) → аналогично "internal error".
+  - scheduler_to_withdraw → withdraw(job, client_disconnect); reset. released_keepalive.reset(). return result.
+- **drain_sync_once()** — response_to_send; released_keepalive; scheduler_to_withdraw. Под session_mu: finished → return. try:
+  - handle.is_closed() → finished = true; keepalive->pin → scheduler_to_withdraw; cancel_stats = fallback_cancel_stats(); finish = cancelled; record_once(cancel_stats, effective, "cancelled"); released_keepalive = clear_resources_locked().
+  - Иначе drain_batch_locked(nullptr). is_terminal_locked() && try_stats().has_value() → finished = true; out = classify_terminal_locked(*stats). !out.ok → error_json = (is_admin_cancel && protocol != anthropic) ? {error: {message, type: server_error, param: null, code: request_cancelled}} : protocol_error_body(protocol, status, message); response_to_send = make_json_response(status, error_json, base_headers). Иначе result = parser.result(); input_tokens = prompt_ids.size(); created_tokens = has_explicit_cache_control ? stats->cache_created_tokens : 0; tokenizer = keepalive->pin ? &pin->fmt.tokenizer() : null; body_json = protocol_completion_json(protocol, job->id, time(null), model_id, result, input_tokens, out_tokens, stats->reused_tokens, want_logprobs ? &lp_rows : null, tokenizer, created_tokens, echo_prefix, suffix); response_to_send = make_json_response(200, body_json, base_headers). released_keepalive = clear_resources_locked().
+  - catch exception → abort_on_exception_locked(null, what, true, ...); !handle.is_closed() → response_to_send = 500 protocol_error_body(redact_internal("", what)). catch (...) → аналогично "internal error".
+  - scheduler_to_withdraw → withdraw(job, client_disconnect). response_to_send → handle.send. released_keepalive.reset().
+- **run_sync_drain()** — RunningReset reset_scope{*this} (dtor: !cleared → под sync_mu: sync_running = false; sync_pending = false). Цикл: drain_sync_once(). Под sync_mu: session_mu → done = finished. done || !sync_pending → sync_running = sync_pending = false; reset_scope.cleared = true; return. sync_pending = false.
+- **schedule_sync_drain(self) static** — Под sync_mu: sync_running → sync_pending = true; return. sync_running = true. try: !chat->sync_drain_pool_ || !submit([self]{ run_sync_drain(); }) → под sync_mu: sync_running = false. catch (...) → sync_running = false.
+- **on_disconnect() override** — job->cancel(client_disconnect). released_keepalive; scheduler_to_withdraw. Под session_mu: keepalive->pin → scheduler_to_withdraw. was_finished = finished; finished = true. output_tokens = effective. !recorded → recorded = true; cancel_stats = try_stats() или fallback; finish = cancelled; chat->record_completed(job, model_id, protocol, cancel_stats, output_tokens, first_token_at, "cancelled"). !was_finished && !is_zdr() → log::emit("cancel", "id=... tokens=... reason=client_disconnected"). released_keepalive = clear_resources_locked().
+  - scheduler_to_withdraw → withdraw(job, client_disconnect). released_keepalive.reset().
+
+### void Chat::start_session(pin, request, protocol, handle, request_id, trace, prefix_hash, tenant, base_headers, active_pin)
+- StreamOptions stream_opts: stop = move(request.stop); accumulate = !request.stream; parallel_tool_calls; raw_passthrough = is_legacy_completions; parse_tool_calls = !legacy && tools.is_array() && !empty && tool_choice.kind != none; tools = move(request.tools).
+- parser = is_legacy_completions ? pin->fmt.parser({}, move(stream_opts)) : pin->fmt.parser(request.prefill_ids, move(stream_opts)).
+- JobSpec spec{prompt_ids = move, images = move, checkpoint_splits, checkpoint_split_count, tenant_ns = tenant.ns, cache_parkable = tenant.parkable && !caches_.is_zdr(), max_new_tokens, sampling, request_id = move, prefix_hash_hex = move, trace_id = trace_id_hex(trace), span_id = span_id_hex(trace), model_id = pin->model_id, cache_prompt = caches_.allow_prompt_cache(request.cache_prompt)}.
+- job = make_shared<Job>(move(spec)). error_headers = base_headers.
+- keepalive = make_shared<JobKeepalive>(move(pin), move(active_pin), this, job->id, protocol). job->set_completion_sentinel(keepalive).
+- mode = request.stream ? sse : sync. session = make_shared<JobSession>(mode, keepalive, this, protocol, job, move(parser), handle, request.stream ? vector{} : move(base_headers)).
+- session->want_logprobs = request.want_logprobs; has_explicit_cache_control; echo_prefix = move; suffix = move.
+- handle.is_closed() → job->release_completion_sentinel(); return.
+- mode == sse → session->writer.emplace(protocol, initial_frames, job->id, (int64)time(null), keepalive->pin->model_id, prompt_ids.size(), request.include_usage, want_logprobs ? &keepalive->pin->fmt.tokenizer() : null, echo_prefix, suffix).
+- mode == sync → weak_session; job->set_wake_callback([weak_session]{ lock → schedule_sync_drain(s) }).
+- scheduler = keepalive->pin->scheduler. !scheduler || !scheduler->submit(session->job) → job->set_wake_callback(null); job->release_completion_sentinel(); metrics_.record_rejection(server_busy); mode == sync → session->base_headers += Retry-After: 1, send_protocol_error(handle, protocol, 503, "server busy: request queue is full", session->base_headers). Иначе base_headers += Retry-After: 1; send_protocol_error(handle, protocol, 503, ..., base_headers). return.
+- queue_stats = scheduler->stats(). metrics_.set_running(model_id, running); set_waiting(model_id, waiting).
+- try:
+  - mode == sse → handle.start_sse(session, move(base_headers)); weak_session; job->set_wake_callback([weak_session, handle]{ lock → job->try_stats().has_value() ? (!terminal_wake_sent.exchange(true) → handle.wake_sse()) : (!wake_pending.exchange(true) → handle.wake_sse()) }). handle.is_closed() → session->on_disconnect().
+  - Иначе handle.set_disconnect_callback([session]{ session->on_disconnect(); }); handle.is_closed() → session->on_disconnect().
+- catch (...) → scheduler->withdraw(job, client_disconnect); job->release_completion_sentinel(); released; под session->session_mu: finished = true; released = clear_resources_locked(); released.reset(); !handle.is_closed() → metrics_.record_rejection(internal_error); send_protocol_error(handle, protocol, 500, "internal error", error_headers).

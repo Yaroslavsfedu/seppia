@@ -641,8 +641,8 @@
 - [x] src/serve/admin.h
 - [x] src/serve/anthropic.cpp
 - [x] src/serve/auth.h
-- [ ] src/serve/chat.cpp
-- [ ] src/serve/chat.h
+- [x] src/serve/chat.cpp
+- [x] src/serve/chat.h
 - [ ] src/serve/completions.cpp
 - [ ] src/serve/history.cpp
 - [ ] src/serve/history.h
