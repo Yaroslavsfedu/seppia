@@ -948,3 +948,77 @@ Walk-селектор (последовательный draft) solo и batch. `s
 - **`summarize_spill_stats(bank, spill, plan)`** — off_gpu_bytes = Σ (total − live)·stride по плоскостям; MoeCacheSnapshot{has_planes, is_degraded, table_count, live/max_slots, direct_experts, off_gpu_expert_bytes}; spill->stats(); summarize_spill_stats_plan(snap, spill_stats?, plan).
 - **`report_moe_cache_stats(tag, stat_ptrs, stream)`** — stream null/empty → return; по stat_ptrs: cudaMemcpyAsync D2H + drain_teardown (ошибка → return); sum.hits/misses; loads == 0 → return; log "tag: moe-cache hit rate X% (hits, misses, layers)".
 
+## src/models/common/elastic_plan.h (344 строки)
+
+Планировщик эластичного MoE-кэша и VMM-шагов. `seppia::model`. Зависит от core/checked, mem/{admission,layout,solver,vmm_layout}, seppia/engine.
+
+### Структуры (trivially copyable, static_assert)
+- **`MoePlaneSpec`** — {mapped_bytes; stride_bytes; granularity_bytes; fetch_scratch_slots; max_slots; is_fallback; used_bytes; chunks span; reserved_bytes = max; layer_index}.
+- **`KvPlaneSpec`** — {mapped_bytes; page_stride_bytes; granularity_bytes; is_fallback; used_bytes; chunks; reserved_bytes = max}.
+- **`ElasticStepInput`** — {current_mapped_pages; init_mapped_pages = 1; max_pages = 1; target_pages; min_target_pages; shrink; is_initial_map; is_wddm; release_to_driver; invalidate_before_remap; device; retry_vram_floor_bytes; elastic_headroom_bytes; gpu::Snapshot budget; span<VmmExtent> reservoir; span<gpu::CacheLayer> layers; span<int> live}.
+- **`ElasticStepPlan`** — {clamped_target_pages; is_noop = true; kv_delta_bytes; cold_bytes; vector<int> counts; vector<VmmTarget> targets; gpu::Fit fit}.
+- **`ElasticApplyResult`** — {plan; applied; graphs_invalidated; oom_clamped; wddm_settled; caches_reclaimed; shortfall_bytes}.
+- **`enum ElasticCmdKind : uint8`** — done = 0; reclaim; settle_wddm; commit_vmm; fail_oom.
+- **`ElasticCmd`** — {kind; trim_pools; reclaim_caches; invalidate_before_remap; retry_floor_bytes; drop_pool_indices; prepare_remap; targets; release_donated; release_all_pool}.
+- **`ElasticObservation`** — {budget; pool; kv_planes; moe_planes; vmm_commit_failed; failed_resource; failed_shortfall_bytes}.
+
+### ElasticStepper (class)
+- ctor(ElasticStepInput); advance(obs) → ElasticCmd; outcome(); take_outcome().
+- Приватно: **`Phase`** — initial; after_partial_restore_reclaim; after_reclaim_or_settle; primary_vmm_committed; kv_only_shrink_committed; bisect_moe_restore; finished. Методы: is_partial_full_restore(kv_planes); finish_done(release_donated); evaluate_plan(obs); start_bisect_moe_restore(mapped_pages_now, obs); step_bisect_moe_restore(obs). Поля: input_, outcome_, phase_, tried_drop_unborrowed_/tried_before_remap_/tried_soft_reclaim_/tried_cache_reclaim_/tried_wddm_settle_/remap_prepared_/pools_trimmed_, bisect_mapped_pages_/lo_/hi_/pending_mid_, bisect_committed_counts_/pending_counts_.
+
+### Планирование fill
+- **`ElasticFillCeilings`** — {floor_bytes; cap_bytes optional}.
+- **`StartupElasticFillInput`** — {use_cuda_graphs; can_become_direct; num_layers; has_drafter; PoolConfig pool; expected_warm_graph_count; graph_pool_bytes; spent_graph_bytes; extra_resident_verify_pairs; bytes_to_full_direct; steady_primary_floor_bytes; cur_free_bytes; cur_owned_bytes; budget_cap_bytes}.
+- **`StartupElasticFillPlan`** — {should_fill; allow_direct; expects_dual_dispatch; planned_graph_bytes; second_graph_est_bytes; fill_headroom_bytes; cap_headroom_bytes; fill_ceilings}.
+- **`CacheFillResult`** — {requested_counts; committed_counts; requested_extra_slots; committed_extra_slots; partial; attempts}.
+- **`MoeBorrowPlan`** — {counts; freed_bytes}.
+- **`compute_elastic_fill_ceilings(vram_floor, budget_cap, cur_free, cur_owned, headroom) → ElasticFillCeilings`** (noexcept).
+- **`plan_startup_elastic_fill(in) → StartupElasticFillPlan`** (noexcept).
+- **`finalize_startup_fill_max_slots(layers, committed_counts)`**.
+- **`kv_plane_target_bytes(plane, pages) → size_t`** / **`moe_plane_target_bytes(plane, slots) → size_t`**.
+- **`allow_direct_expert_dispatch(direct_graphs_prepared, all_slots_direct) → bool`** (constexpr: конъюнкция).
+- **`moe_bytes_to_full_direct(planes) → size_t`**.
+- **`fit_cache_prefix(snapshot, device, layers, planes) → vector<int>`**.
+- **`plan_moe_borrow_counts(layers, live, planes, need_bytes) → MoeBorrowPlan`**.
+- **`plan_moe_restore_counts(layers, live, desired, planes, initial_vmm_bytes, target_lent_bytes) → vector<int>`**.
+
+### fill_cache (template)
+**`fill_cache<ObserveFn, ApplyFn, RollbackFn>(device, layers, base_planes, observe_snapshot, apply_prefix, rollback_to_prefix) → CacheFillResult`** — k_max_backoff_probes = 8; CacheSchedule(layers); extra_of(counts) = Σ max(0, counts − floor); requested = fit_cache_prefix(observe); extra == 0 → результат; попытка apply_prefix(requested); catch Exhausted → rollback(prefix(0)); бинарный поиск lo = 0, hi = extra − 1: свежий refresh (observe → fit; refreshed ∈ (0, hi] → попытка apply; успех → lo = hi = refreshed; неудача → hi = refreshed − 1); цикл while lo < hi && probes < 8: mid = lo + (hi − lo + 1)/2; apply(prefix(mid)): успех → lo = mid; Exhausted → rollback(lo), hi = mid − 1; committed = prefix(lo); partial = lo < extra.
+
+### Прочее
+- **`plan_elastic_step(in, kv_planes, moe_planes) → ElasticStepPlan`**.
+- **`plan_largest_fitting_grow(base, min_pages, max_pages, kv, moe) → optional<ElasticStepPlan>`**.
+- **`MoeCacheSnapshot`** (trivially copyable) — {has_planes; is_degraded; table_count; live_slots; max_slots; direct_experts; off_gpu_expert_bytes}.
+- **`summarize_spill_stats_plan(bank, spill_moe_stats, plan) → SpillStats`** (noexcept).
+
+## src/models/common/elastic_plan.cpp (901 строка)
+
+Реализация elastic_plan.h. `seppia::model`. Зависит от elastic_plan.h, core/checked, mem/admission, seppia/vram.
+
+### Внутреннее
+- **`mapped_target_bytes<Plane>(plane, count, stride)`** — stride == 0 → mapped_bytes; bytes = max(count·stride, used); target = round_up(bytes, fallback ? 1 : granularity); target > reserved → length_error; target ≥ mapped || chunks пусто → target; иначе вычёт хвостовых чанков (reverse): retained −= chunk пока chunk > retained − target.
+- **`build_kv_only_shrink_targets(target_pages, kv, moe)`** — KV: kv_plane_target_bytes; MoE: без изменений (mapped_bytes).
+- **`collect_unborrowed_pool_indices(pool_count, targets)`** — borrowed-маска из target.borrowed; индексы не-borrowed → drop.
+
+### Функции
+- **`compute_elastic_fill_ceilings(vram_floor, budget_cap, cur_free, cur_owned, headroom)`** — desired_floor = sat_add(floor, headroom); out.floor = cur_free > floor ? min(cur_free, desired) : floor; budget_cap > 0 → desired_cap = sat_sub(cap, headroom); out.cap = cur_owned < cap ? max(cur_owned, desired_cap) : cap.
+- **`plan_startup_elastic_fill(in)`** — second_graph_est = (graphs && can_direct) ? estimate_second_graph_set_bytes(...) : 0; graphs && can_direct → dual_planned = prepare_graph_bytes(..., dual = true); dual_fill_headroom = compute_elastic_fill_headroom_bytes(dual, spent, true, true, second_est); dual_cap_headroom = sat_add(headroom, k_min_safety/2); dual_ceilings = compute_elastic_fill_ceilings(steady_floor, cap, free, owned, dual_headroom); cap при headroom-разнице; direct_fill_avail = sat_sub(free, floor) (− cap-avail); allow_direct = bytes_to_full_direct ≤ avail; иначе allow_direct = true; expects_dual_dispatch = graphs && can_direct && allow_direct; planned_graph_bytes = prepare_graph_bytes(..., expects_dual); fill_headroom = compute_elastic_fill_headroom_bytes(planned, spent, graphs, true, second_reserve если dual); cap_headroom = dual ? sat_add(fill, safety/2) : fill; should_fill = !cap || owned < cap; fill_ceilings = compute(...); cap-коррекция при разнице headroom.
+- **`finalize_startup_fill_max_slots(layers, committed)`** — размеры равны иначе invalid_argument; committed ∈ [floor, max] иначе invalid_argument; layers[i].max_slots = committed.
+- **`kv_plane_target_bytes(plane, pages)`** — pages < 0 → invalid_argument; mapped_target_bytes(pages, page_stride).
+- **`moe_plane_target_bytes(plane, slots)`** — fallback → mapped; отрицательные → invalid_argument; capped = min(slots, max_slots при max > 0); count = capped + fetch_scratch; mapped_target_bytes(count, stride).
+- **`moe_bytes_to_full_direct(planes)`** — Σ sat_add(0, target(max_slots) − mapped) при target > mapped.
+- **`fit_cache_prefix(snapshot, device, layers, planes)`** — CacheSchedule; Interval[0, extra_slots]; largest_fitting(n): counts = prefix(n); cost = {Phase::fill, 1, device}; по плоскостям: CHECK (idx < layers, max_slots равен, floor-backeered) иначе logic_error; target = moe_plane_target_bytes(counts[idx]); target > mapped → cost += delta; plan_memory; exhausted → false; иначе CHECK true; !best → throw Exhausted("expert cache floor"); return prefix(best).
+- **`plan_moe_borrow_counts(layers, live, planes, need_bytes)`** — need == 0 / пусто → live; размеры равны иначе logic_error; live ∈ [floor, max] иначе logic_error; live_prefix = Σ(live − floor); == 0 → live; freed_for_counts(counts) = Σ (mapped − target) по не-fallback; largest_fitting(prefix): freed ≥ need; chosen; counts = prefix(chosen); freed_bytes.
+- **`plan_moe_restore_counts(layers, live, desired, planes, initial_vmm_bytes, target_lent)`** — размеры равны иначе logic_error; capped[i].max_slots = min(max, desired) (≥ floor); out = min(live, capped.max); target_lent == 0 → out = capped.max; max_bytes = sat_sub(initial, target); mapped_for(counts) = Σ target; largest_fitting(prefix): mapped ≤ max_bytes; target = prefix(best); out = max(out, target).
+- **`plan_elastic_step(in, kv_planes, moe_planes) → ElasticStepPlan`** — cur = max(0, current); floor = min(cur, max(1, init)); pages = shrink ? clamp(target, floor, cur) : clamp(target, cur, max(cur, max_pages)); CHECK размеры layers/live; live_prefix; degraded; pages == cur && !degraded → noop; kv_targets по плоскостям (kv_delta_bytes = |target − prior| по не-fallback); unit/monotoneinspect по reservoir-чанкам (device == in.device), granularity + хвосты чанков KV (shrink) и MoE (до floor-base; !backed floor → logic_error; invalid tail → logic_error); CacheSchedule; Interval[live_prefix (shrink || pages == cur) : 0, extra_slots, monotone]; price(prefix, allow_zero_cold_below_floor, active_budget, enforce_balance): counts = prefix; targets = for_plane по KV + MoE (donated-чанки в pool); acquire по не-fallback с ростом: take_compatible(pool, device, delta, granularity, callback → borrowed + donated-учёт); cold_bytes; unborrowed_donated → return_bytes = min(unborrowed, owned) при resolved-лимите; phase = shrink ? restore : grow; plan_memory (2 фазы при cold + return, иначе 1); overflow → overflow_error; enforce_balance → projection check (physical/ownership shortfall → exhausted); exhausted && allow_zero_cold && cold == 0 → fits; иначе false/throw. Выбор: elastic_headroom > 0 && layers → headroom_budget (floor += headroom, cap −= headroom) + largest_fitting(balance); иначе largest_fitting(budget); иначе largest_fitting(allow_zero_cold = true) → used_zero_cold; price(best); is_noop = pages == cur && (!best || counts == live).
+- **`plan_largest_fitting_grow(base, min, max, kv, moe)`** — min > max → nullopt; бинарный поиск mid: probe = base с target = mid; fit && !noop → best = cand, lo = mid + 1; иначе hi = mid − 1.
+- **`ElasticStepper`**:
+  - ctor — move input.
+  - **`is_partial_full_restore(kv)`** — !shrink/layers/fit → false; kv не пусто && clamped > max(1, init) → false; любой planned < max_slots → true.
+  - **`finish_done(release_donated)`** — phase = finished; cmd done; release_all_pool = release_donated && (release_to_driver || (shrink && clamped ≤ max(1, init))); trim_pools = release_all_pool && !pools_trimmed_.
+  - **`start_bisect_moe_restore(mapped_pages_now, obs)`** — пусто → finish_done(true); live_prefix = Σ(live − floor); bisect lo = live_prefix, hi = extra_slots; committed = live; phase = bisect; step_bisect.
+  - **`step_bisect_moe_restore(obs)`** — while hi > lo: mid = lo + (hi − lo + 1)/2; capped layers max = prefix(mid); retry_in = input с current/target = bisect_mapped, budget/reservoir из obs; capped moe max_slots; plan = plan_elastic_step; !fit/noop → hi = mid − 1; иначе pending_mid/pending_counts; cmd commit_vmm(targets); return; иначе counts = committed; finish_done(true).
+  - **`evaluate_plan(obs)`** — !fit && pool не пусто && !tried_drop_unborrowed → reclaim(drop unborrowed); is_noop_shrink = !fit && shrink && clamped == cur; !initial_map && !fit && !noop_shrink: invalidate_before_remap && !prepared → reclaim(invalidate); !shrink && !tried_soft_reclaim → reclaim(trim + drop all + retry_floor); !shrink && !tried_cache_reclaim → reclaim(reclaim_caches); wddm && !tried_wddm_settle → settle_wddm; !shrink && !fit: min_pages = clamp(min_target ?: clamped); min > cur && min < clamped → plan_largest_fitting_grow(min, clamped − 1) → oom_clamped; !fit: initial_map → fail_oom(shortfall); shrink → clamped < cur ? kv_only commit (prepare_remap при необходимости, phase kv_only) : start_bisect; иначе oom_clamped + fail_oom; fit → prep = invalidate && !prepared; commit_vmm(targets), phase primary_vmm_committed.
+  - **`advance(obs)`** — refresh_and_plan = input.budget/reservoir = obs + plan_elastic_step; фазы: initial → plan; noop → finish_done(full_shrink_release); partial_full_restore → reclaim(trim + drop unborrowed + retry_floor, phase after_partial_restore_reclaim); иначе evaluate_plan; after_partial_restore_reclaim/after_reclaim_or_settle → plan; noop → finish; evaluate; primary_vmm_committed → !failed → applied + graphs_invalidated + finish_done(shrink || release); failed → shortfall + fit exhausted; shrink → clamped < cur ? kv_only : bisect; иначе oom_clamped (!initial) + fail_oom; kv_only_shrink_committed → failed → fail_oom; иначе applied + start_bisect(clamped); bisect_moe_restore → !failed → counts = pending + applied + finish(true); failed → hi = pending_mid − 1 + step_bisect; finished → done.
+- **`summarize_spill_stats_plan(bank, spill_stats, plan)`** — elastic = Σ is_elastic; planned_spilled = Σ (!elastic && peer_vram == 0 && (ram || nvme > 0)); spill_stats → copy + elastic_layers; иначе: is_active = has_spilled || degraded; mode = gpu; spilled_layers = degraded ? max(planned, table_count) : (has_spilled ? (planned ?: table_count) : 0); planes/tables → min/max/direct; active → off_gpu = bank.off_gpu ?: plan.expert_disjoint_host_bytes.
+

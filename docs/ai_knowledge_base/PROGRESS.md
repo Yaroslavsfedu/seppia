@@ -372,8 +372,8 @@
 - [x] src/models/common/dflash2/slots.cpp
 - [x] src/models/common/elastic.cpp
 - [x] src/models/common/elastic.h
-- [ ] src/models/common/elastic_plan.cpp
-- [ ] src/models/common/elastic_plan.h
+- [x] src/models/common/elastic_plan.cpp
+- [x] src/models/common/elastic_plan.h
 - [ ] src/models/common/expert_tier.cpp
 - [ ] src/models/common/expert_tier.h
 - [ ] src/models/common/expert_tier_host.h
