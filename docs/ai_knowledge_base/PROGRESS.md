@@ -123,7 +123,7 @@
 - [x] src/engine/grammar_async.h
 - [x] src/engine/kv_hash.cpp
 - [x] src/engine/kv_pool.cpp
-- [ ] src/engine/kv_pool.h
+- [x] src/engine/kv_pool.h
 - [ ] src/engine/kv_pool_tier.cpp
 - [ ] src/engine/kv_pool_vmm.cpp
 - [ ] src/engine/kv_state.cpp
