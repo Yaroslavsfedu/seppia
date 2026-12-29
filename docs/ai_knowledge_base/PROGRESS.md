@@ -581,8 +581,8 @@
 - [x] src/models/qwen35/internal.h
 - [x] src/models/qwen35/load.cpp
 - [x] src/models/qwen35/mtp/forward.cpp
-- [ ] src/models/qwen35/mtp.h
-- [ ] src/models/qwen35/mtp/load.cpp
+- [x] src/models/qwen35/mtp.h
+- [x] src/models/qwen35/mtp/load.cpp
 - [ ] src/models/qwen35/probe.cpp
 - [ ] src/models/qwen35/probe.h
 - [ ] src/models/qwen35/prompt.cpp

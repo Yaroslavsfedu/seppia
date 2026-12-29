@@ -4405,3 +4405,81 @@ MTP-drafter: генерация draft-токенов (emit_step → input_proj �
 - kv_slice → kv = alloc(total_rows, 2·kv_dim); run_dense_proj(kv_slice); k_src/k_stride = kv/2·kv_dim. !kv_slice && fused → qkv = alloc(total_rows, qg_dim + 2·kv_dim); run_dense_proj(aw.qkv); k_src = qkv + qg_dim; stride = qg_dim + 2·kv_dim. Иначе k/v = alloc; run_dense_proj(aw.k/aw.v); k_src/v_src.
 - !measuring → SEPPIA_CHECK(pool_). QsaDirectKvStore{slabs, kv_fmt_, block_tables_dev(), max_pages_per_slot(), strides}. qsa_qkv_prep_slots_bf16(null, 0, k_src, k_stride, v_src, v_stride, null, aw.k_norm, null, null, null, slots_dev, bucket_slots, total_rows, 0, kv_heads, head_dim, rotary_dim, rms_eps, rope_theta, true, stream, &kv_store, null, rope_off_dev).
 
+## src/models/qwen35/mtp.h (158 строк)
+
+Интерфейс MTP-drafter Qwen3.5. Зависит от cuda/{arena,heap,buffer,stream}.h, models/common/spec/{mtp,mtp_ops,mtp_pool,suffix_hybrid}.h, models/qwen35/internal.h, seppia/draft.h.
+
+### Константы
+- k_default_mtp_steps = 2; k_max_mtp_steps = k_max_decode_m − 1; k_mtp_kv_chunk = 128; k_mtp_sparse_k = kernels::head::k_max_sparse_topk; k_default_mtp_vocab = 65536; k_mtp_vocab_tier1 = 98304; k_mtp_vocab_tier2 = 151648. static_assert(k_max_mtp_steps ≤ MtpBatchStaging::k_max_steps).
+
+### Структуры
+- **MtpWeights** — {cuda::Heap heap; const float* enorm/hnorm = null; weights::Dense eh_proj; const float* head_norm = null; LayerWeights layer; uint64 hash = 0}.
+- **load_mtp_weights(cfg, model, stream) → unique_ptr<MtpWeights>** — объявление.
+- **MtpSoloSamplingStage** — {int32 top_k = 0; float temperature = 0; float top_p = 1; uint64 seed = 0}. trivially_copyable, !polymorphic.
+
+### class MtpBackend (!polymorphic)
+- **MtpBackend(Model& rt, const draft::Settings&)** / **~MtpBackend() noexcept**. Копирование удалено.
+- **bind_host(const spec::MtpHost*)** / **make_ops() → spec::MtpOps**.
+- **config() → spec::MtpConfig** (const, noexcept). **make_pool_spec(slot0_ctx, usable_vram_bytes, requested_slots) → MtpSlotPoolSpec**. **on_pool_rebuilt(const MtpSlotPool&)**. **observe_tokens(span<const int32>)**. **active_draft_vocab() → int**. **set_sampling(top_k, top_p)**. **stage_solo_sampling(temperature, seed, stream)**. **stage_host_embed(c, toks, dst_dev)**.
+- **emit_kv_only_slot(c, slot_id, tokens, tok_dev, host_tokens, h_in, pos0, rope_pos0, pos_dev)**. **emit_kv_only_slots(c, total_rows, bucket_slots, tok_dev, h_in, slots_dev, rope_off_dev)**. **emit_step(c, rows, step_idx, tok_dev, host_emb_dev, h_in, solo_pos_dev, batch_slots_dev, batch_rope_off_dev, draft_vocab, stochastic)**. **make_proposal(produced, stochastic, draft_vocab) → draft::Proposal**.
+- **scratch_ctx(s) → nn::Ctx** — Ctx::over(scratch_arena_, capacity, s, {}, {rt_.q8_workspace().data(), bytes}). **extra_workspace_bytes()** — fixed_arena_ + scratch_arena_ capacity. **on_reset()**.
+- **rt()** — Model&. **dev_draft_tokens() → int32***. **dev_h_cur() / dev_embed_stage() → nn::TapScalar***.
+- private: **image_token_id()**, **allocate_fixed_buffers()**, **allocate_scratch(const MtpSlotPool&)**, **emit_input_proj(...)**, **emit_layer(...)**, **emit_head(...)**.
+- Поля: rt_, weights_ (unique_ptr<MtpWeights>), kv_fmt_ = fp8, max_steps_ = k_default_mtp_steps, vocab_override_ = 0, graphs_enabled_ = true, fingerprint_hash_. obs_total_/obs_gt_t0_/obs_gt_t1_/obs_gt_t2_ (uint64). pool_ (const MtpSlotPool*), host_ (const spec::MtpHost*), max_ctx_tokens_. fixed_arena_, scratch_arena_, dev_h_cur_, dev_embed_stage_, dev_draft_tokens_, dev_sparse_ids_, dev_sparse_probs_, dev_sampling_stage_. sampling_pinned_, host_sampling_stage_, sampling_stage_done_, sampling_stage_in_flight_, sampling_top_k_, sampling_top_p_.
+- **make_mtp_drafter(Model& rt, draft::Kind kind, const draft::Settings&, int max_ctx_tokens) → unique_ptr<draft::Drafter>** — объявление.
+
+## src/models/qwen35/mtp/load.cpp (350 строк)
+
+Реализация MtpBackend + make_mtp_drafter. Зависит от mtp.h, prompt.h, core/bump.h, cuda/check.h, core/{math,perf}.h, kernels/attn/gqa_qsa.h, weights/layout.h.
+
+### Анонимный неймспейс
+- k_align_bytes = weights::k_align_bytes; k_mtp_suffix_t1_min_len = 8.
+- **resolve_mtp_steps(settings) → int** — base = (max_tokens_explicit || max_tokens > 0) ? max_tokens : k_default_mtp_steps. return clamp(base, 1, k_max_mtp_steps).
+
+### MtpBackend::MtpBackend(rt, settings)
+- rt_(rt); kv_fmt_ = facts.has_fp8 ? fp8 : bf16; max_steps_ = resolve_mtp_steps(settings); graphs_enabled_ = rt.runtime_config().use_cuda_graphs.
+- weights_ = load_mtp_weights(rt_.runtime_config(), rt_.config(), rt_.stream()). fingerprint_hash_: fp = fnv1a64("seppia.qwen35.mtp.v1"); hash_combine(fp, weights_->hash); hash_combine(fp, max_steps_).
+- sampling_stage_done_ = cuda::Event::create(). allocate_fixed_buffers().
+
+### ~MtpBackend()
+- sampling_stage_in_flight_ && sampling_stage_done_ → cuda::drain_teardown(sampling_stage_done_); in_flight = false.
+
+### image_token_id() → int32
+- rt_.config().ple_image_token_id > 0 ? он : k_image_placeholder_token_id.
+
+### config() → spec::MtpConfig
+- {hidden_row_elems = hidden, max_steps, kv_chunk_tokens = k_mtp_kv_chunk, max_decode_m = k_max_decode_m, sanitize_placeholder_id = image_token_id(), vocab_size, zero_kv_on_reset = true, embed_on_host = rt_.weights().embed_on_host, graphs_enabled, has_taps = true, default_confidence = 0.75f, display_name = "Qwen3.5 MTP drafter", family_tag = "qwen35::mtp", fingerprint_hash, requested_tap_layers = {}}.
+
+### make_pool_spec(slot0_ctx, usable_vram_bytes, requested_slots) → MtpSlotPoolSpec
+- page_toks = kernels::attn::k_kv_page_tokens. page_bytes = gqa_k_bytes + gqa_v_bytes + gqa_aux_bytes(kv_fmt_, page_toks, kv_heads, head_dim). pending_h_bytes = hidden·2. target_extra = requested_slots > 1 ? requested_slots − 1 : k_mtp_max_batch_slots − 1.
+- ring = plan_mtp_ring_ctx(slot0_ctx, 16, page_toks, page_bytes, usable_vram_bytes, facts.vram_bytes, target_extra, pending_h_bytes, sizeof(int32)).
+- spec: max_slots = k_mtp_max_neural_slots; min_slots = 2; slot0_ctx_tokens/extra_slot_ctx_tokens = ring.*; slot0_planes = MtpPlaneBytes{gqa_{k,v,aux}_bytes(kv_fmt_, ring.slot0_ctx_tokens, ...), extra_plane_bytes = 0}; extra_planes аналогично для ring.extra_slot_ctx_tokens; pending_h_bytes; extra_vram_budget_bytes = ring.*; paged_kv = true; kv_page_tokens = page_toks.
+
+### allocate_fixed_buffers()
+- draft_cap = max(k_max_mtp_steps, draft::k_suffix_max_tokens). Bump b = Bump::measure().
+- Оффсеты: o_h_cur = bump_offset(b, k_mtp_max_batch_slots·hidden·2); o_emb — аналогично; o_draft_tok = bump_offset(b, draft_cap·4); sparse_elems = k_max_mtp_steps·k_mtp_sparse_k; o_sparse_ids = bump_offset(b, sparse_elems·4); o_sparse_probs = bump_offset(b, sparse_elems·4); o_sampling = bump_offset(b, sizeof(MtpSoloSamplingStage)).
+- fixed_arena_.resize(b.used_bytes(k_align_bytes), stream). Указатели: dev_h_cur_, dev_embed_stage_, dev_draft_tokens_, dev_sparse_ids_, dev_sparse_probs_, dev_sampling_stage_ = fixed_arena_.at(offset).
+- stage_bytes = align_up(sizeof(MtpSoloSamplingStage), k_align_bytes). pinned = cuda::try_pin(stage_bytes); !pinned → perf::state().note("unpinned_host", "qwen35::mtp: sampling stage fell back to pageable"). sampling_pinned_ = pinned ? move : PinnedHost::unpinned(stage_bytes). memset 0. host_sampling_stage_ = data.
+
+### allocate_scratch(pool)
+- hidden/vocab. m_greedy = Ctx::measure(); emit_step(m_greedy, 1, 0, null, null, {null, 1, hidden}, null, null, null, vocab, false). m_stoch — аналогично stochastic = true.
+- bytes = max(m_greedy.total_bytes(), m_stoch.total_bytes(), 4096). slots_n = max(1, pool.slot_count()). max_exec = bucket_mtp_batch_slots(min(slots_n, k_mtp_max_batch_slots)). dummy_slot = {}.
+- По exec_m ∈ k_mtp_batch_slot_buckets (exec_m ≤ max_exec): по stoch ∈ {false, true}: m_b = measure(); scope; first_h = alloc<TapScalar>(exec_m, hidden); emit_step(m_b, exec_m, 0, null, null, first_h, null, &dummy_slot, null, vocab, stoch); bytes = max(...).
+- slots_n > 1 → obs_slots = min(slots_n, k_mtp_max_batch_slots). По obs_m ∈ spec::mtp_kv_scratch_probe_tokens(k_mtp_max_batch_observe_rows): m_obs = measure(); h_in = alloc(obs_m, hidden); emit_kv_only_slots(m_obs, obs_m, obs_slots, null, h_in, null, null); bytes = max(...).
+- По kv_m ∈ spec::mtp_kv_scratch_probe_tokens(k_mtp_kv_chunk): m_kv = measure(); emit_kv_only_slot(m_kv, 0, kv_m, null, {}, {null, kv_m, hidden}, 0, 0, null); bytes = max(...).
+- scratch_arena_.resize(bytes, stream).
+
+### on_pool_rebuilt(pool)
+- pool_ = &pool; max_ctx_tokens_ = pool.spec().slot0_ctx_tokens; allocate_scratch(pool).
+
+### set_sampling(top_k, top_p) / on_reset()
+- set_sampling → sampling_top_k_/top_p_. on_reset → обнулить obs_total_/obs_gt_t0_/t1_/t2_.
+
+### make_ops() → spec::MtpOps
+- ops.self = this. Лямбды-мосты: config, make_pool_spec, vram_floor_bytes (rt().runtime_config().vram_floor_bytes), slot_rope_deltas (rt().rope_pos_delta()), on_pool_rebuilt, observe_tokens_hook, can_batch_observe → true, graph_flags_for (out_draft_vocab = active_draft_vocab(); out_extra_bucket = 0; return 0), emit_kv_only_slot, emit_kv_only_slots, emit_step, scratch_ctx, stage_host_embed, dev_draft_tokens, dev_h_cur, dev_embed_stage, stable_taps_ptr (rt().final_hidden_dev()), make_proposal, stage_solo_sampling, set_sampling, extra_workspace_bytes, on_reset, destroy_self (delete static_cast<MtpBackend*>). return ops.
+
+### make_mtp_drafter(rt, kind, settings, max_ctx_tokens) → unique_ptr<draft::Drafter>
+- eff_ctx = max({16, max_ctx_tokens, rt.max_ctx_tokens()}). backend = make_unique<MtpBackend>(rt, settings). raw = backend.get(). ops = raw->make_ops(). destroy_fn = ops.destroy_self; ops.destroy_self = null.
+- **kind == hybrid** → steps = resolve_mtp_steps(settings). placeholder_id = ple_image_token_id > 0 ? он : k_image_placeholder_token_id. hcfg = HybridConfig{allow_stochastic_suffix = true, min_t1_suffix_len = k_mtp_suffix_t1_min_len, suffix_max_tokens = max_tokens_explicit ? min(steps, k_suffix_max_tokens) : k_suffix_max_tokens, kind}. hybrid = make_unique<SuffixHybridDrafter<MtpHost>>("Qwen3.5 MTP + Suffix drafter", "seppia.qwen35.hybrid_mtp.v1", hcfg, settings, eff_ctx, placeholder_id, ops, eff_ctx, rt.stream()). hybrid->inner().ops().destroy_self = destroy_fn. backend.release(). raw->bind_host(&hybrid->inner()). return hybrid.
+- Иначе → host = make_unique<MtpHost>(ops, eff_ctx, rt.stream()). host->ops().destroy_self = destroy_fn. backend.release(). raw->bind_host(host.get()). return host.
+
