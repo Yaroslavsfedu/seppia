@@ -456,8 +456,8 @@
 - [x] src/models/common/vision/probe.cpp
 - [x] src/models/common/vision/probe.h
 - [x] src/models/common/vision/vit_merger.cpp
-- [ ] src/models/common/vision/vit_merger.h
-- [ ] src/models/common/vision/vit_merger_layout.h
+- [x] src/models/common/vision/vit_merger.h
+- [x] src/models/common/vision/vit_merger_layout.h
 - [ ] src/models/deepseek/arch.h
 - [ ] src/models/deepseek/deepseek.cpp
 - [ ] src/models/deepseek/deepseek.h
