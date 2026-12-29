@@ -4345,3 +4345,63 @@ Forward-путь Qwen3.5: GDN-линейный слой, full-attn слой, MoE
 - ld.flush(); uploader.drain(); sync_setup; ld.release_scratch(). models::repack_moe_s8tc_layer(w->layer.moe.experts, null, null, experts, moe_inter, hidden, stream). w->heap.trim(); sync_setup.
 - mtp_policy{}: head = dense_fmt; dense_fp8_repack. seed = fnv1a64(&model, sizeof(model)); seed = fnv1a64(&mtp_idx, sizeof(mtp_idx), seed). w->hash = compute_model_hash(bundle, mtp_policy, {}, cfg.extra_weights, seed). return w.
 
+## src/models/qwen35/mtp/forward.cpp (640 строк)
+
+MTP-drafter: генерация draft-токенов (emit_step → input_proj → layer → head), KV-only режимы для batch-слотов. `seppia::models::qwen35`. Зависит от mtp.h, prompt.h, core/{check,math}.h, cuda/check.h, kernels/attn/gqa_qsa.h, kernels/dense/dense.h, kernels/head/topk_lm_head.h, kernels/norm/norm.h, kernels/rope/rope.h, models/common/hybrid.h, weights/layout.h, nn/{embedding,head}.h.
+
+### MtpBackend::make_proposal(produced, stochastic, draft_vocab) → draft::Proposal (const, noexcept)
+- p = make_greedy_proposal(dev_draft_tokens_, produced). stochastic && produced > 0 && dev_sparse_ids_ && dev_sparse_probs_ → p.sparse_ids_dev/sparse_probs_dev = соответствующие; sparse_stride_elems = k_mtp_sparse_k; sparse_k_elems = min(k_mtp_sparse_k, draft_vocab). return p.
+
+### MtpBackend::observe_tokens(tokens) (noexcept)
+- vocab = rt_.config().vocab_size(). vocab_override_ > 0 || vocab ≤ k_default_mtp_vocab → return. special_cut = vocab > 512 ? vocab − 512 : vocab. По id: id < 0 || id ≥ special_cut → continue. ++obs_total_; id ≥ k_default_mtp_vocab → ++obs_gt_t0_; id ≥ k_mtp_vocab_tier1 → ++obs_gt_t1_; id ≥ k_mtp_vocab_tier2 → ++obs_gt_t2_.
+
+### MtpBackend::active_draft_vocab() → int (const, noexcept)
+- vocab_override_ > 0 → min(vocab_override_, vocab). vocab ≤ k_default_mtp_vocab → vocab. obs_total_ ≥ 16 → obs_gt_t2_·8 > obs_total_ → vocab; obs_gt_t1_·8 > obs_total_ → min(k_mtp_vocab_tier2, vocab); obs_gt_t0_·8 > obs_total_ → min(k_mtp_vocab_tier1, vocab). Иначе min(k_default_mtp_vocab, vocab).
+
+### MtpBackend::stage_solo_sampling(temperature, seed, stream)
+- sampling_stage_in_flight_ && sampling_stage_done_ → cuda::sync_stage(sampling_stage_done_); in_flight = false. host_sampling_stage_->{top_k = sampling_top_k_, temperature, top_p = sampling_top_p_, seed}. cudaMemcpyAsync(dev_sampling_stage_ ← host, sizeof(MtpSoloSamplingStage), H2D, stream). sampling_stage_done_.record(stream); in_flight = true.
+
+### MtpBackend::stage_host_embed(c, toks, dst_dev) (const)
+- embed.format == bf16 → rb = hidden·2; emb_base = embed.data. По bi: tok = sanitize_token_id(toks[bi], image_token_id()); safe = tok ∈ [0, vocab) ? tok : 0. cudaMemcpyAsync(dst_dev + bi·hidden ← emb_base + safe·rb, rb, H2D, stream). return.
+- Иначе: sc = scope; nn::Embedding{table = embed, paths}. out = forward_host(c, toks). cudaMemcpyAsync(dst_dev ← out.data, toks·hidden·2, D2D, stream).
+
+### MtpBackend::emit_input_proj(c, tokens, tok_dev, host_tokens, host_emb_dev, h_in, h_out) (const)
+- hidden. emb_out: host_emb_dev != null → {host_emb_dev, tokens, hidden}. Иначе embed_on_host → measuring && host_tokens.empty() → alloc(tokens, hidden); иначе Embedding::forward_host(c, host_tokens). Иначе Embedding(c, tok_dev, tokens).
+- e_norm/h_norm = alloc(tokens, hidden); concat = alloc(tokens, 2·hidden). !measuring → rms_norm(emb_out, enorm → e_norm); rms_norm(h_in, hnorm → h_norm); hybrid_ops::mtp_concat_eh_bf16(e_norm, h_norm → concat, tokens, hidden, 1, stream). rt_.run_dense_proj(c, concat, eh_proj → h_out, false).
+
+### MtpBackend::emit_layer(c, h, pos0, rope_pos0, solo_pos_dev, batch_slots_dev, batch_rope_off_dev) (const)
+- batched = batch_slots_dev != null. rows; hidden; q_heads/kv_heads/head_dim; rotary_dim = effective_rotary_dim(). lw = weights_->layer; aw = lw.attn. shape{q_heads, kv_heads, head_dim}.
+- x/post_x = alloc(rows, hidden). !measuring → rms_norm(h, lw.input_norm → x).
+- qg_dim = q_heads·head_dim·2; kv_dim = kv_heads·head_dim. aw.has_fused_qkv() → qkv = alloc(rows, qg_dim + 2·kv_dim); run_dense_proj(x → aw.qkv → qkv); qg_ptr/k_src/v_src = qkv + {0, qg_dim, qg_dim + kv_dim}; strides: rows == 1 ? плотные : full. !batched → k_solo/v_solo = {src, 1, kv_dim}. Иначе qg/k_solo/v_solo = alloc; run_dense_proj ×3 (aw.q, aw.k, aw.v).
+- q/attn_out = alloc(rows, q_heads·head_dim); o_out = alloc(rows, hidden); dec_ws = alloc_ws(batched ? gqa_decode_paged_scratch_bytes(rows, shape) : gqa_decode_scratch_bytes(1, shape)).
+- !measuring → SEPPIA_CHECK(pool_ initialized). gate_ptr = qg_ptr + head_dim; gate_hs = 2·head_dim; gate_rs = qg_stride.
+  - **!batched**: q_extract_rmsnorm(qg_ptr, aw.q_norm → q, 1, q_heads, head_dim, rms_eps, stream); rms_norm(k_solo, aw.k_norm, kv_heads, head_dim → k_solo, inplace). rope::Args{q, k = k_solo, tokens = 1, q_heads, kv_heads, pos_offset = solo_pos_dev ? 0 : rope_pos0, positions = solo_pos_dev ? solo_pos_dev + 1 : null, pos_stride = 0, theta, head_dim, rotary_dim} → apply_neox. GqaPackKv{format = kv_fmt_, k = k_solo, v = v_solo, tokens = 1, pos0 = solo_pos_dev ? 0 : pos0, pos_dev, k/v/aux_cache = slot(0), shape} → gqa_pack_kv. GqaDecode{q, gate, gate_head_stride, gate_row_stride, m = 1, format, caches, pos0, pos_dev, max_ctx_tokens, scale = 1/sqrt(head_dim), scratch, out = attn_out, shape, sms} → gqa_decode.
+  - **batched**: QsaDirectKvStore{pool_->kv_{k,v,aux}_slab(), kv_fmt_, block_tables_dev(), max_pages_per_slot(), {k,v,aux}_page_stride_bytes()}. qsa_qkv_prep_slots_bf16(qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm, q, null, null, batch_slots_dev, rows, rows, q_heads, kv_heads, head_dim, rotary_dim, rms_eps, rope_theta, true, stream, &kv_store, null, batch_rope_off_dev). GqaDecodePaged{q, gate, ..., slabs, strides, block_tables, max_pages, slots_dev, bucket_slots = rows, max_rows = rows, read_only_verify = false, scale, scratch, out, shape, sms} → gqa_decode_paged.
+- run_dense_proj(attn_out → aw.o → o_out). !measuring → hc_post_combine(h, null, o_out, null, null, null, lw.post_norm → post_x, rows, hidden, 1, rms_eps, stream). next_q8 = false; run_moe_block(c, lw.moe, post_x, h, null, {}, false, null, false, next_q8, null).
+
+### MtpBackend::emit_head(c, rows, step_idx, final_h, draft_vocab, stochastic, batched) (const)
+- valid_v = clamp(draft_vocab, 1, vocab). hw = rt_.weights().lm_head. top_k = stochastic ? min(k_mtp_sparse_k, valid_v) : 1.
+- batch_ids = batched ? alloc<int32>(rows, top_k) : {}. batch_vals = (batched && stochastic) ? alloc<float>(rows, top_k) : {}. stoch_ids/stoch_vals = (!batched && stochastic) ? alloc(1, top_k) : {}.
+- solo_out_tok = dev_draft_tokens_ + step_idx. cand_ids = batched ? batch_ids : (stochastic ? stoch_ids : solo_out_tok). cand_vals = batched ? batch_vals : (stochastic ? stoch_vals : null).
+- **emit_commit lambda** (!measuring): batched → SEPPIA_CHECK(host_ != null); bp = host_->batch_staging().device_params(); stochastic → hybrid_ops::mtp_sample_batch_step_tokens(cand_ids, cand_vals, rows, top_k, bp->in.{temperature, top_k, top_p, seed}, step_idx, k_max_steps, bp->out.draft_tokens, stream); иначе mtp_scatter_draft_step_tokens(cand_ids, rows, k_max_steps, step_idx, bp->out.draft_tokens, stream); return. !batched && stochastic → off = step_idx·k_mtp_sparse_k; kernels::head::sample_sparse_topk(cand_ids, cand_vals, top_k, &dev_sampling_stage_->{temperature, top_k, top_p, seed}, step_idx, solo_out_tok, dev_sparse_ids_ + off, dev_sparse_probs_ + off, stream, null).
+- **pu.ready && hw.row_map == null && rows ≤ pruned::k_max_batch_rows && (!stochastic || top_k ≤ k_graph_top_k)** → !measuring: !stochastic → pu.argmax_rows(final_h, rows, cand_ids, stream, null, 0.0f) + (batched → emit_commit); stochastic → pu.topk_rows(final_h, rows, top_k, cand_ids, cand_vals, stream, null, false) + emit_commit. return.
+- **supports_gemv_topk(hw, rows, top_k)** → n_blocks = gemv_topk_blocks(valid_v); stage_vals/stage_ids = alloc(rows, n_blocks·top_k); out_val = cand_vals ? {} : alloc(rows, 1). !measuring → dense::gemv_topk(final_h, rows, hidden, hw, valid_v, top_k, stage_vals, stage_ids, facts, paths, stream); head::topk_merge(stage_vals, stage_ids, rows, n_blocks, top_k, 1.0f, 0.0f, cand_ids, cand_vals ? cand_vals : out_val, stream, hw.row_map); emit_commit. return.
+- **supports_q6k_lm_head_topk(hw, rows, top_k)** → n_blocks = q6k_topk_blocks(valid_v); n_q8_blocks = hidden >> 5; q8_qs = alloc<int32>(rows, n_q8_blocks·8); q8_d = alloc<float>(rows, n_q8_blocks); stage_vals/ids. !measuring → head::q6k_lm_head_topk(final_h, rows, hidden, hw, valid_v, top_k, q8_qs, q8_d, stage_vals, stage_ids, stream); topk_merge(...); emit_commit. return.
+- **Fallback**: pruned_w = hw; row_map == null → pruned_w.rows = valid_v. stride = align_up(pruned_w.rows, 4). step_logits = alloc<float>(rows, stride). nn::LmHead{pruned_w, facts, paths}.forward(c, final_h, {step_logits, rows, pruned_w.rows}). stage_vals/ids = alloc(rows, k_topk_chunks·top_k). !measuring → head::topk_candidates(step_logits, rows, pruned_w.rows, stride, top_k, 1.0f, 0.0f, stage_vals, stage_ids, cand_ids, cand_vals ? cand_vals : out_val, stream, pruned_w.row_map); emit_commit.
+
+### MtpBackend::emit_step(c, rows, step_idx, tok_dev, host_emb_dev, h_in, solo_pos_dev, batch_slots_dev, batch_rope_off_dev, draft_vocab, stochastic) (const)
+- hidden. batched = batch_slots_dev != null. step_sc = scope. !measuring && rt_.q8_workspace().data() && c.q8_ws.data == null → c.q8_ws = {workspace, bytes}. h_cur = {dev_h_cur_, rows, hidden}.
+- emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, h_in, h_cur). emit_layer(c, h_cur, 0, 0, solo_pos_dev, batch_slots_dev, batch_rope_off_dev).
+- final_h = alloc(rows, hidden). !measuring → rms_norm(h_cur, weights_->head_norm → final_h). emit_head(c, rows, step_idx, final_h, draft_vocab, stochastic, batched).
+
+### MtpBackend::emit_kv_only_slot(c, slot_id, tokens, tok_dev, host_tokens, h_in, pos0, rope_pos0, pos_dev) (const)
+- hidden/q_heads/kv_heads/head_dim/rotary_dim. lw/aw. q8_ws-подключение как выше. h/x = alloc(tokens, hidden). emit_input_proj(c, tokens, tok_dev, host_tokens, null, h_in, h). !measuring → rms_norm(h, lw.input_norm → x).
+- qg_dim/kv_dim. kv_slice = aw.has_fused_qkv() ? slice_rows(aw.qkv, qg_dim, 2·kv_dim) : nullopt.
+- kv_slice → kv = alloc(tokens, 2·kv_dim); run_dense_proj(x → *kv_slice → kv). tokens == 1 → k/v = view в kv. Иначе k/v = alloc; split_cols_bf16(kv → k, v, tokens, kv_dim, kv_dim, stream). !kv_slice && has_fused_qkv → qkv = alloc(tokens, qg_dim + 2·kv_dim); run_dense_proj(aw.qkv → qkv); qg_unused/k/v = alloc; split_qkv_bf16(qkv → qg_unused, k, v, tokens, qg_dim, kv_dim, kv_dim, stream). Иначе k/v = alloc; run_dense_proj(aw.k/aw.v).
+- !measuring → SEPPIA_CHECK(pool_). sv = pool_->slot(slot_id). rms_norm(k, aw.k_norm, tokens·kv_heads, head_dim, rms_eps, k, stream) (inplace). rope::Args{q = k, k = null, tokens, q_heads = kv_heads, kv_heads = 0, pos_offset = pos_dev ? 0 : rope_pos0, positions = pos_dev ? pos_dev + 1 : null, pos_stride = 0, theta, head_dim, rotary_dim} → apply_neox. GqaPackKv{format = kv_fmt_, k, v, tokens, pos0 = pos_dev ? 0 : pos0, pos_dev, k/v/aux_cache = sv.kv_{k,v,aux}, shape{q_heads, kv_heads, head_dim}} → gqa_pack_kv.
+
+### MtpBackend::emit_kv_only_slots(c, total_rows, bucket_slots, tok_dev, h_in, slots_dev, rope_off_dev) (const)
+- Аналогично emit_kv_only_slot, но для batch-слотов: h/x = alloc(total_rows, hidden). emit_input_proj(c, total_rows, tok_dev, {}, null, h_in, h). rms_norm(h → x).
+- kv_slice → kv = alloc(total_rows, 2·kv_dim); run_dense_proj(kv_slice); k_src/k_stride = kv/2·kv_dim. !kv_slice && fused → qkv = alloc(total_rows, qg_dim + 2·kv_dim); run_dense_proj(aw.qkv); k_src = qkv + qg_dim; stride = qg_dim + 2·kv_dim. Иначе k/v = alloc; run_dense_proj(aw.k/aw.v); k_src/v_src.
+- !measuring → SEPPIA_CHECK(pool_). QsaDirectKvStore{slabs, kv_fmt_, block_tables_dev(), max_pages_per_slot(), strides}. qsa_qkv_prep_slots_bf16(null, 0, k_src, k_stride, v_src, v_stride, null, aw.k_norm, null, null, null, slots_dev, bucket_slots, total_rows, 0, kv_heads, head_dim, rotary_dim, rms_eps, rope_theta, true, stream, &kv_store, null, rope_off_dev).
+

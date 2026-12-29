@@ -580,7 +580,7 @@
 - [x] src/models/qwen35/forward.cpp
 - [x] src/models/qwen35/internal.h
 - [x] src/models/qwen35/load.cpp
-- [ ] src/models/qwen35/mtp/forward.cpp
+- [x] src/models/qwen35/mtp/forward.cpp
 - [ ] src/models/qwen35/mtp.h
 - [ ] src/models/qwen35/mtp/load.cpp
 - [ ] src/models/qwen35/probe.cpp
