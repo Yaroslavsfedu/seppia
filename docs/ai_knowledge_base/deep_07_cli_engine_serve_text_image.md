@@ -285,3 +285,68 @@
 - run_short(engine, fmt, prompts, cfg) → ShortResult; run_agent(engine, fmt, sessions, cfg) → AgentResult; run_long(engine, fmt, item, cfg) → LongResult.
 - median(values) → double; write_json(path, doc); print_report(report); report_json(report) → ordered_json.
 
+## src/cli/doctor_core.cpp (211 строк)
+
+Проба модели для `seppia doctor`: Sidecar/токенизатор/MTP-детект. Неймспейс seppia::cli. Зависит от cli/doctor.h, weights/io/checkpoint.h, core/os.h, core/json.h, models/common/dflash2_config.h, models/common/registry.h, nlohmann/json.
+
+### Анонимный неймспейс
+- **has_shard_mtp(dir)** — index = dir/"model.safetensors.index.json"; не regular → false. json_checked(read_text(index)); weight_map object → по именам: starts_with "mtp." || "model.mtp." → true. catch → false.
+- **detect_chat_template_meta(resolved)** — read_optional_meta_text(resolved, "chat_template.jinja") → "chat_template.jinja". Иначе tokenizer_config.json: json object && contains "chat_template" && string && не пуст → "tokenizer_config.json". Иначе "builtin".
+- **detect_file_tokenizer(resolved)** — по {tokenizer.json, tekken.json, tiktoken.model}: read_optional_meta_text → имя; иначе nullopt.
+- **find_mmproj_sidecar(model)** — probe_sidecar_ggufs(model, is_mmproj_gguf); пусто → nullopt; иначе matches.front().
+- **check_split_gguf_shards(resolved, primary)** — fname = path_utf8(filename); shard = parse::numbered_shard(fname, ".gguf"). split_count = 1; primary.kv_u64("split.count") ≤ 100000 → split_count. total = shard ? max(shard->total, split_count) : split_count. total ≤ 1 → {} (ok). !shard → "split GGUF declares split.count=N but filename is not numbered". Иначе expected_shard.total = total; по idx ∈ [1, total]: p = parent/format_numbered_shard(expected, idx, ".gguf"); не regular → "missing split GGUF shard <idx> of <total>: <filename>". Иначе {}.
+
+### probe_doctor_model(path) → DoctorModelReport
+- m.requested = true; m.requested_path = path. !exists → m.error = "not found"; return.
+- m.exists = true. resolved = checkpoint::resolve_model_path(path) (исключение → m.error = what; return). abs_path = fs::absolute(resolved); m.resolved_path = ec ? resolved : abs_path.
+- is_dir = is_directory(resolved); is_ckpt_file = checkpoint::is_checkpoint_file(resolved). !is_dir && !is_ckpt_file → m.error = "expected model directory or checkpoint file (.gguf, .safetensors, .seppia, .basalt)"; return.
+- primary = open_gguf_meta(resolved) (исключение → m.error; return). m.is_gguf = primary.has_value().
+- **GGUF**: m.has_config = true. shard_err = check_split_gguf_shards → m.error. gguf_tok_model = kv_string("tokenizer.ggml.model"); has_gguf_tokens = find_kv("tokenizer.ggml.tokens") != null. Хотя бы одно → m.has_tokenizer = true; m.tokenizer = (gguf_tok_model не пуст ? "gguf (<model>)" : "gguf"). Иначе file_tokenizer → m.tokenizer = имя. Иначе m.has_tokenizer = false; m.tokenizer = "missing"; m.error пуст → "missing GGUF tokenizer metadata or sibling tokenizer". chat_template: kv_string("tokenizer.chat_template") не пуст → "gguf"; иначе detect_chat_template_meta.
+- **Не GGUF**: meta_dir = is_dir ? resolved : parent. m.has_config = config.json || params.json. file_tok → has_tokenizer/tokenizer ("missing"). chat_template = detect_chat_template_meta. mtp_sidecar = is_regular(meta_dir/"mtp.safetensors"); mtp_inline = !sidecar && has_shard_mtp(meta_dir). m.has_mtp = sidecar || inline; m.mtp = sidecar ? "mtp.safetensors" : (inline ? "native" : "none"). !has_config → m.error = "missing config.json / params.json"; !has_tokenizer → "missing tokenizer.json / tekken.json / tiktoken.model".
+- m.error пуст → try: det = models::detect_model(resolved); fam = find_family(det.family); m.family = fam ? fam->name : det.arch_name. !m.has_mtp → det.config.has_mtp || num_nextn_predict_layers > 0 → has_mtp = true, mtp = "native"; иначе discover_sidecar_drafter(det.family, resolved) → has_mtp = true, mtp = filename. m.ok = true. catch → m.error = what.
+- find_sidecar-лямбда: fn(resolved) ? *p; resolved != path → fn(path) ? *p; иначе {}. m.dflash2_path = find_sidecar(dflash2::discover_checkpoint); m.mmproj_path = find_sidecar(find_mmproj_sidecar). m.ple_env = env SEPPIA_PLE_PATH. return m.
+
+## src/cli/doctor.cpp (189 строк)
+
+Команда `seppia doctor`: сбор отчёта (build/GPU/RAM/model/кэши/history) и вывод (текст или JSON). Неймспейс seppia::cli. Зависит от cli/doctor.h, cli/args.h, cli/commands.h, cli/history.h, cli/sfumato_ui.h, cuda/probe.h, core/os.h, core/parse.h, cuda/device.h, weights/qcache.h, seppia/engine.h, seppia/gpu.h, cuda_runtime.h, nlohmann/json.
+
+### Анонимный неймспейс
+- **nearest_existing_dir(dir)** — probe = dir.relative ? absolute(dir) : dir; while !exists && probe != parent → probe = parent. is_directory → probe; иначе {}.
+- **probe_dir_writable(target)** — пусто → false. probe = target/(".seppia_probe_" + pid); open_file_write → fclose + remove → true; иначе false.
+- **probe_dir_free_bytes(target)** — fs::space(target); ec || available == -1 → 0; иначе available.
+- **scan_cache(key, label, dir, extension) → DoctorCacheEntry** — out.key/label/dir. exists = is_directory(dir). target = exists ? dir : nearest_existing_dir(dir). writable/free_bytes. !exists → return. directory_iterator: regular_file && extension == ext → files.push_back({filename, size}); total_bytes += sz. sort files по name.
+- **probe_gpu_into(r, device)** — r.device = device. try: f = gpu::read(device); cuda_ok = true; gpu_name = short_gpu_name(f.name); cc = f.cc(); sms = f.sms; vram_total = f.vram_bytes. try_device_vram_info(device) → vram_free; total > 0 → vram_total. driver_version/runtime_version. has_fp8/has_pdl/has_sm120a (= f.has_block_scaled_mma)/has_l2_evict_first. !has_l2_evict_first → l2_evict_first_reason = l2_hints_off_reason(f). l2_bytes; mem_bw_gbps. support_status = pick(f, auto_pick).support == tested ? "supported" : "untested". catch → cuda_ok = false; gpu_error = what.
+- **probe_history() → DoctorHistoryReport** — opencode_dir = history::opencode_root(); has_opencode_db = is_regular(db/opencode.db); has_opencode_storage = is_directory(storage/part); sqlite_ok = history::sqlite_available(); claude_dir = history::claude_root(); has_claude = is_directory. env SEPPIA_SUFFIX_CORPUS не пуст → suffix_corpus_env = path; has_suffix_corpus_env = is_regular.
+
+### Публичные функции
+- **collect_doctor_report(device, model_path) → DoctorReport** — version = k_version; build = BuildInfo::from(cuda_toolkit_version(), l2_hints_enabled()). SEPPIA_HAS_SM120A || SEPPIA_HAS_SM120F → has_sm120a_build = true. probe_gpu_into(r, device). ram_total/ram_avail. model_path не пуст → r.model = probe_doctor_model. caches: scan_cache("kv_disk", "kv disk", default_kv_disk_dir(), ".kv") (try/catch), scan_cache("qcache", "qcache", qcache::default_dir(), ".qcache"), home пуст ? {} : home/.cache/seppia → scan_cache("suffix", "suffix", ..., ".bin"). history = probe_history(). return r.
+- **doctor(argc, argv) → int** — DoctorFlags f; ap = ArgParser("seppia doctor", "Check build metadata, GPU, model sidecars, KV disk cache, and suffix corpora."); add_flags; parse. check_flags → invalid_argument → fprintf "seppia doctor: error: %s" + return 2. report = collect_doctor_report(f.device, f.model). out = json_out ? to_json(report).dump(2) + "\n" : format_doctor_text(report, has_colour()). fwrite в stdout. return report.is_healthy() ? 0 : 1.
+
+## src/cli/doctor.h (360 строк)
+
+Заголовки doctor-отчёта: структуры отчёта, JSON-сериализация, текстовый формат. Неймспейс seppia::cli. Зависит от cli/sfumato_ui.h, core/os.h, seppia/gpu.h, nlohmann/json.
+
+### Структуры
+- **BuildInfo** — {cuda_toolkit (string), l2_hints (bool), l2_hints_reason (string)}. static from(cuda_toolkit_version, l2_hints_on) → {format_cuda_version, l2_hints_on, l2_hints_on ? "" : l2_hints_build_off_reason(v)}. to_json() → {cuda_toolkit, l2_hints, l2_hints_reason?}. l2_status() → "on" | "off (<reason|unknown>)".
+- **DoctorCacheFile** — {name, bytes}. **DoctorCacheEntry** — {key, label, dir (path), exists, writable, total_bytes, free_bytes, files}.
+- **DoctorModelReport** — {requested, exists, ok, is_gguf, requested_path, resolved_path, family, error, has_config, has_tokenizer, tokenizer, chat_template, has_mtp, mtp, dflash2_path, mmproj_path, ple_env}.
+- **DoctorHistoryReport** — {opencode_dir, has_opencode_db, has_opencode_storage, sqlite_ok, claude_dir, has_claude, suffix_corpus_env, has_suffix_corpus_env}.
+- **DoctorReport** — {version, build, has_sm120a_build, cuda_ok, device, gpu_name, gpu_error, cc, sms, support_status = "unknown", vram_free_bytes, vram_total_bytes, driver_version, runtime_version, has_fp8, has_pdl, has_sm120a, has_l2_evict_first, l2_evict_first_reason, l2_bytes, mem_bw_gbps, ram_total_bytes, ram_avail_bytes, model, caches, history}. **is_healthy()** = cuda_ok && (!model.requested || model.ok).
+
+### namespace detail
+- **fmt_gb_u64(bytes)** — "{:.1f} GB".
+- **gpu_report_json(r)** — {ok, device, name, cc, sms, support, vram_free_mb (>>20), vram_total_mb, vram_free_bytes, vram_total_bytes, driver_version, runtime_version, cuda_driver, cuda_runtime, fp8, pdl, sm120a, l2_mb, mem_bw_gbps, has_l2_evict_first}; cuda_ok && !has_l2_evict_first && reason → l2_evict_first_reason; !cuda_ok && gpu_error → error.
+- **model_report_json(m)** — {ok, exists, path (resolved ?: requested)}; error; !exists → return; format = gguf/safetensors; family; !is_gguf → config/tokenizer/chat_template/mtp; dflash2/mmproj (path_utf8 или ""); ple_env.
+- **caches_report_json(caches)** — по entry: {dir, exists, writable, total_bytes, free_bytes, files: [{name, bytes}]}.
+- **history_report_json(h)** — {opencode: {dir, db, storage, sqlite}, claude: {dir, exists}}; suffix_corpus_env не пуст → {path, exists}.
+- **format_build_value(r, sep)** — cuda_str = build.cuda_toolkit.empty() ? "CUDA unknown" : "CUDA <ver>". l2_on = build.l2_hints && (!cuda_ok || has_l2_evict_first); l2_cs = !build.l2_hints && cuda_ok && has_l2_evict_first. l2_reason = !build.l2_hints ? build.l2_hints_reason : l2_evict_first_reason; пусто → "needs CUDA 13.4+ toolkit". l2_str = l2_on ? "l2_hints=on" : l2_cs ? "l2_hints=cs (<reason>)" : "l2_hints=off (<reason>)". out = cuda_str + sep + l2_str; drv = format_cuda_version(driver_version) не пуст → + sep + "driver <drv>"; rt не пуст && != toolkit → + sep + "runtime <rt>"; has_sm120a_build || has_sm120a → + sep + "sm120a"; cuda_ok && has_pdl → + sep + "pdl".
+- **format_model_value(m, sep)** — path_str. !exists → "<path> (not found)". !ok → "<path> (invalid: <error|unreadable>)". fam = family.empty() ? "unknown" : family. out = "<path> [<fam> sep gguf|safetensors]"; !gguf && chat_template → + sep + "template=<tpl>"; has_mtp → + sep + "mtp=<mtp>"; dflash2_path → + sep + "dflash2=<filename>"; mmproj_path → + sep + "mmproj=<filename>"; ple_env → + sep + "ple=<env>".
+- **format_cache_value(c, sep)** — "<dir> sep writable|read-only sep <N> files (size)" + free > 0 → + sep + "<size> free" + files: " [first3, ...]".
+- **format_history_value(h, sep)** — oc = (db || storage) ? "ok" : "none"; теги: "db", "+storage", ", no libsqlite3" (!sqlite_ok). out = "opencode=<oc>(tags) sep claude=ok|none"; suffix_corpus_env → + sep + "corpus_env=<path> (ok|missing)".
+
+### Свободные функции
+- **to_json(r) → ordered_json** — {ok = is_healthy(), version, build (+ sm120a = has_sm120a_build), gpu, host {ram_total_mb, ram_avail_mb, ram_total_bytes, ram_avail_bytes}}; model.requested → model; caches; history.
+- **format_doctor_text(r, is_colour) → string** — sep = is_colour ? " · " : " | ". mark = is_colour ? palette::sfumato_mark (обрамлён пробелами) : "  .:=#  ". row(idx, label, value): g = idx < 4 ? mark : 8 пробелов; is_colour → "{g}{smoke500}{label:<10}{reset}  {bone100}{value}{reset}\n" иначе "{g}{label:<10}  {value}\n". Заголовок: "sfumato · seppia doctor  v<version>" (цветной) или "sfumato - seppia doctor  v<version>". cc_tag = (has_sm120a && cc == 120) ? "sm_120a" : "sm_<cc>". gpu_val = cuda_ok ? "<name> (<cc_tag>) sep <free GB> / <total GB> free sep <support_status>[ sep <bw>]" : (gpu_error.empty() ? "not detected (CUDA device unavailable)" : "not detected (<error>)"). Строки: gpu, build, host ("<avail> / <total> free RAM" или "unknown"), model (requested), caches (label ?: key), history.
+- **probe_doctor_model(path) → DoctorModelReport** (реализация в doctor_core.cpp).
+- **collect_doctor_report(device = 0, model_path = {}) → DoctorReport** (реализация в doctor.cpp).
+

@@ -25,9 +25,9 @@
 - [x] src/cli/bench_suite.cpp
 - [x] src/cli/bench_suite.h
 - [x] src/cli/commands.h
-- [ ] src/cli/doctor_core.cpp
-- [ ] src/cli/doctor.cpp
-- [ ] src/cli/doctor.h
+- [x] src/cli/doctor_core.cpp
+- [x] src/cli/doctor.cpp
+- [x] src/cli/doctor.h
 - [ ] src/cli/history.cpp
 - [ ] src/cli/history.h
 - [ ] src/cli/hud.cpp
