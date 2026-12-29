@@ -2341,3 +2341,111 @@ Suffix-hybrid миксин и drafter. `seppia::models` + `seppia::models::spec`
   - (on_tokens && !on_tokens(emit_span)) || hook->after_round(pos, emit_span) false → drafter_synced = false, cancelled, break.
 - return stats.
 
+## src/models/common/spec/verify_cuda.cpp (303 строки)
+
+CUDA-реализация spec-верификации. `seppia::models::spec`. Зависит от verify.h, mem/admission.h, cuda/{probe,check,buffer,stream}.h, core/{check,math,perf}, seppia/vram.h, models/common/{hybrid,sampler}.h, cuda_runtime.h.
+
+### Внутреннее (анонимный неймспейс)
+- **`Slot0SamplerHooks`** (статические хуки, slot 0):
+  - **`begin_modifiers(tgt, sampling, prompt_ids)`** — CHECK sampler != null; seed_hist = (repeat_last_n == −1) ? prompt_ids : пусто; sampler->set_slot_modifiers(0, sampling, seed_hist, stream).
+  - **`has_active_modifiers(tgt)`** — sampler != null && sampler->slot_has_modifiers(0).
+  - **`commit_modifiers(tgt, tokens)`** — sampler == null || tokens пусто → return; sampler->commit_slot_tokens(0, tokens, stream).
+  - **`sample_single(tgt, logits_dev, sp, rng, constraint, has_modifiers) → int32`** — CHECK sampler; mask_words/mask_ptr/stride_words; constraint && is_active() → stride_words = sampler.bitmask_stride_words(); mask_words.assign(stride_words, 0); fill_constrained_bitmasks(constraint, {}, data, sampler.bitmask_words(), stride_words) → mask_ptr = data; SlotSampling ss{params = sp, rng_seed = rng.seed, rng_counter = rng.counter, has_bitmask = mask_ptr != null, has_modifiers}; stride = logits_stride_elems > 0 ?: vocab_size; sr = sampler.sample_single_logits(0, logits_dev, stride, ss, mask_ptr, stride_words, stream); sp.temperature > 0 → rng.counter += 1; sr.error != none → runtime_error("invalid_logits"); return sr.token_id.
+
+### Публичные функции
+- **`bind_sampler_slot0(target, sampler, logits_stride_elems = 0)`** — target.sampler = &sampler; logits_stride_elems; sample_single_commits_modifiers = true; begin_modifiers/has_active_modifiers/commit_modifiers/sample_single = Slot0SamplerHooks::*.
+- **`commit_gqa_solo(tgt, pos0, pos_dev, keep_rows, compact_tree, seal_step, tc_dev, bt_dev, max_pages, stream)`** — num_full_layers ≤ 0 → return; CHECK ≤ kv::k_max_full_visits; compact_tree && tc_dev → GqaCompactKv ck{format, pos0, pos_dev, layers = n, block_table = bt_dev, max_pages, shape}; copy_n kv_k/kv_v/kv_aux/kv_k_sink/kv_v_sink/kv_k_win/kv_v_win → k_cache/v_cache/aux_cache/k_sink/v_sink/k_win/v_win; kernels::attn::gqa_compact_kv(ck, tc_dev, stream); (seal_step || compact_tree) && kv::is_sealed(format) && keep_rows > 0 → GqaSealStep ss{format, pos = pos_dev, m = keep_rows, layers, block_table, max_pages, shape} + copy_n к/v/aux/k_win/v_win; gqa_seal_step(ss, stream).
+- **`commit_gqa_batch(tgt, slots_dev, accepted_dev, commits_dev, bucket_slots, use_batch_tree, bt_dev, max_pages, stream)`** — layers/bucket_slots ≤ 0 → return; CHECK layers; use_batch_tree && !is_sealed && commits_dev → GqaCompactKvSlots ck{format, layers, slots_dev, slot_commits_dev = commits_dev, bucket_slots, block_tables = bt_dev, max_pages_per_slot, k/v/aux_page_stride_bytes, shape} + copy_n к/в/aux → gqa_compact_kv_slots(ck, stream); is_sealed && accepted_dev → GqaSealStepSlots ss{format, layers, slots_dev, slot_accepted_dev, bucket_slots, block_tables, max_pages_per_slot, k/v/aux_page_stride, win_slot_stride, shape} + copy_n к/v/aux/k_win/v_win → gqa_seal_step_slots(ss, stream); seal_kv_stash != null → GqaSealCommitSlots sc{layers, slots_dev, slot_accepted_dev, slot_commits_dev = use_batch_tree ? commits_dev : null, bucket_slots, sink/win_slot_stride_bytes, shape}; copy_n seal_kv_stash → sc.seal_kv_stash; copy_n k/v_sink, k/v_win → bases; gqa_seal_commit_slots(sc, stream).
+- **`init_wide_verify(plan, stream, out_buf, measure_fn, bind_fn) → int`** — CHECK measure_fn && bind_fn; avail = cuda::available_vram_above_floor(−1, plan.vram_floor_bytes); align = max(256, plan.align_bytes); по cand ∈ {128, 64, 32, 16}: cand > chunk_cap → continue; nn::Ctx::measure() + scope + measure_fn(ctx, cand); need = align_up(total_bytes, align); need == 0 || avail < sat_add(need, headroom) → continue; DeviceBuffer next(need) + zero_async(stream); bind_ctx = Ctx::over(data, need, stream) + scope + bind_fn(cand, ctx); catch admission::Exhausted → reset + continue; out_buf = move(next); return cand. Не влезло → out_buf.reset(); perf note "wide_verify_oom" + plan.oom_note_detail; return 0.
+- **`stage_batch_step_inputs(plan, stage)`** — s = stage.stream; upload_trees = fill_batch_step_host_inputs(plan, host_tokens_pinned, host_trees_pinned, max_tree_nodes); host_tokens_pinned && dev_tokens && exec_rows > 0 → cudaMemcpyAsync H2D exec_rows·sizeof(int32); upload_trees && host_trees_pinned && dev_trees && capture_slots > 0 → cudaMemcpyAsync H2D capture_slots·sizeof(TreeSpec).
+- **`emit_batch_step_patch(plan, stage)`** — CHECK sampler; use_device_trees && dev_tokens && dev_trees && dev_src_trees_ptr && dev_src_slot_idx → hybrid_ops::patch_batch_tree_specs(dev_tokens, dev_trees, sampler->slot_inputs_dev(), capture_slots, dev_src_trees_ptr, dev_src_slot_idx, exec_rows, s); иначе use_device_drafts && dev_tokens && dev_src_tokens_ptr && dev_src_stride && dev_src_slot_idx → hybrid_ops::patch_batch_draft_tokens(dev_tokens, sampler->draft_token_ids_dev_mut(), slot_inputs_dev(), capture_slots, dev_src_tokens_ptr, dev_src_stride, dev_src_slot_idx, exec_rows, s).
+- **`finalize_batch_step(plan, sampler, head_path, argmax_dev, topk_ids_dev, topk_vals_dev, top_k, logits_dev, logits_stride_elems, has_modifiers, slot_trees_dev, stream) → BatchResult`** — trees = use_batch_tree ? slot_trees_dev : null; switch head_path: pruned_argmax → sampler.emit_sample_argmax(argmax_dev, effective_req, stream, trees) + download_and_commit(effective_req, stream); pruned_topk/s8tc_q6k_topk/exl3_gemv_topk/gemv_topk → emit_sample_topk(topk_ids_dev, topk_vals_dev, top_k, ...) + download_and_commit; dense_logits → emit_apply_and_sample(logits_dev, logits_stride_elems, effective_req, stream, has_modifiers, trees) + download_and_commit(..., logits_dev, logits_stride_elems); default → CHECK(false, "unhandled HeadPath") + {}.
+
+## src/models/common/spec/verify.h (354 строки)
+
+Публичный интерфейс solo-верификации. `seppia::models::spec`. Зависит от kernels/{attn/gqa_qsa, common/slot_input, common/tree_spec, head/head}.h, models/common/{batch, head_policy, model}.h, spec/{pending_commits, policy, round}.h, nn/ctx.h, seppia/{draft, engine, kv, types}.h.
+
+### Константы
+- **`k_cascade_pass2_discount = 0.78f`**; **`k_min_gate_timing_ms = 0.05`**; **`k_min_wide_draft_tokens = 15`**; **`k_max_spec_step_rows = 128`**.
+
+### VerifyCaps (enum class : uint32_t)
+none = 0; tree_greedy = 1<<0; tree_topk = 1<<1; tree_dense = 1<<2; solo_mega_graph = 1<<3; wide_linear_verify = 1<<4; device_draft_handoff = 1<<5; device_overlap = 1<<6; cascade_two_pass = 1<<7; sealed_kv_wide = 1<<8; wide_sampled = 1<<9. Операторы | и & (через uint32_t); **`has_cap(caps, bit)`** — (caps & bit) != 0.
+
+### TreeMetaEma (trivially copyable, не polymorphic)
+{draft::TreeDraftMeta last; float ema_exp_5/ema_exp_8/ema_depth7 = 0; bool has_meta = false}. **k_alpha = 0.35f**. **meta_evict_exp(meta)** — probe_count > 0 ? probe_exp_tokens[0] : 0. **meta_full_exp(meta)** — probe_count ∈ (0, k_max_tree_probes] ? probe_exp_tokens[probe_count−1] : 0. **reset()** — *this = {}. **harvest(meta)** — exp_evict/exp_full ≤ 0 → return; last = meta; !has_meta → ema_* = значения, has_meta = true; иначе ema_exp_5 += α·(exp_evict − ema_exp_5), ema_exp_8 += α·(exp_full − ema_exp_8), ema_depth7 += α·(deep_prob − ema_depth7).
+
+### StateCommit (не polymorphic)
+{int round_pos/verified_rows/raw_accepted_rows/keep_rows/keep_emitted; bool is_tree/is_mega/is_wide/is_cascade/is_terminal/record_taps/truncated/used_device_overlap; kernels::TreeCommit tree_commit; span<const int32> batch_tokens, committed_tokens}.
+
+### VerifyStepRequest (не polymorphic)
+{pos, m, exec_rows, generated_tokens; span<const int32> tokens; const int32* dev_draft_tokens; const void* tree_spec_dev; const draft::Proposal* proposal; bool is_tree/is_mega/is_wide/is_cascade/is_forced/is_device_handoff/is_device_overlap/record_taps/allow_bg_ctx_proj/snap_mega_rollback/constrain_round/has_modifiers; HeadPath head_path; kernels::head::SamplingParams sampling; SamplerRng rng; TokenConstraint* constraint; span<const int32> forced_tokens}.
+
+### VerifyStepOutcome (не polymorphic)
+{accepted, verified_rows; int32 next_token; array<int32, k_max_spec_step_rows + 1> emitted; emitted_filled; kernels::TreeCommit commit; const uint16* taps_dev; uint64 rng_counter_after; was_graph_capture, used_device_overlap, is_tree_actual, tree_meta_ready; draft::TreeDraftMeta tree_meta; draft::Proposal overlapped_prop}.
+
+### Target (не polymorphic, C-struct с функциональными указателями)
+Поля: void* self; Stream stream; vocab_size, max_ctx_tokens, max_decode_m = 8, max_wide_rows, max_tree_nodes, evict_tree_nodes; bool has_taps, seal_wide_ready = true, has_offloaded_experts, sample_single_commits_modifiers; float tree_temp_greedy = 1.25, tree_temp_sampled = 1.60, tree_depth_decay = 0.95; int tree_max_width = 4; models::Sampler* sampler; int64 logits_stride_elems. Функции: verify_caps(self, s, has_modifiers, d); sample_single(tgt, logits_dev, sp, rng, constraint, has_modifiers) → int32; begin_modifiers(tgt, sampling, prompt_ids); has_active_modifiers(tgt) → bool; commit_modifiers(tgt, tokens); decode_single_logits(self, anchor, pos) → const float*; prefill_forced(self, feed_tokens, start_pos, record_taps, wants_logits, cancel, drafter) → PrefillResult; verify_step(self, req, d) → VerifyStepOutcome; commit_or_rollback(self, StateCommit); download_draft(self, prop, max_tokens, out_tokens) → int; taps_dev(self) → const uint16*; live_max_ctx_tokens(self) → int; on_spec_enter(self, start_pos, d); on_spec_exit(self); prepare_wide_verify(self, want_tokens) → int; allow_branching_tree(self, pos) → bool; queue_tree_meta(self, prop); sync_and_read_tree_meta(self, out) → bool; sync_draft_prompt(self); solo_draft_cost(self) → DraftCostModel*; observe_spill_miss_rate(self, accepted_tokens) → float; update_slot0_pos(self, pos); on_proposal_ready(self, prop); before_propose(self, pos).
+
+### Verify
+**`static SpecStats run(target, first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids, drafter, on_tokens, cancel, prompt_ids = {}, hook = null)`** — реализация в verify.cpp.
+
+### Прочее
+- **`bind_sampler_slot0(Target&, Sampler&, logits_stride_elems = 0)`**.
+- **`match_forced_draft(tokens, k_draft, forced_tokens, generated_tokens, out) → bool`** (inline) — acc = 0; base = max(0, generated); lim = min(max(0, k_draft), max(0, tokens.size − 1)); пока acc < lim && base + acc < forced.size && tokens[acc + 1] == forced[base + acc]: out.emitted[acc] = tokens[acc + 1]; ++acc; out.accepted = acc; base + acc < forced.size → out.next_token = forced[base + acc]; out.emitted[acc] = next_token; emitted_filled = true; return true; иначе false.
+- **`GqaCommitTarget`** (trivially copyable, не polymorphic) — {kv::Format format = int8; int num_full_layers; kernels::attn::GqaShape shape; void* const* kv_k/kv_v/kv_aux/kv_k_sink/kv_v_sink/kv_k_win/kv_v_win/seal_kv_stash; int64 k_page_stride_bytes/v_page_stride_bytes/aux_page_stride_bytes/sink_slot_stride_bytes/win_slot_stride_bytes}.
+- **`commit_gqa_solo(GqaCommitTarget&, pos0, pos_dev, keep_rows, compact_tree, seal_step, tc_dev, bt_dev, max_pages, stream)`**; **`commit_gqa_batch(GqaCommitTarget&, slots_dev, accepted_dev, commits_dev, bucket_slots, use_batch_tree, bt_dev, max_pages, stream)`**.
+- **`WideVerifyPlan`** (trivially copyable) — {int chunk_cap = 128; size_t vram_floor_bytes = 0, headroom_bytes = 0, align_bytes = 256; const char* oom_note_detail = "insufficient free VRAM for wide suffix verify buffers"}.
+- **`init_wide_verify(WideVerifyPlan&, stream, out_buf, measure_fn, bind_fn) → int`**.
+- **`BatchStepPlan`** (не polymorphic) — {exec_rows = 1, capture_slots = 1; use_batch_tree/use_device_trees/use_device_drafts; BatchRequest effective_req}.
+- **`plan_batch_step(req, max_slots, max_logits_rows, supports_batch_trees, supports_device_drafts, row_buckets = {}) → BatchStepPlan`** (noexcept).
+- **`BatchStepStage`** (trivially copyable) — {Sampler* sampler; Stream stream; int32* host_tokens_pinned/dev_tokens; TreeSpec* host_trees_pinned/dev_trees; const int32* const* dev_src_tokens_ptr; const int32* dev_src_stride; const TreeSpec* const* dev_src_trees_ptr; const int8_t* dev_src_slot_idx; int max_tree_nodes = k_max_tree_nodes}.
+- **`fill_batch_step_host_inputs(plan, host_tokens, host_trees, max_tree_nodes) → bool`** (noexcept); **`stage_batch_step_inputs(plan, stage)`**; **`emit_batch_step_patch(plan, stage)`**; **`finalize_batch_step(plan, sampler, head_path, argmax_dev, topk_ids_dev, topk_vals_dev, top_k, logits_dev, logits_stride_elems, has_modifiers, slot_trees_dev, stream) → BatchResult`**.
+
+## src/models/common/spec/window.h (330 строк)
+
+MTP-окно KV и планирование слотов. `seppia::models`. Зависит от core/math.h, seppia/draft.h.
+
+### Константы
+- **`k_mtp_max_batch_slots = 64`**; **`k_mtp_max_neural_slots = 64`**; **`k_mtp_max_batch_observe_rows = 128`**; **`k_mtp_pool_align_bytes = 256`**.
+- **`make_greedy_proposal(tokens_dev, count) → draft::Proposal`** (inline) — {mode = greedy_only, tokens_dev, max_tokens = count, host_count = count}.
+
+### MtpGraphMode (enum class : uint8_t)
+advance_full = 0; propose_full = 1; advance_d1 = 2; propose_d1 = 3; tail_after_d1 = 4; commit_kv = 5; batch_propose = 6.
+
+### MtpGraphKey
+{MtpGraphMode mode = advance_full; int accepted = 0, steps = 0, draft_vocab = 0; const void* taps_ptr; int exec_slots = 1; bool stochastic = false; uint16 flags = 0; uint8 extra_bucket = 0; const void* anchor_taps_ptr}; operator== default.
+
+### Бакеты слотов
+- **`k_mtp_batch_slot_buckets`** = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64} (array<int, 10>).
+- **`bucket_mtp_batch_slots(active) → int`** (constexpr) — пороговая лестница 1/2/4/8/12/16/24/32/48/64.
+
+### Планирование ring-KV
+- **`mtp_slot_caps_bytes(per_k, per_v, per_aux, hidden_bytes, align) → size_t`** (constexpr) — align_up(per_k) + align_up(per_v) + (per_aux > 0 ? align_up(per_aux) : 0) + align_up(hidden).
+- **`MtpPlaneBytes`** (trivially copyable) — {k_bytes, v_bytes, aux_bytes, extra_plane_bytes}.
+- **`MtpRingSizing`** (trivially copyable) — {slot0_ctx_tokens, extra_slot_ctx_tokens, extra_vram_budget_bytes}.
+- **`plan_mtp_ring_ctx(fitted_ctx_tokens, min_ctx_tokens, page_tokens, bytes_per_page, usable_vram_bytes, total_vram_bytes, target_extra_slots = 15, fixed_extra_slot_bytes = 0, page_table_entry_bytes = 0) → MtpRingSizing`** (constexpr) — eff_page = page_tokens > 0 ?: 16; eff_min = align_up(max(min_ctx, eff_page)); eff_max = align_up(max(fitted, eff_min)); min_pages = max(1, eff_min/eff_page); max_pages = max(min_pages, eff_max/eff_page); bytes_per_page == 0 || (usable == 0 && total == 0) → {max_pages·eff_page, max_pages·eff_page, 0}; slot0_budget = usable/4; fit0 = slot0_budget/bytes_per_page; slot0_pages = clamp(fit0, min_pages, max_pages); slot0_bytes = slot0_pages·bytes_per_page; rem_vram = usable > slot0_bytes ? usable − slot0_bytes : 0; extra_budget = rem_vram/3; eff_extra = max(1, target_extra); per_slot_budget = extra_budget/eff_extra; fixed_aligned = fixed > 0 ? align_up(fixed, 256) : 0; block_table_bytes = entry > 0 ? align_up(slot0_pages·entry, 256) : 0; plane_align_slack = 4·256; per_slot_fixed = fixed_aligned + block_table + slack; per_slot_kv_budget = per_slot_budget > per_slot_fixed ? −fixed : 0; fit_extra = per_slot_kv_budget/bytes_per_page; extra_pages = clamp(fit_extra, min_pages, slot0_pages); return {slot0_pages·eff_page, extra_pages·eff_page, extra_budget}.
+- **`MtpFootprintSpec`** (trivially copyable) — {fitted_ctx_tokens, min_ctx_tokens = 16, page_tokens = 16, bytes_per_page, fixed_extra_slot_bytes, page_table_entry_bytes, requested_slots = 64, usable_vram_bytes, total_vram_bytes}.
+- **`MtpFootprintPlan`** (trivially copyable) — {MtpRingSizing ring; size_t extra_slot_bytes; int max_neural_slots = 1}.
+- **`plan_mtp_footprint(in) → MtpFootprintPlan`** (constexpr) — eff_req = clamp(requested, 1, 64); extra_slots = max(1, eff_req − 1); ring = plan_mtp_ring_ctx(..., extra_slots, fixed, entry); eff_page; slot0_pages = max(1, ring.slot0_ctx/eff_page); extra_pages = max(1, ring.extra_slot_ctx/eff_page); fixed_aligned; bt_bytes = align_up(slot0_pages·entry, 256); per_extra = extra_pages·bytes_per_page + fixed_aligned + bt_bytes + 4·256; return {ring, per_extra, eff_req}.
+
+### Пул слотов
+- **`MtpSlotPoolSpec`** (trivially copyable) — {max_slots = 64, min_slots = 2, slot0_ctx_tokens = 4096, extra_slot_ctx_tokens = 4096, MtpPlaneBytes slot0_planes/extra_planes, pending_h_bytes, extra_vram_budget_bytes, bool paged_kv = false, kv_page_tokens = 16}.
+- **`mtp_plane_aligned_bytes(planes, pending_h_bytes, align_bytes = 256) → size_t`** (constexpr) — сумма align_up по ненулевым k/v/aux/extra_plane/pending_h.
+- **`mtp_extra_slot_bytes(spec, align_bytes = 256) → size_t`** (constexpr) — plane_aligned + paged_kv && kv_page_tokens > 0 → + align_up(max_pages·sizeof(int32), align), max_pages = max(1, ceil_div(max(1, max(slot0_ctx, extra_slot_ctx)), kv_page_tokens)).
+- **`plan_mtp_slot_caps(spec, requested_slots, usable_vram_bytes, out_slot_count) → draft::SlotCaps`** (constexpr) — max_slots = clamp(spec.max_slots, 1, 64); min_slots = clamp(spec.min_slots, 1, max_slots); target_max = requested > 0 ? clamp(requested, 1, max_slots) : max_slots; floor_slots = min(min_slots, target_max); per_extra = mtp_extra_slot_bytes(spec); fitted = target_max; target_max > 1 && per_extra > 0 → budget = extra_vram_budget > 0 ? min(usable, extra_vram_budget) : usable; extra_fit = budget/per_extra; clamped_extra = min(extra_fit, target_max − 1); fitted = 1 + clamped_extra; out_slot_count = clamp(fitted, floor_slots, target_max); caps = {max_neural_slots = out_slot_count, max_suffix_slots = 0, neural_slot_bytes = per_extra}.
+
+### MtpWindow
+{int max_ctx = 0, pos_base = 0}:
+- **cell_of(abs_pos)** — abs_pos − pos_base.
+- **contains(abs_pos)** — c ∈ [0, max_ctx).
+- **remaining_from(abs_pos)** — c в окне ? max_ctx − c : 0.
+- **reset()** — pos_base = 0.
+- **reanchor_for_prompt(start_token_pos, count) → int** — max_ctx ≤ 0 || count ≤ 0 → 0; end_pos = start + count − 1; окно покрывает → 0; count ≤ max_ctx → pos_base = max(0, start), 0; иначе keep = max(1, max_ctx/2); skip = count − keep; pos_base = max(0, start + skip); return skip.
+- **reanchor_at(abs_pos)** — pos_base = max(0, abs_pos).
+- **encode_meta(pending_hidden_pos) → array<int32, 2>** — {pending_hidden_pos, pos_base}.
+- **can_adopt_meta(meta)** — max_ctx ≤ 0 || meta.size != 2 → false; base < 0 → false; pos == −1 → base == 0; иначе pos ≥ base && (pos − base) < max_ctx.
+- **decode_meta(meta, out_pos, out_base) → bool** — !can_adopt → false; иначе out_* = meta[0/1], true.
+
+### Прочее
+- **`mtp_kv_scratch_probe_tokens(chunk_cap)`** (constexpr) — views::iota(1, max(0, chunk_cap) + 1).
+

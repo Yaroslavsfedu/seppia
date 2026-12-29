@@ -430,9 +430,9 @@
 - [x] src/models/common/spec/suffix.h
 - [x] src/models/common/spec/suffix_hybrid.h
 - [x] src/models/common/spec/verify.cpp
-- [ ] src/models/common/spec/verify_cuda.cpp
-- [ ] src/models/common/spec/verify.h
-- [ ] src/models/common/spec/window.h
+- [x] src/models/common/spec/verify_cuda.cpp
+- [x] src/models/common/spec/verify.h
+- [x] src/models/common/spec/window.h
 - [ ] src/models/common/spill/avx2.cpp
 - [ ] src/models/common/spill/avx2_vnni.cpp
 - [ ] src/models/common/spill/avx512.cpp
