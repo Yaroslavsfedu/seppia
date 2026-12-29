@@ -201,3 +201,52 @@ shape-проверка; x.empty() || effective_vocab ≤ 0 || top_k ≤ 0 → re
 - **sample** — то же + kernels::head::sample(params, rng).
 - **verify** — empty → return; live = bind_scratch; vsc.probs_f32 == null && temperature > 0 → alloc verify_probs_bytes + verify_resid_bytes в vsc; !live → return; kernels::head::verify_accept(…, vsc, …).
 
+## src/nn/linear.h (71 строка)
+
+Linear-примитив. `seppia::nn`. Зависит от kernels/{blas, dense}, nn/{ctx,dispatch,norm,tensor}.h, seppia/{gpu_facts,weights}.h.
+
+- **`prepare_quant_act(c, x, ws (span<const Dense* const>), facts, paths) → QuantAct`** + initializer_list-перегрузка (inline):Shared-квантизация входа для нескольких linear (см. .cpp).
+- **`Linear`** (trivially copyable) — {weights::Dense w; const Bf16* bias; const Facts* facts; const Paths* paths; int chunk_rows = 4096; size_t blas_workspace_bytes = k_default_workspace_bytes; bool allow_native_wide = true; prefer_a16_decode = true}; out_features() = w.rows; in_features() = w.cols; has_bias(); operator()(Ctx, x, prefill_act) → Tensor<Bf16> (alloc + forward); forward(c, x, y, prefill_act); forward_with_epilogue(c, x, y, DenseEpilogue, prefill_act); operator()(Ctx, RmsNormRef, x) → Tensor<Bf16>; forward(c, norm, x, y); add_to(c, x, h, prefill_act); add_to(c, norm, x, h).
+
+## src/nn/linear.cpp (1002 строки) — часть 1: хелперы и run_linear
+
+### Внутренние хелперы (анонимный неймспейс)
+- **`copy_unpad_bf16(dst, src, rows, cols, src_ld, stream)`** — cudaMemcpy2DAsync (unpad).
+- **`zero_pad_tail<T>(base, valid_rows, pad_rows, row_elems, stream)`** — cudaMemsetAsync хвоста.
+- **`can_block_scaled_lt(w, step, facts)`** — nvfp4: has_block_scaled_mma && blas::supports_nvfp4_gemm(); иначе supports_mxfp8_cublaslt_shape && blas::supports_mxfp8_gemm().
+- **`is_unexpected_dequant_fallback(w, step, facts)`** — не bf16 и (step ≤ k_max_decode_m || (exl3 && step < 64 && gemv) || block_scaled-формат || expect_prefill_fast (fp8-cap || cc ≥ 80 w8a8) || row_map) → true (для perf-note).
+- **`can_fuse_epilogue(path, lin)`** — bias → false; gemv → не exl3; mx_mma/fp8_a16/block_gemm_120a/small_gemm_q8 → true; остальные → false.
+- **`uses_prequant_act(path, w, prefill_act)`** — mxfp8_lt ↔ ActMode::mxfp8; nvfp4_lt ↔ nvfp4; native_fp8/fp8_dequant ↔ fp8; w8a8 ↔ int8; q8_tc ↔ q8_tc; small_gemm_q8 ↔ q8_small && (!q8_1_needs_sum || has_sum); остальные → false.
+- **`apply_post_epilogue(lin, c, gemm_dst, slice_dst, y_tmp, n, out_kind, epi, fuse_add_h, fuse_sqrelu)`** — bias → norm::add_bias; epi == squared_relu_tanh && !fuse_sqrelu → norm::squared_relu_tanh; out_kind == add_h && !fuse_add_h → add_inplace(slice_dst, y_tmp).
+- **`run_bf16_fallback_chunk(...)`** — dequant (опц.) → bf16_gemm → copy_unpad (опц.).
+- **`run_gemv_chunk(...)`** — write_y/fuse_add_h: exl3 → dense::exl3_gemv(slice_dst) иначе gemv_bf16(slice_dst, kernel_epi, q8_ws); bias → add_bias; sqrelu → squared_relu_tanh. Иначе (add_h без fuse): exl3_gemv/gemv в y_f32; bias → f32_to_bf16 + add_bias + add_inplace; иначе add_f32_to_bf16(slice_dst, y_f32).
+
+### run_linear(lin, c, norm, x, out_kind, dst_buf, prefill_act, epi)
+- epi.kind == add_residual → out_kind = add_h, epi = {}; проверки: add_h + активный epi → CHECK fail; norm.active() + prefill_act → CHECK fail; shape-проверки (invalid_argument); rows/in/out ≤ 0 → return.
+- has_prefill_act → shape-проверка QuantAct; step = has_prefill_act ? rows : effective_chunk(rows, chunk_rows); x_aligned16 = measuring || norm.active() || 16-выравнен; allow_block_scaled_lt = (measuring && !prefill_act) || can_block_scaled_lt; path = pick_linear_path(...).
+- reuse_prequant = uses_prequant_act; !reuse → CHECK has_bf16_source.
+- fuse_epi = can_fuse_epilogue; fuse_add_h = add_h && fuse_epi; fuse_sqrelu = squared_relu_tanh && write_y && fuse_epi; kernel_epi = fuse_add_h ? {add_residual} : (fuse_sqrelu ? epi : {}); need_y_tmp = add_h && !fuse_add_h && (path != gemv || bias).
+- prepare_input(r0, n, norm_tmp) — slice x; norm.active() → norm.apply(c, in, norm_tmp).
+- **Ветви по path** (каждая в scope на чанк, measuring → continue):
+  - **bf16_row1**: bf16_row1_dot + post-epilogue (без fuse).
+  - **gemv**: gemv_max_m = exl3 ? 16 : k_max_decode_m; need_y_f32 = !write_y && !fuse_add_h; exl3_ws (с учётом остатка n % gemv_max_m); по подчанкам run_gemv_chunk.
+  - **block_gemm_120a**: block_gemm_120a_scratch_bytes; kernel block_gemm_120a(…, kernel_epi, !prefer_a16_decode).
+  - **mx_mma**: mx_mma_scratch_bytes; mx_mma_bf16(…, kernel_epi).
+  - **fp8_a16**: fp8_a16_scratch_bytes; fp8_a16_bf16(…, kernel_epi).
+  - **native_wide**: gemv_bf16_wide.
+  - **q8_tc**: x_i8/x_d (или prequant); quantize_act_q8_tc; q8_tc_gemm{Q8TcGemm}.
+  - **small_gemm_q8**: small_gemm_q8_scratch_bytes (или prequant ws); small_gemm_bf16(…, reuse_prequant, …, kernel_epi, q8_ws).
+  - **w8a8**: w_native_i8; unpack_native_i8 = native && step ≥ 1024; w_i8_buf/w_scales (не-native → dequant_int8_rows или exl3_dequant_int8_rows; native unpack → unpack_int8_rows); по чанкам: quantize_act_int8 (или prequant); w8a8_gemm{W8A8Gemm(… w_sign_mag = native && !unpack)}.
+  - **mxfp8_lt**: blas_ws; run_mx = n ≥ k_mxfp8_lt_min_m; m_pad = align_up(n, 16); measuring → аллокации-заглушки; quantize_mxfp8_rows (или prequant); blas::mxfp8_gemm успеха → (m_pad != n → D2D-copy) done; иначе perf note "mxfp8_gemm_fallback" + run_bf16_fallback_chunk.
+  - **nvfp4_lt**: validate_dense; need_w_swz = swizzled_scales == null → nvfp4_swizzled_scale_bytes + swizzle_nvfp4_scales_128x4; m_pad; quantize_bf16_to_nvfp4_swz(scale = 1/w.act.scale) (или prequant); blas::nvfp4_gemm(global_scale·act.scale) успеха → copy; иначе perf note "nvfp4_lt_fallback" + bf16-fallback.
+  - **native_fp8 / fp8_dequant**: fp8_n_pad = align_up(out_cols, 16); zero_copy_w = native && !pad; w_fp8_buf/w_fp8_sc_buf (exl3 → exl3_dequant_fp8_rows; native pad → D2D-copy + zero_pad_tail; иначе dequant_fp8_rows); run_fp8 = n ≥ 16; m_pad; pad_y_fp8; quantize_act_fp8 + zero_pad_tail (или prequant); blas::fp8_gemm успеха → scale_bf16_rows_cols (без pad, out_cols % 8 == 0) или scale_bf16_unpad; иначе perf note "fp8_gemm_fallback" + bf16-fallback.
+  - **bf16_dequant**: unexpected → perf note "dense_dequant_fallback"; need_dequant = формат != bf16 || row_map; pad_bf16_n = (out_cols % 8 != 0) && step > k_max_decode_m && out_cols ≤ 1024 && in_cols ≥ 256 && in_cols % 16 == 0 && (need_dequant || bf16-row_major-no-map); bf16_n_pad = align_up(out_cols, 8); w_bf16_buf (dequant_rows или D2D-copy + zero_pad_tail); по чанкам bf16_gemm + copy_unpad.
+
+## src/nn/linear.cpp — часть 2: prepare_quant_act и методы Linear
+
+- **`prepare_quant_act(c, x, ws, facts, paths)`** — x.rows ≤ k_max_decode_m || x.cols < 256 || cols % 16 != 0 → пустой QuantAct. Счётчики по всем w ∈ ws (data != null): preferred_quant_act_kind(w, x.rows, …, can_block_scaled_lt) → mx_n/q8tc_n/fp8_n/i8_n (cols % 32 == 0)/small_n (+ small_sum = q8_1_needs_sum). Приоритет: mx_n ≥ 2 → mxfp8 (m_pad = align_up(rows, 16); quantize_mxfp8_rows; QuantAct{mxfp8, data, sc, 0, rows, cols, false, true}); q8tc_n ≥ 2 → q8_tc (quantize_act_q8_tc; x_d = cols/32); fp8_n ≥ 2 → fp8 (quantize_act_fp8 + zero_pad_tail); i8_n ≥ 2 → int8 (quantize_act_int8); allow_small (cc ≥ 80, rows ≤ k_small_gemm_max_m, cols % 256 == 0) && small_n ≥ 2 → q8_small (prepare_small_gemm_q8, ws_bytes); иначе пустой.
+- **`Linear::forward(c, x, y, prefill_act)`** — run_linear(write_y).
+- **`Linear::forward_with_epilogue(c, x, y, epi, prefill_act)`** — run_linear(write_y, epi).
+- **`Linear::forward(c, norm, x, y)`** — run_linear с fused RmsNorm.
+- **`Linear::add_to(c, x, h, prefill_act)`** / **`add_to(c, norm, x, h)`** — run_linear(add_h).
+

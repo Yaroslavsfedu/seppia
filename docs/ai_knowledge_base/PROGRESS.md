@@ -626,8 +626,8 @@
 - [x] src/nn/head.cpp
 - [x] src/nn/head.h
 - [x] src/nn/internal.h
-- [ ] src/nn/linear.cpp
-- [ ] src/nn/linear.h
+- [x] src/nn/linear.cpp
+- [x] src/nn/linear.h
 - [ ] src/nn/mla.cpp
 - [ ] src/nn/mla.h
 - [ ] src/nn/mlp.cpp
