@@ -47,8 +47,8 @@
 - [ ] src/cli/ppl_eval.h
 - [ ] src/cli/sampling_defaults.cpp
 - [ ] src/cli/sampling_defaults.h
-- [ ] src/cli/serve_args.cpp
-- [ ] src/cli/serve.cpp
+- [x] src/cli/serve_args.cpp
+- [x] src/cli/serve.cpp
 - [ ] src/cli/sfumato_ui.cpp
 - [ ] src/cli/sfumato_ui.h
 - [ ] src/cli/suffix_build.cpp

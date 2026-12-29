@@ -514,7 +514,7 @@ HUD сервера (live-табло): форматирование строк, H
 - k_rejected_flags = {--gpu-plan, --qcache, --qcache-dir} (process-wide, не per-model).
 - k_per_model_only_keys = {model, id, alias, cards}. k_load_on_startup = "load-on-startup". k_global_only_keys = {load-on-startup, cache-isolation}. k_max_preset_file_bytes = 4 MiB.
 - **contains(r, v)** — find != end.
-- **normalize_key(raw)** — trim;去除 ведущих '-'; ascii_lower; '_' → '-'.
+- **normalize_key(raw)** — trim; срез ведущих '-'; ascii_lower; '_' → '-'.
 - **unquote(v)** — симметричные кавычки '"' или '\'' → срез.
 - **Layered** — {name, value, from_global}.
 - **last_entry(section, key)** — последняя запись с normalize_key(key) == key.
@@ -585,3 +585,73 @@ HUD сервера (live-табло): форматирование строк, H
 ### Объявления
 - parse_preset_ini(text) → PresetFile; load_preset_file(path) → PresetFile; resolve_preset(file, cli) → PresetPlan; strip_catalog_args(argc, argv) → vector<string>; resolve_sampling(ap, f, opts) → ResolvedSampling; apply_zdr(opts); parse_model_cli_spec(raw, ap, f, base_opts) → serve::ModelSpec; load_models_config_file(path_str, ap, f, base_opts) → vector<ModelSpec>; plan_preset_specs(plan, cli, cli_tokens, zdr) → vector<ModelSpec>; pick_hud_target(snaps, fallback_id, fallback_device) → HudTarget.
 
+## src/cli/serve_args.cpp (436 строк)
+
+Флаги и валидация команды `seppia serve`: реестр опций ArgParser, разрешение env-конфига, проверка диапазонов, парсинг listen/model-cache/thinking-loop-guard. Неймспейс seppia::cli. Зависит от cli/args.h, core/os.h, core/parse.h, engine/options.h, serve/auth.h, serve/i18n.h, serve/protocol.h, text/grammar.h.
+
+### Анонимный неймспейс
+- **one_of(value, choices)** — ascii_lower(value) ∈ choices.
+- **is_signed_int_token(value)** — [+−]? цифры; "+"−alone → false.
+- **add_admin_and_obs_flags(ap, f)** — --admin-api-key (option KEY), --admin-api-key-file (PATH), exclusive между ними; advanced_flag --unsafe-admin-no-auth; --stats-history (N, [0..4096], default 240); --lora-dir (DIR, jail для /admin/lora/load); --log-format (FMT, {text, json}); --lang (LOCALE: auto, en, zh-CN, zh-TW, ja, ko, fr, de, es); --rpm-limit (N, global RPM cap); --tpm-limit (N, global prompt TPM cap).
+- **resolve_key_source(ap, flag_name, file_flag, inline_val, file_val, env_name) → string** — has_inline && has_file → invalid_argument "pass X or Y, not both". raw = inline; has_file → read_text(file_val) (ошибка → "cannot read <file>: <what>"). Ни того ни другого → raw = env::str(env_name), from_env = !empty. key = trim_ascii(raw). (inline|file) && empty → "<flag> is empty". from_env && empty → "<env> is set to whitespace only (refusing to disable auth)". key содержит \r\n → "must not contain a newline".
+- **resolve_locale(raw) → string** — trim; ascii_lower == "auto" → sys = LC_ALL ?: LANG; resize до '.'; '_' → '-'; serve::match_locale(sys) ?: "en". пусто → "en". иначе match_locale(trimmed) ?: invalid_argument "unsupported --lang locale: <raw>".
+- **check_admin_and_obs_flags(ap, f)** — stats_history ∈ [0, 4096]; rpm_limit ≥ 0; tpm_limit ≥ 0; log_format ∈ {text, json}; lang пуст или != auto → match_locale непуст; --admin-api-key given && trim пуст → "must not be empty"; admin_api_key содержит \r\n → ошибка; lora_dir непуст → существует и is_directory, иначе "--lora-dir must be an existing directory".
+
+### add_flags(ap, f)
+add_engine_flags(ap, f.engine); section "serve options". Опции: --host (ADDR, default 127.0.0.1), --port (PORT, default 8003), --listen (HOST:PORT или [ipv6]:port), exclusive {listen, host} и {listen, port}; --admin-host, --admin-port (0 = shared); --api-key, --api-key-file (exclusive); add_admin_and_obs_flags; --model (ID=PATH[:cards=0], repeatable), --models-config (JSON), --models-preset (INI, env SEPPIA_MODELS_PRESET); exclusive {models-preset, model}, {models-preset, models-config}; positional_exclusive {model, models-config, models-preset}; --max-loaded-models (default 1), --model-cache (SIZE|off, Linux VMM RAM parking), --queue-timeout-s (default 60), --drain-timeout-s (default 30), advanced --max-connections (default 1024), advanced --max-queue (default 64), flag --zdr, advanced --max-model-len, --model-id (NAME; exclusive с model/models-config/models-preset), --log-level, advanced_toggle --banner (on|off, default on; alias --no-banner), flag --hud, --cors-origin (default *, "off" отключает), sampling-дефолты: --temperature [0,2], --top-p (0,1], --top-k (0 = off), --min-p [0,1], --presence-penalty [−2,2], --frequency-penalty [−2,2], --repeat-penalty (> 0), --repeat-last-n; toggle --structured-outputs (on|off, default on; alias --no-structured-outputs); --default-effort (none/off, minimal, low, medium, high, xhigh, max); --thinking-max-tokens (default 0 = off); --thinking-answer-reserve (default 512); toggle --thinking-loop-guard (off|on|N, [8,128], default off/on=32; alias --no-thinking-loop-guard); --thinking-close-note (TEXT); --thinking-loop-note (TEXT); advanced --image-max-tokens (default 4096), advanced --max-images (default 16), advanced --max-image-tokens (default 32768).
+
+### resolve_serve_env(ap, f) → ServeEnvConfig
+- out.api_key = resolve_key_source(--api-key/--api-key-file, SEPPIA_API_KEY); out.admin_api_key = то же для admin (SEPPIA_ADMIN_API_KEY).
+- !ap.given(--lang) && env SEPPIA_LANG не пуст → f.lang = env. out.resolved_lang = resolve_locale(f.lang).
+- !given(--listen/--host/--port) && SEPPIA_LISTEN не пуст → f.listen = env.
+- !given(--cors-origin) && SEPPIA_CORS_ORIGIN не пуст → f.cors_origin = env.
+- !f.models_preset.empty() == false && !given(--models-preset) && нет каталожных аргументов → f.models_preset = SEPPIA_MODELS_PRESET.
+
+### check_flags(ap, f, max_single_image_tokens)
+- image_max_tokens ∈ [1, max]; max_images ≥ 0; max_image_tokens ≥ 0 → иначе "invalid image limits".
+- max_model_len ≥ 0; cors_origin без \r\n\0; при given: temperature [0,2]; top-p (0,1]; top-k ≥ 0; min-p [0,1]; presence/frequency [−2,2]; repeat-penalty > 0 finite; repeat-last-n ≥ −1.
+- max_queue ≥ 0; port ∈ [0, 65535]; admin-port ∈ [0, 65535]; --admin-host given && admin-port == 0 → ошибка; listen непуст → parse_listen_addr; max-connections ≥ 1; max-loaded-models ≥ 1; queue-timeout-s > 0 finite; drain-timeout-s ≥ 0 finite.
+- positional MODEL + (--model | --models-config) → ошибка; models-preset + (positional | --model | --models-config) → ошибка; --model-id + multi-model → ошибка.
+- model-cache непуст → parse_model_cache_bytes; parse_toggle_bool для structured-outputs и banner; --default-effort given && trim пуст → ошибка; serve::normalize_default_effort(default_effort); thinking-max-tokens ≥ 0; thinking-answer-reserve ≥ 0; parse_thinking_loop_guard.
+- zdr: --kv-disk given && !is_off_token → ошибка; --kv-disk-budget given → ошибка; --kv-host-budget given && !off → ошибка; --checkpoint-slots given && (нет значения || > 0) → ошибка; --cache-isolation given && != "off" → ошибка.
+- check_admin_and_obs_flags(ap, f).
+
+### Парсеры
+- **parse_listen_addr(addr) → pair<string, int>** — trim; пусто → "--listen requires <host:port>". '[' → ] обязателен, close+2 ≤ size, trimmed[close+1] == ':' → host = inner, port_sv = после; иначе rfind(':') → host/port; host пуст → "0.0.0.0"; port = parse::number<int>; [0, 65535].
+- **parse_model_cache_bytes(spec) → size_t** — lower = ascii_lower(trim); пусто → fail; is_off_token → 0; последний символ не буква → fail "explicit unit suffix required (e.g. 512M, 4G, 16GiB, or off)"; bytes = parse::bytes; > k_max_ram_budget_bytes → fail "exceeds maximum allowed size".
+- **parse_thinking_loop_guard(value) → int** — trim; off/false → 0; on/true → text::k_default_thinking_loop_ngram_tokens; иначе number<int>; 0 → 0; вне [k_min, k_max] → invalid_argument "--thinking-loop-guard must be 'off', 'on', 0, or in [8, 128]".
+
+## src/cli/serve.cpp (349 строк)
+
+Команда `seppia serve`: полный пайплайн запуска HTTP/SSE-сервера — разбор флагов, пресеты/каталоги моделей, построение Engine/ModelRouter/Server, HUD, сигналы, drain. Неймспейс seppia::cli. Зависит от cli/{args,banner,commands,hud,models_preset,sampling_defaults,sfumato_ui}.h, core/{log,os,parse}.h, image/image.h, models/common/registry.h, seppia/{engine,gpu}.h, serve/{auth,http,i18n,router,telemetry}.h, text/chat.h, nlohmann/json.
+
+### Анонимный неймспейс
+- k_log_levels = array<pair<sv, log::Level>, 7>: trace/debug/info/warn/warning/error/off.
+
+### serve(argc, argv) → int
+1. ServeFlags f; ArgParser("seppia serve", "OpenAI-compatible HTTP/SSE server and offline seppia chat UI."); add_flags; parse.
+2. try: env_cfg = resolve_serve_env(ap, f); check_flags(ap, f, image::k_max_tokens); thinking_loop_ngram_tokens = parse_thinking_loop_guard; --listen → parse_listen_addr → (host, port). invalid_argument → cerr "seppia serve: error: <what>"; return 2.
+3. structured_outputs_enabled = parse_toggle_bool(--structured-outputs). show_banner = parse_toggle_bool(--banner); !given(--banner) && env::flag("SEPPIA_BANNER") → override.
+4. log::init(named(--log-level, f.log_level, k_log_levels, lower)) — неизвестный уровень → cerr + return 2. log::set_format(json ? json : text); log::set_zdr(f.zdr).
+5. admin_port > 0 && !is_loopback_host(admin_host) && admin_api_key пуст && !unsafe_admin_no_auth → cerr "refusing to bind --admin-host ... without --admin-api-key (pass --unsafe-admin-no-auth to override)"; return 2.
+6. base_options = build_engine_options(ap, f.engine); f.zdr → apply_zdr.
+7. use_preset = !f.models_preset.empty(). preset_plan = resolve_preset(load_preset_file(path), ap); cache_isolation из плана && !given(--cache-isolation) && !zdr → base_options.cache_isolation.
+8. lazy_start = use_preset && load_on_startup пуст. multi_model_cli = use_preset || models || models_config. !multi_model_cli && model_path пуст → usage + error; return 2.
+9. t_start = steady_clock::now(). resolved = resolve_sampling(ap, f, base_options) (model sampling defaults + CLI-перекрытия + cli-флаг).
+10. specs: use_preset → plan_preset_specs(*preset_plan, ap, strip_catalog_args(argc, argv), f.zdr); startup = find id == load_on_startup → rotate specs (startup первым). Иначе: models_config → load_models_config_file; по f.models → parse_model_cli_spec.
+11. f.engine.gpu_plan → !multi_model_cli: run_gpu_plan_dry_run(base_options, false); иначе по каждому spec: "== model: <id>" + dry-run, worst_rc. return worst_rc.
+12. telemetry::set_device_pci_bus_ids(gpu::device_pci_bus_ids()).
+13. RouterOptions: max_loaded_models, max_queue_per_model = f.max_queue, queue_timeout_s; model_cache → ram_park_budget_bytes = parse_model_cache_bytes.
+14. factory = lambda(spec) → {open_engine(spec.engine_options); models::load_chat_format(...); LoadedModel}.
+15. Три ветки загрузки:
+    - !multi_model_cli: LoadProgressHud loader(show_banner && is_tty, model_id ?: stem); engine = open_engine(base_options); fmt; initial_stats = engine->live_stats(); vision_grid = engine->vision_grid(); has_vision = engine->has_vision(); specs.push_back(single spec {id = model_id ?: engine->model_id(), device_indices = {device_index}, max_model_len, sampling_defaults}); router = ModelRouter(specs, opts, factory); router->adopt_loaded(specs[0].id, engine, fmt).
+    - multi_model_cli && !lazy_start: router = ModelRouter; lr = router->load(specs[0].id); !ok → runtime_error "failed to load initial model"; snap → initial_stats/vision_grid/has_vision.
+    - lazy_start: router = ModelRouter (ничего не загружено).
+16. ServerOptions srv_opts: max_queue, structured_outputs, default_effort = normalize_default_effort, thinking_max_tokens, thinking_answer_reserve_tokens, thinking_loop_ngram_tokens, thinking_close_note, thinking_loop_note, api_key, admin_api_key, cache_isolation, cors_origin ("off" → пусто), max_model_len, model_id = specs[0].id, sampling = multi ? specs[0].sampling_defaults : default_sampling, lazy_models = lazy_start, images.enabled = serve::is_multi_model_vision_enabled(specs, {initial_has_vision, explicit_vision_off (--vision given && preference == off), use_preset}), images.limits {max_tokens = f.image_max_tokens, tile_px/grid = vision_grid}, images.max_images/max_total_tokens, zdr, admin_host/admin_port, separate_admin_listener = admin_port > 0, stats_history_capacity, lora_dir, default_lang, rpm_limit, tpm_limit, http.max_connections, initially_ready = true.
+17. serve::Server server(*router, srv_opts); !server.bind(host, port) → log::error "cannot bind"; return 1.
+18. os::SignalWaiter signals. initial_stats.model_id; ready_s <= 0 → elapsed от t_start. url = "http://" + format_http_host_port(host, server.port()). use_hud = f.hud && is_tty. show_banner && !use_hud && !lazy_start → print_banner(initial_stats, url, has_colour()).
+19. Hud panel: f.hud && !tty → log::warn "--hud needs a terminal; falling back to per-request log lines". Иначе panel.start(refresh-lambda, 8): snaps = router->list(); target = pick_hud_target(snaps, hud_model_id, hud_device); target.live → st.stats; st.tel = telemetry::sample(target.device_index); st.url/key_mode/structured_outputs/lang.
+20. api_key пуст && !loopback(host) → log::warn "anyone able to reach this port can submit prompts and spend this GPU"; иначе info "API key required on protected API/admin routes".
+21. lazy_start → info "no model loaded; each of N models loads on its first request url=..."; иначе info "ready model=... url=... ready_s=...". multi_model_cli → по spec: info "sampling defaults [<id>]: <describe>"; иначе info "sampling defaults (<origin label>[ + CLI flags]): <describe>".
+22. listener-поток: listened = server.listen() (catch → false); signals.trigger(). signals.wait(-1). panel.stop(). server.start_drain(f.drain_timeout_s). listener.join(). !listened → log::error "listen failed on host:port"; return 1. return 0.
+23. catch exception → log::error(what); return 1.
