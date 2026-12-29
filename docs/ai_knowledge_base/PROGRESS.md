@@ -49,8 +49,8 @@
 - [ ] src/cli/sampling_defaults.h
 - [x] src/cli/serve_args.cpp
 - [x] src/cli/serve.cpp
-- [ ] src/cli/sfumato_ui.cpp
-- [ ] src/cli/sfumato_ui.h
+- [x] src/cli/sfumato_ui.cpp
+- [x] src/cli/sfumato_ui.h
 - [ ] src/cli/suffix_build.cpp
 - [ ] src/cli/validate_core.cpp
 - [ ] src/cli/validate_core.h

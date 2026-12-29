@@ -655,3 +655,42 @@ add_engine_flags(ap, f.engine); section "serve options". Опции: --host (ADD
 21. lazy_start → info "no model loaded; each of N models loads on its first request url=..."; иначе info "ready model=... url=... ready_s=...". multi_model_cli → по spec: info "sampling defaults [<id>]: <describe>"; иначе info "sampling defaults (<origin label>[ + CLI flags]): <describe>".
 22. listener-поток: listened = server.listen() (catch → false); signals.trigger(). signals.wait(-1). panel.stop(). server.start_drain(f.drain_timeout_s). listener.join(). !listened → log::error "listen failed on host:port"; return 1. return 0.
 23. catch exception → log::error(what); return 1.
+
+## src/cli/sfumato_ui.cpp (300 строк)
+
+UI-примитивы CLI в стиле sfumato: палитра, бары, клип ANSI, форматтеры. Неймспейс seppia::cli. Зависит от cli/sfumato_ui.h, core/os.h.
+
+### Анонимный неймспейс
+- k_gib = 1024^3 (double).
+- k_colour_tones = array<sv, 5>: smoke700, smoke600, smoke500, smoke300, bone100.
+- k_colour_glyphs = array<sv, 5>: "·" (C2 B7), "▒" (E2 96 91), "▓" (E2 96 92), "▓" (E2 96 93), "█" (E2 96 88).
+- k_ascii_glyphs = array<char, 5>: {'.', ':', '=', '=', '#'}.
+- **bar_levels(fraction, width) → vector<u8>** — lv(width, 0); f = clamp(fraction, 0, 1); width ≤ 0 || f ≤ 0.0001 → пустые; f ≥ 0.9999 → все 4. Иначе lead = f·width; по i: d = lead − i − 0.5; lv[i] = d > 1.5 ? 4 : d > 0.5 ? 3 : d > −0.5 ? 2 : d > −1.5 ? 1 : 0 (градиент Levels вокруг границы fill).
+- **wave_levels(elapsed_s, width) → vector<u8>** — span = max(1, width − 1); phase = fmod(max(0, elapsed)·10, 2·span); center = phase ≤ span ? phase : 2·span − phase (треугольник туда-обратно); по i: d = |i − center|; lv[i] = d < 1.2 ? 4 : d < 2.4 ? 3 : d < 3.6 ? 2 : d < 4.8 ? 1 : 0 (белящая волна).
+- **render_levels(levels, is_colour) → string** — пусто → "". Не цвет: по уровню глиф k_ascii_glyphs[min(raw, 4)]. Цвет: reserve(size·24 + 8); смена уровня → tones[lv]; глиф glyphs[lv]; в конец reset.
+
+### Публичные функции
+- **has_colour() noexcept** — os::is_tty_stdout() && NO_COLOR пуст && enable_vt_output() && enable_utf8_output().
+- **bayer_row(row, is_colour) → string** — row вне [0, k_mark_rows) → k_mark_blank. Не цвет: чётные строки "  . : = +###   ", нечётные "   : = +####   ". Цвет: чётные — 2 пробела + smoke600 "· " + smoke500 "▒ " + smoke400 "▓ " + smoke300 "▓" + bone100 "███"; нечётные — 3 пробела + smoke500 "▒ " + smoke400 "▓ " + smoke300 "▓" + bone100 "████"; затем reset + 3 пробела.
+- **sfumato_bar(fraction, width, is_colour)** — render_levels(bar_levels(...)).
+- **sfumato_wave_bar(elapsed_s, width, is_colour)** — render_levels(wave_levels(...)).
+- **clip_ansi(text, max_cols) → string** — max_cols ≤ 0 → "". Обход байтов: ESC '[' ... final-byte [@-~] → копия без учёта cols (ANSI-последовательности не считятся). Иначе UTF-8-символ по lead-байту (0xC0 → 2, 0xE0 → 3, 0xF0 → 4 байта, clamp по размеру); cols ≥ max_cols → clipped, break; иначе append + ++cols. clipped → + reset.
+- **format_load_line(done, total, elapsed_s, label, is_colour, width = 24) → string** — shown_s = max(0, elapsed). total > 0: clamped = clamp(done, 0, total); frac; bar = sfumato_bar; count_str = "clamped/total"; clamped ∈ (0, total) && shown_s > 0.05 → est_s = max(shown_s, shown_s/frac) → eta_str = " / ~est s". total ≤ 0: bar = sfumato_wave_bar(shown_s). Без цвета: ".:=# loading    " + bar + "   " + [count " layers | "] + elapsed + eta + [" | " + label]. С цветом: sfumato_mark + " " + bone100 "loading   " + reset + " " + bar + "   " + [bone100 count + reset + " " + smoke500 "layers" + reset + " " + smoke600 "·" + reset + " "] + bone100 elapsed + reset + [smoke500 eta + reset] + [" " + smoke600 "·" + reset + " " + smoke300 label + reset].
+- **short_gpu_name(name)** — префиксы "NVIDIA GeForce " / "NVIDIA " срезаются; пусто → "unknown GPU".
+- **format_commas(value)** — to_string + запятые каждые 3 разряда справа (позиция i > 0 && raw[i−1] != '-' && (n − i) % 3 == 0).
+- **gib_number(bytes)** — "%.1f" (bytes / k_gib).
+- **format_gb(bytes)** — "%.1f GB".
+- **strip_kv_token(precision)** — по токенам (пробел-разделённым): токен начинается с "kv=" → пропускается; остальные склеиваются через пробел.
+
+## src/cli/sfumato_ui.h (46 строк)
+
+`#pragma once`. Неймспейс seppia::cli.
+
+### namespace palette (inline constexpr sv)
+smoke700 = ESC[38;2;57;52;49m; smoke600 = 89;84;80; smoke500 = 132;127;122; smoke400 = 163;157;152; smoke300 = 200;195;189; bone100 = 244;239;231; bone_bold = 1;38;2;244;239;231; ok = 162;186;158; warn = 214;160;82; err = 210;120;110; reset = ESC[0m. **sfumato_mark** = smoke500 "▁" + smoke400 "▂" + smoke300 "▃" + bone100 "█" + reset (логотип-градиент).
+
+### Константы и объявления
+- k_mark_rows = 5; k_mark_blank = 15 пробелов.
+- bool has_colour() noexcept.
+- bayer_row(row, is_colour); sfumato_bar(fraction, width, is_colour); sfumato_wave_bar(elapsed_s, width, is_colour); clip_ansi(text, max_cols); format_load_line(done, total, elapsed_s, label, is_colour, width = 24).
+- short_gpu_name(name); format_commas(value); gib_number(bytes); format_gb(bytes); strip_kv_token(precision).
