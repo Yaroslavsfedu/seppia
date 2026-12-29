@@ -153,3 +153,31 @@
 - add_flags/check_flags для BenchFlags (check_flags(f)), ValidateFlags (check_flags(ap, f)), WarmupFlags (check_flags(ap, f, opt)), DoctorFlags (check_flags(f)), PplFlags (check_flags(f, opt, gpu_plan)), SuffixBuildFlags (check_flags(f)), PlanFlags (только add_flags).
 - **all_command_schemas() → vector<CommandSchema>**.
 
+## src/cli/banner.cpp (201 строка)
+
+Баннер готового сервера seppia (CLI-строка). Неймспейс seppia::cli. Зависит от cli/banner.h, cli/args.h, cli/sfumato_ui.h, core/check.h, core/os.h, core/parse.h, seppia/draft.h, seppia/kv.h.
+
+### Анонимный неймспейс
+- k_label_width = 9.
+- **elide_ascii(text, cells)** — text.size() ≤ cells → как есть; иначе resize(cells > 3 ? cells − 3 : 0) + "...".
+- **residency_label(stats)** — total_layers ≤ 0 → embed_on_host ? "embed host" : "". is_spilled = spill.is_active || resident_layers < total_layers. shown_layers = is_spilled ? clamp(resident, 0, total − 1) : clamp(resident, 0, total). out = is_spilled ? "spilled (" : "resident ("; shown/total; is_spilled → " VRAM"; embed_on_host → ", embed host"; ")".
+- **drafter_label(stats, is_tty)** — drafter_label не пуст → parse::normalize_display_glyphs(label, is_tty). Иначе по stats.drafter: dspark → "DSpark drafter"; dflash2 → "DFlash2 drafter"; mtp → "MTP drafter"; suffix → "Suffix drafter"; hybrid → "DSpark + Suffix drafter"; none → drafter_is_auto ? "off" : "off (user)". SEPPIA_UNREACHABLE().
+- **parking_label(parking)** — host.has_value() && budget > 0 → "parking " + format_gb(budget) + (disk.has_value() && disk budget > 0 ? " + disk" : ""). Иначе disk budget > 0 → "parking disk " + format_gb. Иначе "parking off".
+- **pad_label(label)** — добивка пробелами до k_label_width.
+
+### Публичные функции
+- **banner_uses_colour(is_tty)** — is_tty && env NO_COLOR пуст.
+- **format_banner(stats, url, is_tty) → string** — sep = is_tty ? " · " (0xC2 0xB7) : " | ". ready_buf = "%.1f s" (ready_s). per_layer_dense = dense_summary содержит ':'. raw_dense = (dense_summary.empty() || (per_layer_dense && !precision_name.empty())) ? strip_kv_token(precision_name) : ascii_upper(dense_summary). dense_label = elide_ascii(raw_dense, 36). kv_label = kv::name_of(kv_format).
+  - model_val = model_id; dense_label не пуст → + sep + dense_label; + sep + "kv " + kv_label; res_label не пуст → + sep + res_label.
+  - gpu_val = short_gpu_name(gpu_name). gpu_spec: gpu_cc > 0 → "sm_" + cc + (has_sm120a && cc == 120 ? 'a' : ""); vram_total > 0 → (gpu_spec не пуст ? ", ") + format_gb(vram) + (bw не пуст ? sep + bw : ""); иначе bw не пуст → (gpu_spec не пуст ? ", ") + bw. gpu_spec не пуст → gpu_val += " (" + gpu_spec + ")". gpu_val += sep + format_commas(max_ctx_tokens) + " tok".
+  - fields (до 5): model; gpu; drafter = drafter_label + sep + parking_label; url не пуст → listen; license = "BUSL-1.1 (free < $1M)" + sep + "enterprise@scrapegraphai.com".
+  - Вывод: bayer_row(0, is_tty); is_tty → palette::bone_bold + "sfumato · seppia v" + k_version + reset + "  " + smoke400 + "ready in " + ready_buf + reset; иначе plain. '\n'. По полям: bayer_row(i + 1); is_tty → smoke500 lbl + reset + "  " + (license ? smoke400 : bone100) + value + reset; иначе plain. '\n'.
+- **print_banner(stats, url, is_tty)** — fwrite(format_banner(stats, url, banner_uses_colour(is_tty))) в stdout + fflush.
+
+## src/cli/banner.h (14 строк)
+
+`#pragma once`; include seppia/engine.h. Неймспейс seppia::cli.
+- **bool banner_uses_colour(bool is_tty) noexcept**.
+- **std::string format_banner(const LiveStats& stats, std::string_view url, bool is_tty)** — rvalue-возврат строки баннера.
+- **void print_banner(const LiveStats& stats, std::string_view url, bool is_tty)** — печать в stdout.
+

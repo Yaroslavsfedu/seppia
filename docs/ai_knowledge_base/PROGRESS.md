@@ -19,8 +19,8 @@
 - [x] include/seppia/weights_policy.h
 - [x] src/cli/args.cpp
 - [x] src/cli/args.h
-- [ ] src/cli/banner.cpp
-- [ ] src/cli/banner.h
+- [x] src/cli/banner.cpp
+- [x] src/cli/banner.h
 - [ ] src/cli/bench.cpp
 - [ ] src/cli/bench_suite.cpp
 - [ ] src/cli/bench_suite.h
