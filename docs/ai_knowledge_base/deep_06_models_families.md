@@ -3960,3 +3960,68 @@ Layout vision-весов. `seppia::models::nemochonk`. Зависит от model
 - **measure_grid(grid)** — output = embedding_bytes(grid.merged_tokens, llm_hidden_). m = Ctx::measure(). run_encode_pass(m, grid, null, 0, null, null). return {output, m.total_bytes()}.
 - **encode(rgb, height_px, width_px, q8_ws)** — CHECK rgb != null "null image". grid = encode_grid(...). memory = measure_grid(grid). resized = image::resize_bicubic_opencv(span(rgb, height·width·3), height_px, width_px, grid.target_h, grid.target_w). out = DeviceBuffer(memory.output_bytes). work = DeviceBuffer(memory.temporary_bytes). c = Ctx::over(work.data, work.bytes, stream_, {}, q8_ws). run_encode_pass(c, grid, resized.data(), resized.size(), out.data(), &streamer_). cuda::sync_setup(stream_). return {move(out), grid.merged_h, grid.merged_w, grid.total_tokens}.
 
+## src/models/qwen35/adapters.h (16 строк)
+
+LoRA-адаптеры Qwen3.5. `seppia::models::qwen35`. Зависит от weights/io/checkpoint.h, lora/lora.h, seppia/model_config.h.
+- **k_lora_fold_scratch_bytes = 16 MiB** (inline constexpr).
+- **open_adapters(bundle, model, files, embed_host) → lora::Stack**.
+
+## src/models/qwen35/adapters.cpp (215 строк)
+
+Построение LoRA-алиасов и списка dense-линейных слоёв для Qwen3.5 (GGUF + HF safetensors). `seppia::models::qwen35`. Зависит от adapters.h, core/checked.h, models/common/{adapter_stage,footprint}.h, weights/layout.h, models/qwen35/arch.h.
+
+### Анонимный неймспейс
+- k_layer_bit_full = 1 << 0; k_layer_bit_gdn = 1 << 1.
+- **build_alias_table(bundle, gguf, hf_prefix, embed_name, head_name, num_layers, full_iv, q_rows, kv_rows, gdn_qkv_dim, gdn_v_heads) → lora::AliasTable**:
+  - t.bundle/t.is_gguf/t.hf_prefix/t.num_layers. layer_kinds[il] = is_full_layer(il, full_iv) ? k_layer_bit_full : k_layer_bit_gdn.
+  - globals: {lm_head → head_name}, {output → head_name}, {embed_tokens → embed_name}, {token_embd → embed_name} (все {name, target, offset 0, false}).
+  - add_pair(g_alias, h_alias, g_leaf, h_leaf, fused = {}, fused_off = 0, mask = 0) — два LayerAliasRule (gguf-алиас и hf-алиас): {alias, gguf_name = g_leaf, hf_name = h_leaf, fused_name = fused, fused_row_offset = fused_off, fuse_on_gguf = !fused.empty(), fuse_on_hf = false, layer_mask_bit = mask}.
+  - Полнослойные (mask = k_layer_bit_full): attn_q ↔ self_attn.q_proj ↔ attn_q.weight ↔ self_attn.q_proj.weight, fused "attn_qkv.weight" off 0; attn_k ↔ self_attn.k_proj, fused off q_rows; attn_v ↔ self_attn.v_proj, fused off q_rows + kv_rows; attn_output ↔ self_attn.o_proj (без fused).
+  - GDN-слои (mask = k_layer_bit_gdn): attn_qkv ↔ linear_attn.in_proj_qkv, fused "attn_qkv_gate.weight" off 0; attn_gate ↔ linear_attn.in_proj_z, fused off gdn_qkv_dim; ssm_beta ↔ linear_attn.in_proj_b, fused "ssm_beta_alpha.weight" off 0; ssm_alpha ↔ linear_attn.in_proj_a, fused off gdn_v_heads; ssm_out ↔ linear_attn.out_proj (без fused).
+  - Shared expert (без mask): ffn_gate_shexp ↔ mlp.shared_expert.gate_proj; ffn_up_shexp ↔ mlp.shared_expert.up_proj; ffn_down_shexp ↔ mlp.shared_expert.down_proj.
+  - add_expert(alias, leaf) — LayerAliasRule{alias, gguf_name = leaf, hf_name = leaf, force_gguf_prefix = true}: ffn_gate_exps/mlp.experts.gate_proj/mlp.experts.w1 → ffn_gate_exps.weight; ffn_up_exps/mlp.experts.up_proj/mlp.experts.w3 → ffn_up_exps.weight; ffn_down_exps/mlp.experts.down_proj/mlp.experts.w2 → ffn_down_exps.weight.
+- **collect_dense_linears(bundle, gguf, hf_prefix, embed_name, head_name, model, full_iv, q_rows, kv_rows, gdn_qkv_dim, gdn_v_heads, embed_on_host) → vector<lora::Linear>**:
+  - hidden = model.hidden; sh_inter = shared_inter_size > 0 ? : k_shared_inter; gdn_val_dim = gdn_v_heads·(gdn_head_dim > 0 ? : k_gdn_head_dim).
+  - add(name, rows, cols): bundle.contains(name) || (!gguf && probe_ct_nvfp4(bundle, strip_weight_suffix(name))) → push Linear{name, rows, cols}.
+  - !embed_on_host → add(embed_name, vocab_size, hidden). head_name != embed_name → add(head_name, vocab_size, hidden).
+  - По слоям il < num_layers: gp = "blk.<il>."; hp = hf_prefix + "layers.<il>.".
+    - is_full_layer(il, full_iv): gguf → attn_qkv.weight {q_rows + 2·kv_rows, hidden}; attn_q {q_rows, hidden}; attn_k/attn_v {kv_rows, hidden}; attn_output {hidden, q_heads·head_dim}. hf → self_attn.{q,k,v,o}_proj.weight аналогично.
+    - GDN: gguf → attn_qkv_gate.weight {gdn_qkv_dim + gdn_val_dim, hidden}; attn_qkv {gdn_qkv_dim, hidden}; attn_gate {gdn_val_dim, hidden}; ssm_beta_alpha {2·gdn_v_heads, hidden}; ssm_beta/ssm_alpha {gdn_v_heads, hidden}; ssm_out {hidden, gdn_val_dim}. hf → linear_attn.in_proj_qkv {gdn_qkv_dim, hidden}; in_proj_z {gdn_val_dim, hidden}; in_proj_b/in_proj_a {gdn_v_heads, hidden}; out_proj {hidden, gdn_val_dim}.
+    - gguf → ffn_{gate,up}_shexp.weight {sh_inter, hidden}; ffn_down_shexp.weight {hidden, sh_inter}. hf → mlp.shared_expert.{gate,up,down}_proj.weight.
+    - model.experts > 0 → moe_inter = model.inter_size; push {gp + "ffn_gate_exps.weight", moe_inter, hidden, 0, false, experts}; {ffn_up_exps.weight, moe_inter, hidden, ...}; {ffn_down_exps.weight, hidden, moe_inter, ...}.
+
+### Публичная функция
+- **open_adapters(bundle, model, files, embed_host) → lora::Stack** — gguf = container == gguf. prefix = gguf ? {} : probe_hf_prefix(bundle). embed = gguf ? "token_embd.weight" : prefix + "embed_tokens.weight". head = weights::output_weight_name(gguf, prefix, embed, has_dense_weight-lambda). full_iv = effective_full_interval(model). gdn_k/gdn_v/gdn_hd = model.* > 0 ? : k_gdn_*. gdn_heads = 2·gdn_k + gdn_v. q_rows = 2·q_heads·head_dim (narrow). kv_rows = kv_heads·head_dim. gdn_qkv_dim = gdn_heads·gdn_hd.
+  - aliases = build_alias_table(...). bundle.gguf() → expected_arch = kv_string("general.architecture").value_or("").
+  - linears = collect_dense_linears(...). return lora::open(files, linears, &aliases).
+
+## src/models/qwen35/arch.h (255 строк)
+
+Архитектурные константы и хелперы Qwen3.5 (гибрид full-attn + GDN linear-attn). `seppia::models::qwen35`. Зависит от core/{bump,math}.h, kernels/attn/gqa_qsa.h, kernels/common/{slot_input,tree_spec}.h, kernels/dense/dense.h, kernels/head/pruned_unembed.h, kernels/moe/moe.h, weights/layout.h, seppia/{gpu_facts,kv,model_config,weights}.h.
+
+### Константы
+- k_full_interval = 4; k_gdn_k_heads = 16; k_gdn_v_heads = 32; k_gdn_head_dim = 128; k_gdn_conv_k = 4; k_top_k = 8; k_shared_inter = 512; k_max_decode_m = 8; k_max_step_rows = 128; k_graph_top_k = pruned::k_max_top_k; k_min_vram_clamped_chunk = 512.
+- k_supported_kv_formats = "bf16, fp8, int8, seal4, seal42, seal3, seal2".
+
+### Функции
+- **effective_full_interval(m)** — m.full_attn_interval > 0 ? : k_full_interval.
+- **is_full_layer(layer, interval = k_full_interval)** — interval > 0 && (layer + 1) % interval == 0.
+- **full_layer_slot(layer, interval)** — interval > 0 ? layer/interval : layer.
+- **gdn_layer_slot(layer, interval)** — interval > 0 ? layer − (layer + 1)/interval : 0.
+- **full_layer_count(cfg)** — num_layers / iv. **gdn_layer_count(cfg)** — num_layers − full_layer_count.
+- **supports_kv_format(fmt)** — gqa_supports_kv_format(fmt).
+- **require_kv_format(requested) → kv::Format** —не поддерживается → invalid_argument "qwen35: unsupported KV format '<name>' (supported: ...)".
+- **KvPlaneBytes** — {k, v, aux (size_t)}; total() = k + v + aux.
+- **layer_kv_bytes(fmt, tokens, cfg) → KvPlaneBytes** — !supports || tokens ≤ 0 → {}. Иначе {gqa_k_bytes, gqa_v_bytes, gqa_aux_bytes(fmt, tokens, kv_heads, head_dim)}.
+- **total_kv_bytes(fmt, max_ctx_tokens, cfg) → size_t** — !supports || ctx ≤ 0 → 0. Иначе full_layer_count·pb.total() + kv::fixed_bytes(fmt, cfg).
+- **gdn_conv_elems(cfg)** — kh/vh/hd/ck с fallback-константами. (ck − 1)·(2·kh·hd + vh·hd).
+- **gdn_rec_elems(cfg)** — vh·hd·hd.
+- **gdn_state_bytes(cfg)** — gdn_layer_count·(conv_elems + rec_elems)·4.
+- **fits_moe_decode_cache(cache_active, live_slots, fetch_scratch_slots, experts, tokens, top_k)** — !cache_active || live_slots ≥ experts → true. Иначе tokens·top_k ≤ live_slots + fetch_scratch_slots (int64).
+- **use_prefill_moe_path(is_prefill, tokens, decode_limit, cache_active, live_slots, fetch_scratch_slots, experts, top_k, allow_chunked_decode = false)** — fits = fits_moe_decode_cache(...). is_prefill || !fits → true. allow_chunked_decode && tokens ≤ 64 → false. Иначе tokens > decode_limit.
+- **FixedArenaLayout** — {kernels::dense::WorkspaceBytes router_ws; kernels::moe::WorkspaceBytes moe_ws; size_t off_in/off_out/off_logits/off_final_h/emb_stage_bytes/off_emb_stage/off_bt/off_slots/off_trees/off_tree_spec/off_gdn_cnt/off_r_ws/off_r_cnt/off_m_ws/off_m_cnt/off_topk_ids/off_topk_vals/total_bytes}.
+- **plan_fixed_arena(model, facts, paths, embed_on_host, rows, max_slots, max_pages_per_slot, include_pool_tables, step_in_bytes = 4096, step_out_bytes = 1024) → FixedArenaLayout** — k_align. v_heads = gdn_v_heads > 0 ? : k_gdn_v_heads. mshape = moe::Shape{hidden, inter_size, experts, top_k, softcap_act = false, swiglu_limit}. mpol = moe::LaunchConfig{cc, sms, smem_block_optin_bytes, has_fp8, has_clusters, pdl = paths.pdl && facts.has_pdl, l2_evict_first, block_scaled_mma = paths.moe_mma == block_scaled_120a && facts.has_block_scaled_mma, split_down = paths.moe_down == split_k}. router_ws = dense::router_workspace_bytes(k_max_batch_decode_m, max(1, experts)). moe_ws_rows = max(rows, k_max_step_rows). moe_ws = moe::workspace_bytes(mpol, moe_ws_rows, 0, mshape); scratch = max(scratch, nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape)).
+  - Bump fb = Bump::measure(): off_in = bump(step_in_bytes); off_out = bump(step_out_bytes); include_pool_tables → off_logits = bump(rows·vocab·4). off_final_h = bump(rows·hidden·2). emb_stage_bytes = embed_on_host ? rows·hidden·2 : 0; off_emb_stage = > 0 ? bump : 0. include_pool_tables → off_bt = bump(max_slots·max_pages_per_slot·4). off_slots = bump(k_max_active_slots·sizeof(SlotInput)). off_trees = bump(k_max_active_slots·sizeof(TreeSpec)). off_tree_spec = bump(sizeof(TreeSpec)). off_gdn_cnt = bump(rows·v_heads·4). off_r_ws/off_r_cnt = bump(router_ws.scratch/counter). off_m_ws/off_m_cnt = bump(moe_ws.scratch/counter). off_topk_ids = bump(rows·k_graph_top_k·4). off_topk_vals = bump(rows·k_graph_top_k·4). total_bytes = fb.used_bytes(k_align).
+- **estimate_slot_state_bytes(cfg, kv_fmt, max_pages_per_slot = 1) → size_t** (объявление).
+- **estimate_spec_verify_row_bytes(cfg, kv_fmt, num_taps = 0) → size_t** (объявление).
+
