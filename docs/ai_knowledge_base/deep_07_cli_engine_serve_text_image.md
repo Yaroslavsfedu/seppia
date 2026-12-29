@@ -367,7 +367,7 @@
 - **match_pem(s, i)** — "-----BEGIN " ... "PRIVATE KEY" ... "-----END " ... "-----"; без END → s.size() − i; иначе tail_end + 5 − i.
 - **match_data_url(s, i)** — starts_with_icase "data:"; до ',' или '\n' (лимит i + 105); должно заканчиваться ";base64"; затем b64-run > 0 → длина; иначе 0.
 - **match_bearer(s, i)** — starts_with_icase "bearer" + пробелы + ≥ 8 bearer-символов → {head = 6 + gap, len}; иначе {0, 0}.
-- **match_key(s, i)** — по k_keys (starts_with_icase): следующий символ не word; опциональная кавычка; пробелы; '=' или ':'; опциональный второй '='; пробелы; кавыченное значение (≤ 256, ≥ 6 символов, без пробелов/табов/translateк, не начинается с $ { < %, при длине < 8 обязан содержать цифру) → {start − i, len}; иначе некавыченное значение: ≥ 6 is_value-символов + mixed_alnum → {j − i, n}. Иначе {0, 0}.
+- **match_key(s, i)** — по k_keys (starts_with_icase): следующий символ не word; опциональная кавычка; пробелы; '=' или ':'; опциональный второй '='; пробелы; кавыченное значение (≤ 256, ≥ 6 символов, find_first_of(" \t\n\\") == npos, не начинается с $ { < %, при длине < 8 обязан содержать цифру) → {start − i, len}; иначе некавыченное значение: ≥ 6 is_value-символов + mixed_alnum → {j − i, n}. Иначе {0, 0}.
 - **days_from_civil(y, m, d)** — алгоритм Howard Hinnant (era/yoe/doy/doe → дни от 1970-01-01).
 - **digits(s, at, n, out)** — n цифр подряд → out; иначе false.
 - **split_number(text, what)** — trim пробелов; from_chars int64; ошибка/отрицательное → invalid_argument "invalid <what>: '<text>'"; return {n, остаток}.
