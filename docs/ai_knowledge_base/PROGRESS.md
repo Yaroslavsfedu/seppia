@@ -441,7 +441,7 @@
 - [x] src/models/common/spill/host.h
 - [x] src/models/common/spill_moe.h
 - [x] src/models/common/spill/quant_avx2.cpp
-- [ ] src/models/common/spill/quant_avx2_int.h
+- [x] src/models/common/spill/quant_avx2_int.h
 - [ ] src/models/common/spill/quant_avx512.cpp
 - [x] src/models/common/spill/quant.h
 - [ ] src/models/common/spill/quant_scalar.cpp

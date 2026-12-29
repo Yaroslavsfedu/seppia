@@ -2790,3 +2790,48 @@ x86-only. `seppia::models::detail::quant`. AVX2-квантованные matvec 
 - **`fwht128_row_avx2(src, suh, cols, dst)`** — по c0 += 128: suh != null → out = xv·cvtph(suh) (по 8); иначе memcpy 128·4; fwht128_inplace_avx2(out); out *= k_exl3_had_scale.
 - **`matvec_avx2(args)`** — avx2_int::dispatch_int_matvec<avx2> (q8_0/q8_k/int-форматы) → true → return; иначе switch format: bf16 → run_matvec_rows<4>(Bf16Avx2Kernel); fp8 → Fp8Avx2Kernel; fp8_block → Fp8BlockAvx2Kernel; mxfp8 → Mxfp8Avx2Kernel<false>; mxfp8_block32 → Mxfp8Avx2Kernel<true>; nvfp4 → Nvfp4Avx2Kernel; exl3 → matvec_exl3_avx2_k<2/3/4> по exl3_bits; все прочие форматы → return (ничего).
 
+## src/models/common/spill/quant_avx2_int.h (777 строк)
+
+x86-only. `seppia::models::detail::quant::avx2_int` (вложенный анонимный неймспейс quant). INT-квантованные dot-продукты GGUF-форматов через AVX2/VNNI. Зависит от spill/quant.h, immintrin.h, using weights::iq_tables.
+
+### Инфраструктура
+- **`IntDotIsa : uint8`** — avx2 = 0, avx_vnni = 1, avx512_vnni = 2.
+- **`has_native_dpbusd(isa) → bool`** (constexpr) — avx512_vnni: компайляторыские defines __AVX512VNNI__ + __AVX512VL__ + __AVX512BW__; avx_vnni: __AVXVNNI__ или MSVC ≥ 1930; иначе false.
+- **`hsum_epi32(__m256i) / hsum_epi32_128(__m128i) / hsum_epi8_16(__m128i) → int32`** — горизонтальные суммы (i32 8-wide; i32 4-wide; i8 16-wide через cvtepi8_epi16 + madd).
+- **`dpbusd<Isa>(acc, u8, s8) → __m256i`** — нативный _mm256_dpbusd_epi32 (AVX512-VNNI/VNNI) или эмуляция maddubs_epi16 + madd_epi16(1).
+- **`dp32_u8_s8<Isa>(u8, s8) / dp32_s8_s8<Isa>(w, x, x_bsum) → int32`** — dot 32 пар; s8×s8: native → wu = w ^ 0x80, dp = dp32_u8_s8(wu, x) − 128·x_bsum; иначе cvtepi8_epi16 ×2 + madd.
+- **`expand_32bits_to_mask(bits) / expand_32bits_to_sign(bits)`** — 32-битная маска → __m256i байт-маски (shuffle + bit_mask cmp) / | 1.
+- **`unpack_nibbles_split32(qs) → __m256i`** — 16 байт packed nibbles → lo в нижней 128, hi в верхней.
+- **`unpack_q2_0_32(qs8) → __m256i`** — 8 байт 2-битных кодов → 32 lane (shuffle + 4 mask-and-or).
+- **`add_bit4_mask32<Isa>(lo, bits)`** — AVX512: mask_add_epi8(lo, mask, lo, 0x10); иначе or с expand_32bits_to_mask & 0x10.
+
+### Dot-функции по форматам (template <IntDotIsa Isa>)
+- **`dot_q4_0(blk, BlockQ8_0* xb) → float`** — d = f16(load_u16(blk)); u = unpack_nibbles_split32(blk + 2); x = xb->qs; dp = dp32_u8_s8; return d·xb->d·(dp − 8·xb->bsum).
+- **`dot_q4_1`** — d, m = f16(blk/blk+2); u = unpack(blk + 4); return xb->d·(d·dp + m·xb->bsum).
+- **`dot_q5_0`** — u = add_bit4_mask32(unpack(blk + 6), load_u32(blk + 2)); return d·xb->d·(dp − 16·bsum).
+- **`dot_q5_1`** — u = add_bit4_mask32(unpack(blk + 8), load_u32(blk + 4)); return xb->d·(d·dp + m·bsum).
+- **`dot_q8_0`** — w = loadu_si256(blk + 2) (i8); return d·xb->d·dp32_s8_s8(w, x, bsum).
+- **`dot_iq4_nl`** — native dpbusd: lut_u8 = k_iq4nl_values + 127; u = shuffle_epi8(lut_u8, unpack(blk + 2)); return d·xb->d·(dp32_u8_s8(u, x) − 127·bsum); иначе: w = shuffle(lut, unpack); dp = dp32_u8_s8(abs(w), sign(x, w)); return d·xb->d·dp.
+- **`dot_q2_0`** — u0/u1 = unpack_q2_0_32(blk + 2 / + 10); x0/x1 = xb[0]/xb[1].qs (qk = 64); dp0 = dp32_u8_s8(u0, x0) − xb[0].bsum; dp1 аналогично; return d·(xb[0].d·dp0 + xb[1].d·dp1).
+- **`dot_q2_k(blk, BlockQ8_K)`** — scales = blk; qs = blk + 16; d = f16(blk + 80); dmin = f16(blk + 82); по n < 2, j < 4: u = (q >> 2j) & 3; dp = dpbusd(0, u, x); dp0/dp1 = hsum 128-половин; sum_d += (s0 & 0xF)·dp0 + (s1 & 0xF)·dp1; sum_m += (s0 >> 4)·bsums[is] + (s1 >> 4)·bsums[is+1]; return xb.d·(d·sum_d − dmin·sum_m).
+- **`dot_q3_k`** — hm = loadu(blk) (5-й бит-маск); qs = blk + 32; scales = blk + 96; d = f16(blk + 108); по n/j: u = lo | (bit-маска hm & vbit) << 2 (AVX512: mask_add_epi8 с test_epi8_mask; иначе cmp/or); dp0 = hsum − 4·bsums[is]; dp1 = hsum − 4·bsums[is+1]; sumi += q3_k_scale_at(scales, is)·dp0 + q3_k_scale_at(scales, is+1)·dp1; bit <<= 1; return d·xb.d·sumi.
+- **`dot_q4_k`** — d/dmin = f16(blk/blk+2); scales = blk + 4; qs = blk + 16; по p < 4: u0/u1 = q & 0xF / (q >> 4) & 0xF; sub0 = 2p, sub1 = sub0 + 1; decode_k4_scale_min(sub0/sub1, scales, sc/mn); sum_d += sc0·dp32_u8_s8(u0, x0) + sc1·dp32(u1, x1); sum_m += mn0·(bsums[2·sub0] + bsums[2·sub0+1]) + mn1·(...); return xb.d·(d·sum_d − dmin·sum_m).
+- **`dot_q5_k`** — qh = loadu(blk + 16); qs = blk + 48; по p: b0/b1 = 1 << sub0/sub1; h0/h1 = (qh & b) == b & 0x10; u0 = (q & 0xF) | h0; u1 = ((q >> 4) & 0xF) | h1; sc/mn через decode_k4_scale_min; sum_d/sum_m аналогично q4_k; return xb.d·(d·sum_d − dmin·sum_m).
+- **`dot_q6_k`** — ql = blk; qh = blk + 128; scales (i8) = blk + 192; d = f16(blk + 208); по half < 2: ql0/ql1/qh; u[0..3] = (ql & 0xF) | ((qh << 4/2/0) & 0x30) и srli-варианты; по q_idx < 4: sub = 4·half + q_idx; dp0 = hsum − 32·bsums[is]; dp1 = hsum − 32·bsums[is+1]; sumi += scales[is]·dp0 + scales[is+1]·dp1; return d·xb.d·sumi.
+- **`dot_iq4_xs`** — scales_h = load_u16(blk + 2); scales_l = blk + 4; qs = blk + 8; по ib < 8: ls = ((scales_l[ib >> 1] >> (4·(ib & 1))) & 0xF) | ((scales_h >> 2·ib) & 3) << 4; w = shuffle(lut, unpack(qs + ib·16)); dp = dp32_u8_s8(abs(w), sign(x, w)); sumi += (ls − 32)·dp; return d·xb.d·sumi.
+- **`dp_grid4_signed_x<Isa>(g0..g3, signs32, xq) → __m256i`** — g = setr_epi64x(g0..g3); sx = AVX512: mask_sub_epi8(0, mask, 0, x) (знак); иначе sign_epi8(x, expand_32bits_to_sign); return dpbusd(0, g, sx).
+- **`dot_iq2_xxs`** — по ib < 8: a0/a1 = load_u32(blk + 2 + ib·8 / + 6 + ib·8); ls = 2·(a1 >> 28) + 1; s32 = k_ksigns_iq2xs-биты из a1; dp = dp_grid4_signed_x(k_iq2xxs_grid[a0-байты], s32, xb.qs + ib·32); sumi += ls·hsum(dp); return 0.125·d·xb.d·sumi.
+- **`dot_iq2_xs`** — sc_b = blk[66 + ib]; ls0/ls1 = 2·(полубайты) + 1; q0..q3 = load_u16(blk + 2 + (ib·4 + k)·2); s32 = k_ksigns_iq2xs[q >> 9]; dp = dp_grid4_signed_x(k_iq2xs_grid[q & 511], ...); sumi += ls0·hsum_lo + ls1·hsum_hi; return 0.125·d·xb.d·sumi.
+- **`dot_iq2_s`** — sc_b = blk[74 + ib]; qh_b = blk[66 + ib]; s32 = load_u32(blk + 34 + ib·4); qp = blk + 2 + ib·4; grid-индексы qp[k] | ((qh_b << (8 − 2k)) & 0x300); dp_grid4_signed_x(k_iq2s_grid[...]); sumi += ls0·lo + ls1·hi; return 0.125·d·xb.d·sumi.
+- **`dot_iq3_xxs`** — a = load_u32(blk + 66 + ib·4); ls = 2·(a >> 28) + 1; g0..g3 = k_iq3xxs_grid[qp[0..7]] спарены в u64; s32 = k_ksigns_iq2xs-биты; dp_grid4_signed_x; sumi += ls·hsum; return 0.25·d·xb.d·sumi.
+- **`dot_iq3_s`** — sc_b = blk[106 + (ib >> 1)]; ls = 1 + 2·ls_raw; qh_b = blk[66 + ib]; qp = blk + 2 + ib·8; grid-индексы qp[k] | ((qh_b << (8 − k)) & 0x100); s32 = load_u32(blk + 74 + ib·4); sumi += ls·hsum; return d·xb.d·sumi.
+- **`unpack_iq1_32(g0..g3) → __m256i`** — gv = setr_epi32(g0, g0, g1, g1, g2, g2, g3, g3); lo = gv & 0xF; hi = (gv >> 4) & 0xF; blend_epi32(lo, hi, 0xAA).
+- **`dot_iq1_s`** — qh_w = load_u16(blk + 34 + ib·2); ls = 2·((qh_w >> 12) & 7) + 1; qp = blk + 2 + ib·4; u = unpack_iq1_32(k_iq1s_grid[qp[k] | ((qh_w >> 3k) & 7) << 8]); dp = dp32_u8_s8(u, x); sum_x32 = bsums[2ib] + bsums[2ib+1]; d_term = (qh_w & 0x8000) ? −sum_x32 : sum_x32; sumi += ls·(8·(dp − sum_x32) + d_term); return 0.125·d·xb.d·sumi.
+- **`dot_iq1_m`** — s0..s3 = load_u16(blk + 48/50/52/54); d_bits = склейка 4×4-битных полей (s0 >> 12 | (s1 >> 8 & 0xF0) | (s2 >> 4 & 0xF00) | (s3 & 0xF000)); d = f16(d_bits); по ib < 8: sc_w = s0/s1/s2/s3; sh0 = 6·(ib & 1); ls0/ls1 = 2·((sc_w >> sh0/+3) & 7) + 1; qh0/qh1 = blk[32 + 2ib / +1]; qhl[4]; u = unpack_iq1_32(k_iq1s_grid[qp[k] | (qhl[k] & 7) << 8]); dp4 = dpbusd(0, u, x); sx4 = dpbusd(0, ones, x); h = hadd_epi32(dp4, sx4) → lanes[8]; dp8/sx8; по l < 4: ls = l < 2 ? ls0 : ls1; d_term = (qhl[l] & 8) ? −sx8 : sx8; sumi += ls·(8·(dp8 − sx8) + d_term); return 0.125·d·xb.d·sumi.
+
+### Int8Avx2Kernel<Isa><NR, NT>
+scales = w_scale (float*, per-row); nblocks = cols/32; rem = cols % 32; wp[dr] = w_data + (r0 + dr)·cols; acc[NR][NT] = {}; по b: prefetch; w = loadu_si256(wp + off); по dt: xb = q8_0[(t0 + dt)·x_stride + b]; x = xb.qs; acc += xb.d·dp32_s8_s8(w, x, xb.bsum); rem > 0 → scalar-хвост dp += wq[j]·xb.qs[j]; acc *= scales[r0 + dr] (null → 1.0); store_tile.
+
+### dispatch_int_matvec<Isa>(args) → bool
+switch format: q4_0 → BlockQ8_0Driver{18, 32, dot_q4_0}; q4_1 → {20, 32, dot_q4_1}; q5_0 → {22, 32}; q5_1 → {24, 32}; q8_0 → {34, 32}; iq4_nl → {18, 32}; q2_0 → {18, 64, dot_q2_0}; q2_k → BlockQ8_KDriver{84, dot_q2_k}; q3_k → {110}; q4_k → {144}; q5_k → {176}; q6_k → {210}; iq4_xs → {136}; iq3_s → {110}; iq3_xxs → {98}; iq2_s → {82}; iq2_xs → {74}; iq2_xxs → {66}; iq1_s → {50}; iq1_m → {56}; int8 → Int8Avx2Kernel; все run_matvec_rows<4>(args, driver); return true. Форматы bf16/fp8/fp8_block/mxfp8/mxfp8_block32/nvfp4/mxfp4/exl3/f32/f16/fp8_e5m2/mxfp6_e3m2/mxfp6_e2m3/int4/aqlm/tq1_0/tq2_0/q8_1/q8_k → return false.
+
