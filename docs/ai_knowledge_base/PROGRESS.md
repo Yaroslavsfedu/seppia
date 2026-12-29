@@ -605,7 +605,7 @@
 - [x] src/models/qwen4/load.cpp
 - [x] src/models/qwen4/mtp/forward.cpp
 - [x] src/models/qwen4/mtp.h
-- [ ] src/models/qwen4/mtp/load.cpp
+- [x] src/models/qwen4/mtp/load.cpp
 - [ ] src/models/qwen4/ple.cpp
 - [ ] src/models/qwen4/ple.h
 - [ ] src/models/qwen4/probe.cpp
