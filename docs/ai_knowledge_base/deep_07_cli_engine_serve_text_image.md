@@ -505,3 +505,83 @@ HUD сервера (live-табло): форматирование строк, H
 - "help" && argc > 2 → topic = argv[2]; по all_command_schemas(): sc.name == topic → fwrite(sc.parser.help(false)); return 0.
 - is_help = cmd.empty() || "-h" || "--help" || "help". !is_help → stderr "seppia: unknown command '<cmd>'\n\n". Usage-блок (stdout если help, иначе stderr): "usage: seppia <command> [MODEL] [options]" + список команд (serve/warmup/suffix-build/bench/ppl/validate/plan/doctor с описаниями) + "-V, --version print the version" + "seppia <command> --help lists common options; --help-all lists every option.". return is_help ? 0 : 2.
 
+## src/cli/models_preset.cpp (488 строк)
+
+Пресеты моделей (--models-preset): INI-парсинг, разрешение в ModelSpec, sampling-дефолты, ZDR, HUD-цель. Неймспейс seppia::cli. Зависит от cli/models_preset.h, core/os.h, core/json.h, image/image.h, models/common/registry.h, nlohmann/json.
+
+### Анонимный неймспейс (часть 1)
+- k_sampling_flags = {--temperature, --top-p, --top-k, --min-p, --presence-penalty, --frequency-penalty, --repeat-penalty, --repeat-last-n, --max-model-len}.
+- k_rejected_flags = {--gpu-plan, --qcache, --qcache-dir} (process-wide, не per-model).
+- k_per_model_only_keys = {model, id, alias, cards}. k_load_on_startup = "load-on-startup". k_global_only_keys = {load-on-startup, cache-isolation}. k_max_preset_file_bytes = 4 MiB.
+- **contains(r, v)** — find != end.
+- **normalize_key(raw)** — trim;去除 ведущих '-'; ascii_lower; '_' → '-'.
+- **unquote(v)** — симметричные кавычки '"' или '\'' → срез.
+- **Layered** — {name, value, from_global}.
+- **last_entry(section, key)** — последняя запись с normalize_key(key) == key.
+- **section_value(sec, key)** — optional<string> из last_entry.
+
+### parse_preset_ini(text) → PresetFile
+- BOM (EF BB BF) → срез. По строкам (split '\n', trim): NUL-байт → invalid_argument "embedded NUL"; пусто/' ; '/' #' → skip.
+- '[' → заголовок секции: не заканчивается ']' → "unterminated section header"; имя = trim(inner); пусто → "empty section name"; символы < 0x20 || 0x7F || '[' || ']' → "invalid character in section header". "*" → saw_global → "duplicate section [*]"; current = &file.global. Иначе дубликат имени → "duplicate section [name]"; file.models.push_back; current = &models.back().
+- Иначе key = value: нет '=' → "expected 'key = value' or [section]". key = normalize_key; пусто → "empty key". value = unquote(trim). top_level: key != "version" → "key '<k>' outside a section"; value != "1" → "unsupported preset version '<v>'". Не top_level: key == "version" → "'version' is only valid before the first section". Иначе current->entries.push_back({key, value}).
+- models.empty() → "--models-preset defines no model sections".
+
+### load_preset_file(path)
+- file_size > 4 MiB → "file exceeds 4 MiB limit (N bytes)". parse_preset_ini(read_text(path)).
+
+### resolve_preset(file, cli) → PresetPlan
+- probe_flags/probe = ArgParser("probe", ""); add_engine_flags(probe, probe_flags).
+- canonical_flag(key, where): flag = probe.canonical_name("--" + key); known = (probe.has_option(flag) || contains(k_sampling_flags, flag)) && !contains(k_rejected_flags, flag). !known → server_wide = cli.has_option(flag) || contains(k_rejected_flags, flag); throw "key '<k>' is a process-wide option, not per-model (set it on the command line)" или "is not a known option".
+- global.entries: per-model-only key → "key '<k>' is only valid inside a model section".
+- plan.load_on_startup = last_entry(global, "load-on-startup")?.value. cache-isolation → parse_cache_isolation(lower trim); нет → "cache-isolation must be global, tenant, or off".
+- По секциям: where = "--models-preset [<name>]: ". global-only key в секции → "only valid in [*]". id_val/alias_val: оба → "'id' and 'alias' cannot both be set". pm.id = id ?: alias ?: sec.name; пусто → "empty id"; дубликат → "duplicate model id '<id>'".
+- model = section_value("model"); нет/пусто → "missing 'model = PATH'"; начинается с '-' → "model path must not start with '-'". pm.model = model.
+- cards → любой entry с canonical "--device" → "'cards' and 'device' cannot both be set". split ','; number<int>; size != 1 || < 0 → "'cards' must specify a single non-negative device index".
+- merged (Layered): add_layer(global, true) затем add_layer(sec, false): per-model-only и load-on-startup ключи → skip. flag = canonical_flag(key, from_global ? global-where : where). repeatable = probe.is_repeatable_option(flag). rivals = from_global ? {} : probe.conflicts_with(flag). erase_if merged: (!repeatable && same name) || (m.from_global && rival совпадает). value = flag == "--cache-isolation" ? lower(trim) : e.value. merged.push_back({flag, value, from_global}).
+- По merged: cli_wins = !repeatable && cli.given(name); || по rivals: cli.given(rival). cli_wins → skip. is_flag_option → parse_toggle_bool(name, value) → tokens.push_back(name). Иначе tokens.push_back(name + "=" + value).
+- out.push_back(pm). load_on_startup не найден среди id → "load-on-startup names unknown model '<id>'".
+
+### strip_catalog_args(argc, argv) → vector<string>
+- По argv[1..]: токен до '=' != "--models-preset" → keep. Иначе (== "--models-preset"): без '=' → пропустить и значение (++i).
+
+### resolve_sampling(ap, f, opts) → ResolvedSampling
+- opts.model_path не пуст → r.model = sampling::load(path). origin == builtin → try detect_model + find_family → fam->default_sampling → r.model.values (catch → pass).
+- r.values = r.model.values. По ap.given: --temperature → values.temperature = f.temperature; --top-p; --top-k (> 0 → optional, иначе nullopt); --min-p; --presence-penalty; --frequency-penalty; --repeat-penalty; --repeat-last-n.
+- r.cli = любой из 8 флагов given.
+
+### apply_zdr(opts)
+- tier.host_mode = disabled; host_budget_bytes = 0; disk_dir.reset(); disk_budget_bytes.reset(); checkpoint_slots = 0; cache_isolation = off.
+
+### parse_model_cli_spec(raw, ap, f, base_opts) → serve::ModelSpec
+- eq = raw.find('='); npos || eq == 0 || eq + 1 ≥ size → "--model expects ID=PATH[:cards=0]". spec.id = trim(raw[0..eq)); пусто → "id must not be empty". rest = trim(raw[eq+1..)). spec.engine_options = base_opts; device_indices = {base_opts.device_index}; max_model_len = f.max_model_len.
+- cards_pos = rest.rfind(":cards=") → cards_sv = rest[cards_pos+7..]; rest = rest[0..cards_pos). device_indices.clear(); по частям split(','): number<int>; < 0 → "cards index must be non-negative"; push_back.
+- rest пусто → "path must not be empty". engine_options.model_path = path. device_indices не пуст → device_index = [0]. sampling_defaults = resolve_sampling(...).values.
+
+### load_models_config_file(path_str, ap, f, base_opts) → vector<ModelSpec>
+- content = read_text; doc = json_checked. arr = doc.is_object() && contains("models") ? doc["models"] : doc. !arr.is_array() || empty → "must be a non-empty JSON array or {models:[...]}".
+- По entry: !object → "entry must be an object". id = trim(entry["id"]); пусто → "id must not be empty"; дубликат → "duplicate model id". raw_path = trim(entry["path"]); пусто → "path must not be empty". engine_options = base_opts; model_path = path. max_model_len = entry.value("max_model_len", f.max_model_len); < 0 → "must be non-negative". device_indices = {base_opts.device_index}. "cards" array → clear + по элементу: < 0 → "cards index must be non-negative"; пусто → "cards must not be empty". Иначе "device" → < 0 → "device index must be non-negative"; device_indices = {dev}. engine_options.device_index = device_indices[0]. sampling_defaults = resolve_sampling. specs.push_back.
+
+### pick_hud_target(snaps, fallback_id, fallback_device) → HudTarget
+- best = nullptr. По snaps: phase != ready → skip. best null || s.active_pins > best->active_pins || (равно && s.id == fallback_id) → best = &s.
+- best null → первый snap с id == fallback_id. Всё ещё null && !snaps.empty() → snaps.front().
+- target.model_id = best ? best->id : fallback_id. device_index = (best && !device_indices.empty()) ? [0] : fallback_device. best->live → target.live.
+
+### Анонимный неймспейс (часть 2) + plan_preset_specs
+- **is_zdr_overridden_preset_token(tok)** — имя до '=' ∈ {--kv-disk, --kv-disk-budget, --kv-host-budget, --checkpoint-slots, --cache-isolation}.
+- **plan_preset_spec(pm, cli_tokens, cli, zdr) → ModelSpec** — sf = ServeFlags; sap = ArgParser("seppia serve", "per-model preset"); add_flags(sap, sf). args = {"seppia serve", pm.model}. По pm.tokens: zdr && is_zdr_overridden → пропустить (с пропуском значения если нет '='); иначе push. По cli_tokens: "--models-preset" (с значением если нет '=') → пропустить; иначе push. argv = args. sap.parse_or_throw; check_flags(sap, sf, image::k_max_tokens). spec.id = pm.id; engine_options = build_engine_options(sap, sf.engine); model_path = pm.model; zdr → apply_zdr. sampling_defaults = resolve_sampling. max_model_len = sf.max_model_len. device_indices = (pm.cards.empty() || cli.given("--device")) ? {engine_options.device_index} : pm.cards. device_index = [0]. invalid_argument → обёртка "--models-preset [<id>]: <what>".
+- **plan_preset_specs(plan, cli, cli_tokens, zdr)** — по plan.models: plan_preset_spec.
+
+## src/cli/models_preset.h (74 строки)
+
+`#pragma once`; include cli/args.h, cli/sampling_defaults.h, seppia/tier.h, serve/router.h. Неймспейс seppia::cli.
+
+### Структуры
+- **PresetEntry** — {key, value}. **PresetSection** — {name, entries}. **PresetFile** — {global (PresetSection), models (vector<PresetSection>)}.
+- **PresetModel** — {id, model, cards (vector<int>), tokens (vector<string>)}.
+- **PresetPlan** — {models, load_on_startup (string), cache_isolation (optional<tier::CacheIsolation>)}.
+- **ResolvedSampling** — {model (sampling::Defaults), values (Sampling), cli (bool)}.
+- **HudTarget** — {model_id, device_index = 0, live (optional<LiveStats>)}.
+
+### Объявления
+- parse_preset_ini(text) → PresetFile; load_preset_file(path) → PresetFile; resolve_preset(file, cli) → PresetPlan; strip_catalog_args(argc, argv) → vector<string>; resolve_sampling(ap, f, opts) → ResolvedSampling; apply_zdr(opts); parse_model_cli_spec(raw, ap, f, base_opts) → serve::ModelSpec; load_models_config_file(path_str, ap, f, base_opts) → vector<ModelSpec>; plan_preset_specs(plan, cli, cli_tokens, zdr) → vector<ModelSpec>; pick_hud_target(snaps, fallback_id, fallback_device) → HudTarget.
+

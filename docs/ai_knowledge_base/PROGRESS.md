@@ -33,8 +33,8 @@
 - [x] src/cli/hud.cpp
 - [x] src/cli/hud.h
 - [x] src/cli/main.cpp
-- [ ] src/cli/models_preset.cpp
-- [ ] src/cli/models_preset.h
+- [x] src/cli/models_preset.cpp
+- [x] src/cli/models_preset.h
 - [ ] src/cli/opencode.cpp
 - [ ] src/cli/opencode.h
 - [ ] src/cli/plan_core.cpp
