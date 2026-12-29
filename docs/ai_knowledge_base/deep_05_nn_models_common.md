@@ -370,3 +370,32 @@ MoE-примитив. `seppia::nn`. Зависит от kernels/{blas, moe/cache
 - Явные инстанциации: RmsNorm<Bf16,Bf16>, <Bf16,float>, <F16,F16>, <F16,float>; LayerNorm<Bf16,Bf16>, <Bf16,float>, <F16,F16>, <float,Bf16>, <float,float>.
 - **`add_inplace`** — shape-проверка; kernels::norm::add_inplace(as_bf16(dst), as_bf16(src), numel, stream).
 
+## src/models/common/adapter_stage.h (69 строк)
+
+LoRA-fold staging для квантованных projection-весов. `seppia::model`. Зависит от lora/{fold_layout,lora}.h, weights/{exl3,nvfp4_reorder,layout}.h.
+
+- **`quantized_fold_source(src, rows, cols) → size_t`** — размер fold-источника: nvfp4_ggml → nvfp4_chunk(rows, cols) DensePlanes{codes, scales}.reserved_bytes(); иначе storage_bytes(storage, cols, rows) + CHECK (bytes && storage_to_quant_format); split = q8_0 ? split_q8_planes(rows, cols).payload_bytes() : 0; DensePlanes{bytes, split}.reserved_bytes().
+- **`projection_fold_stage(bundle, stack, key, rows, cols, scratch) → lora::FoldLayout`** — target = lora::active_linear(stack, key); CHECK rows/cols/cols % 32 == 0; layout = fold_layout(stack, key, scratch); layout.bf16_bytes = matrix_elements·2; stem = strip_weight_suffix(key); src = bundle.find(key): null || u8 → probe_nvfp4_dense → read_nvfp4_dense_source → DensePlanes{packed, scales}; иначе exl3_dense_layout + DensePlanes{.trellis, .suh, .svh}; fp8_e4m3 → probe_fp8_dense (CHECK) + DensePlanes{src->bytes, fp8_scale_count·4}; иначе check_tensor({rows, cols}) + не-float storage → quantized_fold_source.
+
+## src/models/common/batch.h (218 строк)
+
+Batch-спеки и слот-типы для моделей. `seppia::models`. Зависит от core/{checked,math}, mem/pool, kernels/common/{slot_input,tree_spec}, kernels/head/head, seppia/engine.
+
+### Псевдонимы/константы
+SlotInput/SlotError/SlotSampling из kernels; wants_logprobs(SlotSampling) = want_logprobs || logprobs_top_k > 0; wants_logprobs(Sampling) = s.logprobs; k_max_active_slots/k_max_checkpoint_slots (= kernels), k_max_spec_verify_rows; using gpu::{floor_verify_bucket_rows, k_slot_buckets, k_verify_bucket_rows, pick_slot_bucket, pick_verify_bucket_rows, slot_bucket_index}; using gpu::PoolConfig.
+
+### Типы
+- **`enum BranchMode : uint8_t`** — any_page = 0; checkpointed = 1.
+- **`enum SlotKind : uint8_t`** — active = 0; checkpoint = 1.
+- **`SlotRef`** (trivially copyable) — {int32_t id = −1; SlotKind kind}.
+- **`BatchSpec`** (trivially copyable) — {branch_mode; page_tokens = 16; min_prefix_align_tokens = 16; max_slots = 1; recommended_max_slots = 1; max_kv_pages; mapped_kv_pages; checkpoint_slots; kv_page_bytes; slot_state_bytes; checkpoint_bytes; max_neural_spec_slots; max_suffix_spec_slots; max_spec_verify_rows; spec_verify_row_bytes; packed_prefill_cap_tokens; has_offloaded_experts; supports_device_drafts; supports_batch_trees}; supports_batching() = max_slots > 1; supports_packed_prefill() = packed_prefill_cap_tokens > 0; supports_spec_verify() = max_spec_verify_rows > 0 && (neural || suffix).
+- **`validate_batch_spec(s) → const char*`** — page_tokens > 0 и степень двойки; min_prefix_align_tokens > 0; max_slots ≥ 1; recommended_max_slots ≥ 1; kv page counts ≥ 0; mapped ≤ max; checkpoint_slots ≥ 0; max_slots > 1 → kv_page_bytes > 0; batch_trees → device_drafts; иначе nullptr.
+- **`ElasticCtxBounds`** (trivially copyable) — {reserved_ctx_tokens = 16; initial_mapped_ctx_tokens = 16; reserved_kv_pages = 1; initial_kv_pages = 1}.
+- **`resolve_elastic_ctx_bounds(cfg, page_tokens, cap_ctx_tokens = 0)`** — валидация геометрии (invalid_argument); physical = reserved_kv_pages·page_tokens; limit = cap ? min(cap, physical) : physical; ctx = cfg.ctx_tokens ?: limit; pages = ceil_div(ctx, page_tokens); несогласованность → invalid_argument; initial = min(pages, initial_kv_pages ?: pages); → {ctx, min(ctx, initial·page_tokens), pages, initial}.
+- **`SlotSampleResult`** — {int32_t token_id = −1; SlotError error; optional<TokenLogprob> logprob}.
+- **`PageKey`** — {uint64 chain_hash; array<uint64,4> image_digest; bool has_image; uint64 tenant_ns; vector<int32> tokens}; operator== default.
+- **`DeviceDraftSource`** (trivially copyable) — {const int32* tokens_dev; const TreeSpec* slot_trees_dev; int stride_tokens; bool use_trees; array<int8, k_max_active_slots> slot_src_idx}.
+- **`BatchRequest`** — {bucket_slots = 1; verify_bucket_rows; active_slots; total_rows; span<const SlotInput> slots; span<const SlotSampling> sampling; span<const int32> draft_token_ids; span<const TreeSpec> slot_trees; DeviceDraftSource dev_drafts; const uint32* bitmasks_host; int bitmask_stride_words; bool record_taps; bool allow_graph = true}; is_spec_verify() = verify_bucket_rows > 0; has_batch_trees() = slot_trees не пуст || (dev_drafts.use_trees && slot_trees_dev).
+- **`BatchResult`** — {span<const int32> sampled_tokens; span<const int32> slot_accepted_tokens; span<const SlotError> slot_errors; span<const SlotTreeCommit> slot_tree_commits; span<const TokenLogprob> logprobs; const uint16* verified_taps_bf16_dev; int tap_row_stride_elems; const float* logits_dev; int64 logits_row_stride_elems; bool was_graph_capture}.
+- `k_penalty_chunk_tokens = 1024`; `k_penalty_align_bytes = 256`.
+

@@ -352,8 +352,8 @@
 - [x] src/mem/solver.cpp
 - [x] src/mem/solver.h
 - [x] src/mem/vmm_layout.h
-- [ ] src/models/common/adapter_stage.h
-- [ ] src/models/common/batch.h
+- [x] src/models/common/adapter_stage.h
+- [x] src/models/common/batch.h
 - [ ] src/models/common/dflash2/config.cpp
 - [ ] src/models/common/dflash2_config.h
 - [ ] src/models/common/dflash2/forward.cpp
