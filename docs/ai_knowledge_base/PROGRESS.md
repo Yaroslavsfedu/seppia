@@ -369,7 +369,7 @@
 - [x] src/models/common/dflash2/kernels/select_tree.cu
 - [x] src/models/common/dflash2/kernels/select_walk.cu
 - [x] src/models/common/dflash2/load.cpp
-- [ ] src/models/common/dflash2/slots.cpp
+- [x] src/models/common/dflash2/slots.cpp
 - [ ] src/models/common/elastic.cpp
 - [ ] src/models/common/elastic.h
 - [ ] src/models/common/elastic_plan.cpp
