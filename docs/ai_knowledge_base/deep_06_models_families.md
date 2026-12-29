@@ -3566,3 +3566,42 @@ MTP-драфтер Nemochonk (draft-модель: один transformer-блок 
 - **is_mtp_key(key, trunk_blocks)** — starts_with "mtp_"/"mtp." → true. find(".nextn.") != npos → true. trunk_blocks ≥ 0 && parse_prefix_index(key, "blk.", b, rest) && b ≥ trunk_blocks → true. Иначе false.
 - **is_vision_key(key)** — starts_with {vision_encoder., mm_embeddings.vision_encoder., mm_embeddings.patch_merger., mm_embeddings.pre_mm_projector_norm., patch_merger., pre_mm_projector_norm., vision_language_adapter., vision_language_projection., v., mm.}.
 
+## src/models/nemochonk/nemochonk.h (7 строк)
+
+Точка входа семейства. `seppia::models::nemochonk`.
+- **register_family()** — регистрация фабрики Nemochonk в models::register_factory(ArchFamily::nemochonk, &make_runtime).
+
+## src/models/nemochonk/nemochonk.cpp (195 строк)
+
+Конструктор/деструктор Model, регистрация семейства. `seppia::models::nemochonk`. Зависит от nemochonk.h, core/{check,log,math}.h, cuda/check.h, models/common/{registry,dflash2_config}.h, models/nemochonk/{internal,load,mtp,state,vision}.h.
+
+### Анонимный неймспейс
+- **make_runtime(cfg, edit_plan) → unique_ptr<models::Model>** — make_unique<Model>(cfg, move(edit_plan)).
+- **report_moe_cache_stats(w, stream)** — stream == null → return. kernels::moe::cache::Stats sum; layers = 0. По lw: !moe.cache.is_backed() → continue. cudaMemcpyAsync(&st, lw.moe.cache.stats, D2H, stream) != success → cudaGetLastError; return. cuda::drain_teardown(stream); sum.hits += st.hits; sum.misses += st.misses; ++layers. loads = hits + misses; layers == 0 || loads == 0 → return. log::info "nemochonk: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)" (try/catch).
+
+### register_family()
+models::register_factory(ArchFamily::nemochonk, &make_runtime).
+
+### Model::Model(cfg, edit_plan)
+- Инициализация: cfg_; model_ = cfg.model.hidden > 0 ? cfg.model : default_nano_model_config(); edit_plan_; stream_ = OwnedStream::create(true); state_ = make_unique<State>; graphs_enabled_ = cfg.use_cuda_graphs. (void)require_kv_format(cfg_.profile.precision.kv).
+- edit_plan_.is_active(): kind != steer → invalid_argument "--ablate is not supported on NemoChonk models". По attn visits: is_active → invalid_argument "attention-branch steering is not supported". По mlp visits: has_ablation → "--ablate is not supported"; has_steer && steer_alpha != 1.0 → "only pre-scaled GGUF control vectors are supported".
+- weights_ = load_weights(cfg_, model_, stream_.get()); model_ = weights_->arch.base.
+- edit_plan активен: по b < layers: ffn == none && edit_plan_.mlp_at(b).is_active() → invalid_argument "control vector targets FFN-less GDP block <b>".
+- cfg_.vision_mode != off && cfg_.vision_path → vision_ = make_unique<VisionEncoder>(*vision_path, arch.vision, model_.hidden, facts, profile.precision.paths, stream, vision_mode == resident, vision_layout).
+- pt = kernels::attn::k_kv_page_tokens; max_ctx = max(cfg_.max_ctx_tokens, pt); res_pages = ceil_div(max_ctx, pt); init_tokens = (kv_grow && vmm_supported) ? min(max_ctx, k_kv_grow_init_tokens) : max_ctx; init_pages = clamp(ceil_div(init_tokens, pt), 1, res_pages). allocate_state_core(max_ctx, 1, res_pages, init_pages, 0). weights_->moe_cache.bind_dispatch_owner(this). spill_moe → set_reservoir(&kv_.reservoir).
+- has_s8tc_moe = any_of(layers: w13_layout == s8tc_16x256 || w2_layout == s8tc_16x256). init_perf_gates(facts, precision.paths, graphs_enabled_, has_s8tc_moe, true).
+
+### Model::~Model()
+- weights_ && spill_moe → spill_moe->abort().
+- state_: prefetch_stream_ → cuda::drain_teardown; shared_stream_ → drain_teardown; stream_ → cuda::clear_l2_access_window; l2_persist.reset().
+- stream_: step_graphs_.clear(stream); weights_ → report_moe_cache_stats; cuda::drain_teardown(stream). slots_.drain_uploads(); kv_.resident.release().
+
+### Model::kv_bytes_for(ctx_tokens) → size_t (noexcept)
+- arch = weights_->arch; lb = single_layer_kv_bytes(kv_.format, ctx_tokens, model_). total = schedule.num_dsa · lb.sum(). is_sealed(kv_.format) → total += num_dsa · (2·gqa_seal_sink_bytes(kv_heads, head_dim) + 2·gqa_seal_win_bytes(...)). total += slot_gdp_bytes(arch). return total.
+
+### Model::shared_drafter_weights() → draft::SharedWeights (noexcept)
+- {embed = weights_->embed, embed_norm_dev = null, unembed = lm_head, valid_vocab_size = model_.vocab_size, image_placeholder_token_id = arch.vision.image_token_id, embed_on_host, q8_workspace_dev = state_ ? state_->q8_workspace.data() : null, q8_workspace_bytes}.
+
+### Model::spill_stats() → SpillStats (noexcept)
+- weights_ == null → {}. model::summarize_spill_stats(moe_cache, spill_moe.get(), cfg_.memory_plan).
+

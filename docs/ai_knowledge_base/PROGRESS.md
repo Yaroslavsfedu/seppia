@@ -560,8 +560,8 @@
 - [x] src/models/nemochonk/mtp/load.cpp
 - [x] src/models/nemochonk/names.cpp
 - [x] src/models/nemochonk/names.h
-- [ ] src/models/nemochonk/nemochonk.cpp
-- [ ] src/models/nemochonk/nemochonk.h
+- [x] src/models/nemochonk/nemochonk.cpp
+- [x] src/models/nemochonk/nemochonk.h
 - [ ] src/models/nemochonk/prefill.cpp
 - [ ] src/models/nemochonk/probe.cpp
 - [ ] src/models/nemochonk/probe.h
