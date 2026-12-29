@@ -3105,3 +3105,114 @@ CUDA-ядро ViT-merger (SigLIP-подобный энкодер: patchify → e
 - **`layer_block(h_f32, rows, cols, seq_padded, fmt, aw, mw, as, ms, attn_bf16, blas, stream)`** — fused-блок слоя: та же логика qkv (fp8_qkv) + flash_attention(attn_bf16) + выходной wo + fused MLP; wo_scratch = as.w_bf16; fc_scratch = wo_scratch + k_hidden·k_hidden; proj_scratch = fc_scratch + k_mlp_dim_pad·k_hidden; wo_fp8/wo_bf16, fc_fp8/fc_bf16, proj_fp8/proj_bf16 резолвятся один раз до цикла чанков; y_f32 = ms.gemm_f32; по t0 += 2048: wo-gemm (fp8: quantize_bf16_to_fp8(attn_slice) + fp8_gemm; иначе gemm_bf16); o_xs/o_ws = fp8_o ? (as.x_scale / aw.wo_row_scale) : null; fp8_mlp → bias_residual_layernorm_fp8(y_f32, aw.bo, o_xs, o_ws, mw.ln_w, mw.ln_b, c, h_slice, ms.x_fp8, ms.x_scale) + fc fp8_gemm + bias_act_fp8(y_f32, mw.bfc, ms.x_scale, mw.fc_row_scale, c, 4352, 4304, gelu_tanh, act_fp8, ms.x_scale) + proj fp8_gemm + bias_residual(y_f32, mw.bproj, ms.x_scale, mw.proj_row_scale, c, h_slice); иначе bias_residual_layernorm(y_f32, aw.bo, o_xs, o_ws, mw.ln_w, mw.ln_b, c, h_slice, ms.xb_bf16) + gemm_bf16(xb_bf16, k_hidden, fc_bf16, ...) + bias_act(y_f32, mw.bfc, null, null, c, 4352, 4304, gelu_tanh, ms.act_bf16) + gemm_bf16(act_bf16, 4352, proj_bf16, ...) + bias_residual(y_f32, mw.bproj, null, null, c, h_slice).
 - **`merge_project(h_f32, tiles, tiles_padded, fmt, weights, scratch, out_bf16, blas, stream)`** — CHECK tiles > 0 && tiles_padded % 16 == 0; fp8_in = use_fp8_gemm(proj_in_row_scale, proj_in_inv_row_scale) && x_fp8 && x_scale; fp8_out = аналогично proj_out; по t0 += k_merge_tile_chunk (512): c = min(512, tiles_padded − t0); h_slice = h_f32 + t0·4·k_hidden; layernorm(h_slice, post_ln_w, post_ln_b, 4·c, scratch.in_bf16, false); fp8_in → quantize_bf16_to_fp8(in_bf16, c, k_merged (4608), x_fp8, x_scale); gemm_n_chunked(in_bf16, fp8_in ? x_fp8 : null, proj_in, proj_in_scale, proj_in_row_scale, proj_in_inv_row_scale, fmt, w_bf16, gemm_f32, k_merged, c, k_merged, k_merged, blas, stream); fp8_out → mid_fp8 = (uint8*)mid_bf16; bias_act_fp8(gemm_f32, proj_in_bias, fp8_in ? x_scale : null, fp8_in ? proj_in_row_scale : null, c, k_merged, k_merged, gelu_exact, mid_fp8, x_scale) + gemm_n_chunked(null, mid_fp8, proj_out, ..., k_llm_hidden (2048), c, k_llm_hidden, k_merged); иначе bias_act(gemm_f32, proj_in_bias, ..., gelu_exact, mid_bf16) + gemm_n_chunked(mid_bf16, null, proj_out, ..., nullptr, ...); out_slice = out_bf16 + t0·k_llm_hidden; bias_act(gemm_f32, proj_out_bias, fp8_out ? x_scale : null, fp8_out ? proj_out_row_scale : null, c, k_llm_hidden, k_llm_hidden, Activation::none, out_slice, stream).
 
+## src/models/common/vision/layout.h (265 строк)
+
+Хост-планировка vision-энкодера. `seppia::models::vision_host` + `seppia::models`. Зависит от core/bump.h, weights/io/checkpoint.h, image/image.h, seppia/{engine,gpu_facts}.h.
+
+### Константы
+`k_align_bytes = 256`; `k_blas_ws_bytes = 8 MiB`; `k_weight_group_8bit = 128`; `k_weight_group_mxfp8 = 32`; `k_weight_group_int4 = 32`; `k_weight_group_nvfp4 = 16`.
+
+### constexpr-хелперы
+- **product(a, b)** — throw overflow_error при переполнении size_t.
+- **sum(a, b)** — throw при переполнении.
+- **dimension(value)** — 0 или > INT_MAX → invalid_argument; иначе static_cast<int>.
+- **area(h, w, channels = 1)** — невалидные размеры → invalid_argument; dimension(product(product(h, w), channels)).
+
+### Структуры и функции
+- **TileGrid** — {rows, cols, tiles, sequence_padded, tiles_padded}. **tile_grid(height, width, tile, has_cls)** — валидация area(h, w, 3) + dimension(tile); rows = 1 + (h−1)/tile; cols аналогично; tiles = rows·cols; sequence = tiles·4 + (has_cls ? 1 : 0); sequence_padded = (sequence + 63)/64·64; tiles_padded = (tiles + 15)/16·16.
+- **EncodeGrid** — {merged_h, merged_w, grid_h, grid_w, target_h, target_w, n_patches, merged_tokens, total_tokens}. **encode_grid(spec, height, width, merge, patch)** — gd = spec.dims(h, w); grid_h = area(gd.rows, merge); target_h = area(grid_h, patch); n_patches = grid_h·grid_w; merged_tokens = gd.rows·gd.cols; total_tokens = gd.tokens.
+- **ImageMemory** — {output_bytes, temporary_bytes, scratch_growth_bytes, stage_growth_bytes}. **growth(needed, capacity)** — needed > capacity ? needed − capacity : 0. **take_workspace<Buffer>(cached, growth_bytes)** — growth == 0 → move(cached); иначе needed = sum(cached.bytes(), growth); cached.reset(); Buffer(needed).
+- **embedding_bytes(rows, hidden)** — product(area(rows, hidden), sizeof(uint16_t)).
+- **StagePlan** — {slot_stride_bytes, total_bytes}. **plan_stage(prologue_bytes, layer_stride_bytes, epilogue_bytes)** — slot = max(prologue, layer_stride); return {slot, max(product(2, slot), epilogue)}.
+- **Layout** — {resident_bytes, stage_bytes, optional<QuantFormat> format}; operator== defaulted.
+- **TowerDims** — {hidden, intermediate, patch_in, merge_in, llm_hidden}. **tower_dims(hidden, intermediate, patch, merge, llm_hidden)** — patch_in = area(patch, patch, 3); merge_in = area(merge, merge, hidden).
+- **TowerLayout** — {format = bf16, prologue_off, prologue_bytes, layers_off, layer_stride_bytes, epilogue_off, epilogue_bytes, total_bytes}; **finalize(layers)** — layers_off = prologue_bytes; epilogue_off = sum(layers_off, layers·layer_stride); total = sum(epilogue_off, epilogue_bytes); **stage()** — plan_stage(...); **footprint()** — {total_bytes, stage().total_bytes, format}.
+- **verify_layout(actual, grant)** — grant && actual != *grant → runtime_error("vision: layout changed since admission").
+- **alloc_off(b, bytes)** — off = b.used_bytes(256); b.alloc<byte>(bytes, 256); return off.
+- **matrix_bytes(rows, cols, fmt)** — bf16 → rows·cols·2; int4/nvfp4 → cols % 2 → invalid_argument; rows·(cols/2); иначе rows·cols.
+- **find_first(bundle, names)** — первый найденный TensorInfo по списку имён; иначе nullptr.
+- **has_projection(bundle, names, rows, cols)** — tensor найден && shape.size() == 2; reversed = source_container == gguf; shape[reversed ? 1 : 0] == rows && shape[reversed ? 0 : 1] == cols.
+- **filter_active_prompt_images(images, grid, start_pos, end_pos) → vector<PromptImage>** — валидация area(h, w, 3); n_tokens = grid.tokens(h, w); img попадает, если token_pos + n_tokens > start_pos && token_pos < end_pos.
+- **measure_vision_request(images, encoder) → size_t** — encoder == null → 0; по каждому изображению: outputs += output_bytes; scratch = max(scratch, scratch_growth); stage = max(stage, stage_growth); retained = outputs + scratch + stage; peak = max(peak, retained + temporary_bytes).
+
+## src/models/common/vision/probe.cpp (124 строки)
+
+Реализация probe.h. `seppia::models::vision`. Зависит от weights/io/{checkpoint,gguf}.h, models/common/registry.h, vit_merger_layout.h.
+
+### Константы (анонимный неймспейс)
+- **k_out_hidden_kv_keys** (3) — "clip.vision.projection_dim", "clip.vision.out_hidden_size", "clip.projector.embedding_length".
+- **k_projector_2d_names** (10) — "mm.2.weight", "mm.proj_out.weight", "model.visual.merger.linear_fc2.weight", "visual.merger.linear_fc2.weight", "model.vision_projection.weight", "vision_projection.weight", "vision_language_adapter.w_out.weight", "vision_language_projection.2.weight", "aligner.fc2.weight", "mm.model.mlp.2.weight".
+- **k_projector_1d_names** (3) — "mm.2.bias", "model.visual.merger.linear_fc2.bias", "visual.merger.linear_fc2.bias".
+- **k_vision_tensor_prefixes** (11) — "v.", "mm.", "model.visual.", "visual.", "model.vision_tower.", "vision_tower.", "vision_encoder.", "vision_language_adapter.", "vision_language_projection.", "model.vision_projection", "aligner.".
+- **has_vision_markers(file)** — kv_bool("clip.has_vision_encoder") || kv_i64("clip.vision.block_count") > 0 || любой теней с vision-префиксом.
+
+### Функции
+- **probe_merger(bundle, in) → Layout** — !has_merger(bundle, in.config.hidden) → {}; fmt = in.profile.precision.vision.value_or(has_fp8 ? fp8 : int8); return plan_vision_weights(fmt).footprint().
+- **mmproj_out_hidden_size(file) → int** — по k_out_hidden_kv_keys (kv_i64 > 0 && ≤ INT_MAX); затем k_projector_2d_names (ne.size() == 2 && ne[1] валиден → (int)ne[1]); затем k_projector_1d_names (ne.size() == 1 && ne[0] валиден → (int)ne[0]); иначе 0.
+- **is_compatible_mmproj(file, model_cfg) → bool** — has_vision_markers && out_hidden > 0 && (model_cfg.hidden == 0 || out_hidden == model_cfg.hidden).
+- **find_compatible_mmproj(model_path, model_cfg) → optional<path>** — empty path → nullopt; candidates = probe_sidecar_ggufs(model_path, &is_mmproj_gguf, true); по каждому: try gguf::File(cand) + is_compatible_mmproj → return cand; catch(...) → continue; иначе nullopt.
+
+## src/models/common/vision/probe.h (26 строк)
+
+Интерфейс probe. `seppia::models::vision`. Зависит от seppia/model_config.h, vision/layout.h. Forward-decl `weights::gguf::File`, `models::FootprintProbeInput`.
+
+- **probe_merger(bundle, in) → vision_host::Layout** — footprint vision-весов по bundle + конфиг-профилю.
+- **mmproj_out_hidden_size(file) → int noexcept** — out_hidden из KV/тензоров mmproj.
+- **is_compatible_mmproj(file, model_cfg) → bool noexcept**.
+- **find_compatible_mmproj(model_path, model_cfg) → optional<path>**.
+
+## src/models/common/vision/vit_merger.cpp (425 строк)
+
+Реализация VitMergerEncoder. `seppia::models::vision`. Зависит от vit_merger.h, core/{bump,check,convert,math,os}.h, weights/io/checkpoint.h, cuda/check.h, weights/nvfp4_reorder.h, nn/ctx.h, cuda_runtime.h.
+
+### Анонимный неймспейс
+- `k_log_pfx = "vit_merger weights"`.
+- **validate_config(cfg)** — SEPPIA_CHECK: все поля cfg == константам vk (layers/hidden/heads/head_dim/patch_px/merge_size = k_tile_px/k_patch_px/mlp_dim/llm_hidden/pos_grid) → "vit_merger: unsupported vision geometry".
+- **pack_patch_embed(b, dst)** — k_elems = k_hidden·k_patch_dim (1152·768); out = (uint16*)dst; путь A: найден "v.patch_embd.weight" → read_tensor_f32, CHECK numel == k_elems; если есть "v.patch_embd.weight.1" → out[i] = f32_to_bf16(w0[i] + w1[i]) (сумма двух веток temporal), иначе f32_to_bf16(w0[i]); return. Путь B: require_first({"model.visual.patch_embed.proj.weight", "visual.patch_embed.proj.weight"}); CHECK numel == 2·k_elems; k_hw = 16·16 = 256; по o < k_hidden, c < 3: src0 = ((o·3 + c)·2 + 0)·k_hw; src1 = ((o·3 + c)·2 + 1)·k_hw; dst0 = o·k_patch_dim + c·k_hw; по p < k_hw: out[dst0 + p] = f32_to_bf16(w[src0 + p] + w[src1 + p]) (сложение temporal-половин).
+- **detect_hf_visual_prefix(bundle) → string** — bundle.contains("model.visual.merger.linear_fc2.weight" || "model.visual.patch_embed.proj.weight") → "model.visual." иначе "visual.".
+- **load_vision_weights(path, fmt, allow_resident, stream, cfg, grant) → VitMergerWeights** — validate_config; CHECK has_cap(fmt, QuantCap::vision); Bundle bundle(path); vp = detect_hf_visual_prefix; w.layout = plan_vision_weights(fmt); verify_layout(footprint, grant); inv_freq[i] = 1/pow(rope_theta, 2i/(head_dim/2)) (i < 18); base = storage.alloc_host(total_bytes, "vit_merger: host weights fell back to pageable", zero_init = true); лямбды put_vec(dst, off, names, n, padded) = copy_f32_padded(read_f32(...)); put_mat(dst, names, sr, sc, dr, dc, ow, os, ors, oirs) = pack_matrix(...) с fptr(off, enabled) для scale-полей; prologue: pack_patch_embed(pb + patch_w); patch_b = put_vec({vp + "patch_embed.proj.bias", "v.patch_embd.bias"}, k_h); pos = put_vec({vp + "pos_embed.weight", "v.position_embd.weight"}, 48·48·k_h); memcpy inv_freq; load_layer(i): sp = vp + "blocks." + i + "."; gp = "v.blk." + i + "."; ln1_w/b, ln2_w/b ({norm1.weight|ln1.weight} и т.д.); wqkv = put_mat({sp + "attn.qkv.weight", gp + "attn_qkv.weight"}, 3·k_h, k_h → 3·k_h, k_h); bqkv (3·k_h); wo = put_mat({attn.proj.weight|attn_out.weight}, k_h, k_h); bo; fc = put_mat({mlp.linear_fc1.weight|ffn_up.weight}, k_mlp_dim, k_h → k_mlp_dim_pad, k_h); bfc (k_mlp_dim → padded k_mlp_dim_pad); proj = put_mat({mlp.linear_fc2.weight|ffn_down.weight}, k_h, k_mlp_dim → k_h, k_mlp_dim_pad); bproj; load_epilogue(): post_ln_w/b ({merger.norm.weight|v.post_ln.weight}); proj_in = put_mat({merger.linear_fc1.weight|mm.0.weight}, 4608, 4608); proj_in_bias; proj_out = put_mat({merger.linear_fc2.weight|mm.2.weight}, 2048, 4608); proj_out_bias; run_parallel_load(27, load_layer, load_epilogue); allow_resident → promote_resident(stream).
+
+### VitMergerEncoder
+- **ctor(path, facts, paths, fmt, stream, allow_resident, cfg, grant)** — инициализирует stream_/facts_/paths_; weights_ = load_vision_weights(path, fmt.value_or(facts.has_fp8 ? fp8 : int8), ...).
+- **emit_encode_pass(c, rgb_src, height_px, width_px, out_dev, streamer) → size_t** — (rows, cols, n_tiles, sp, tiles_padded) = tile_grid(h, w, 32, false); ck = min(sp, 2048); merge_ck = min(tiles_padded, 512); has_scales/has_row_scales/has_inv_row_scales по fmt; use_fp8 = has_row_scales && facts.has_fp8; need_w_scratch = fmt != bf16 && !(fmt == fp8 && has_fp8); resident = is_resident(); stage_plan = layout.stage(); stage_bytes = resident ? 0 : total; rgb_bytes = h·w·3. Аллокации: inv_freq_buf = resident ? {} : alloc<float>(1, 18); inv_freq_ptr = resident ? resident_base + prologue_off + inv_freq : inv_freq_buf.data; h = alloc<float>(sp, k_hidden); stage_ws = resident ? {} : alloc_ws(stage_bytes); blas_ws = alloc_ws(8 MiB); gemm_elems = max(ck·4352, sp·1152, merge_ck·4608); gemm_f32 = alloc<float>(1, gemm_elems); w_bf16 = need_w_scratch ? alloc<uint16_t>(4608, 4608) : {}. StageBuffer{resident ? null : stage_ws.data, slot_stride, bytes}. BlasScratch{blas_ws, gemm_path = paths.prefill_gemm, sms, has_fp8}. Scope prologue: pixels = alloc<uint8_t>(h, w·3); patches_bf16 = alloc<uint16_t>(sp, 768); !is_measuring → cudaMemcpyAsync H2D rgb_bytes; streamer->begin_prologue_and_layer0(...); !resident → D2D memcpy inv_freq из prologue; patchify(pixels, h, w, rows, cols, patches_bf16, sp); gemm_bf16(patches_bf16, 768, patch_w, 768, gemm_f32, 1152, true, sp, 1152, 768); embed_assemble(gemm_f32, patch_b, pos, rows, cols, h, sp). Scope layers: xb_bf16 = alloc(ck, 1152); x_fp8 = use_fp8 ? alloc(ck, 4352) : {}; x_scale = use_fp8 ? alloc(ck, 1) : {}; qkv = alloc(3·16·sp, 80); attn_bf16 = alloc(sp, 1152); act_bf16 = alloc(ck, 4352); !is_measuring → q/k/v указатели внутри qkv; по i < 27: layer_lease = streamer->acquire_layer(...); AttentionWeights/AttentionScratch/MlpWeights/MlpScratch из lb + offset'ов; vk::layer_block(h, rows, cols, sp, fmt, aw, mw, as, ms, attn_bf16, blas, stream). Scope epilogue: in_bf16/mid_bf16 = alloc(merge_ck, 4608); x_fp8/x_scale (merge_ck, 4608/1); !is_measuring → acquire_epilogue(...); MergeWeights/MergeScratch; vk::merge_project(h, n_tiles, tiles_padded, fmt, mgw, mgs, out_dev, blas, stream). return embedding_bytes(tiles_padded, 2048).
+- **measure_image(h, w) → ImageMemory** — Ctx::measure(); emit_encode_pass(measure, nullptr, h, w, nullptr, nullptr); resident → {output, 0, growth(total, work_.bytes())}; иначе {output, total}.
+- **encode(rgb, h, w, q8_ws) → DeviceBuffer** — CHECK rgb != null && h > 0 && w > 0; t0 = steady_clock; memory = measure_image(h, w); rgb_bytes = h·w·3; rgb_stage_.bytes() < rgb_bytes → cuda::try_pin(rgb_bytes); если pinned stage ≥ rgb_bytes → memcpy в stage, rgb_src = stage.data; out = DeviceBuffer(output_bytes); work = resident ? take_workspace(work_, scratch_growth) : DeviceBuffer(temporary_bytes); c = Ctx::over(work.data, work.bytes, stream_, {}, q8_ws); emit_encode_pass(c, rgb_src, h, w, out.data, &streamer_); cuda::sync_setup(stream_); resident → work_ = move(work); last_encode_ms_ = duration ms.
+- **release_scratch() noexcept** — нет work_/rgb_stage_ → return; stream_ != null → cuda::drain_teardown(stream_); work_.reset(); rgb_stage_.reset().
+
+## src/models/common/vision/vit_merger.h (85 строк)
+
+Публичный интерфейс ViT-merger энкодера. `seppia::models::vision`. Зависит от cuda/buffer.h, vit_merger_layout.h, vision.h, seppia/{gpu_facts,types}.h, weights/tile_layout.h. Forward-decl `seppia::nn::Ctx`.
+
+### Структуры
+- **`VitMergerConfig`** — {int layers = k_layers (27); int hidden = 1152; int heads = 16; int head_dim = 72; int patch_px = 16; int merge_size = k_tile_px/k_patch_px (2); int mlp_dim = 4304; int llm_hidden = 2048; int pos_grid = 48; float rope_theta = 10000.0f}. **standard_27l()** — constexpr, return {}. **operator==** — defaulted. static_assert trivially_copyable, !polymorphic.
+- **`VitMergerWeights`** — {VitMergerConfig config; vision_host::WeightStorage storage; array<float, k_rope_freqs (18)> inv_freq; VitMergerLayout layout}. **is_resident()** — storage.is_resident().
+
+### Класс `VitMergerEncoder`
+- ctor(**path, facts, paths, fmt (optional QuantFormat), stream, allow_resident = false, cfg = standard_27l(), grant = nullopt Layout**).
+- **encode(rgb, height_px, width_px, q8_ws = {}) → cuda::DeviceBuffer** — полный энкод одного изображения.
+- **measure_image(height_px, width_px) → vision_host::ImageMemory**.
+- **release_scratch() noexcept**.
+- **format()** — weights_.layout.format; **config()**; **is_resident()**; **host_bytes()** — resident ? 0 : layout.total_bytes; **last_encode_ms()**.
+- Приватно: **emit_encode_pass(c, rgb_src, height_px, width_px, out_dev, streamer) → size_t**.
+- Поля: stream_, facts_, paths_, weights_ (VitMergerWeights), streamer_ (vision_host::LayerStreamer), work_ (DeviceBuffer), rgb_stage_ (PinnedHost), last_encode_ms_ = 0.0.
+
+## src/models/common/vision/vit_merger_layout.h (162 строки)
+
+Планировка Offsets vision-весов под VisionPrologue/VisionLayer/VisionEpilogue. `seppia::models::vision`. Зависит от vision/layout.h, vision/kernels.h.
+
+### Структуры offsets (все size_t, default 0)
+- **VisionPrologueOffsets** — {patch_w, patch_b, pos, inv_freq}.
+- **VisionLayerOffsets** — {ln1_w, ln1_b, ln2_w, ln2_b, bqkv, bo, bfc, bproj, wqkv, wqkv_scale, wqkv_row_scale, wqkv_inv_row_scale, wo, wo_scale, wo_row_scale, wo_inv_row_scale, fc, fc_scale, fc_row_scale, fc_inv_row_scale, proj, proj_scale, proj_row_scale, proj_inv_row_scale}.
+- **VisionEpilogueOffsets** — {post_ln_w, post_ln_b, proj_in, proj_in_scale, proj_in_row_scale, proj_in_inv_row_scale, proj_in_bias, proj_out, proj_out_scale, proj_out_row_scale, proj_out_inv_row_scale, proj_out_bias}.
+- **VitMergerLayout** : vision_host::TowerLayout — {VisionPrologueOffsets prologue; VisionLayerOffsets layer; VisionEpilogueOffsets epilogue}.
+
+### constexpr-хелперы
+- **fmt_has_group_scales(fmt)** — int8 || int4 || mxfp8 || nvfp4.
+- **fmt_has_row_scales(fmt)** — fp8 || mxfp8 || nvfp4 || int4.
+- **fmt_has_inv_row_scales(fmt)** — mxfp8 || nvfp4 || int4.
+- **group_scale_bytes(rows, cols, fmt)** — int8: rows·(cols/128)·sizeof(float); int4: rows·(cols/32)·4; mxfp8: rows·(cols/32) (1 байт); nvfp4: rows·(cols/16) (1 байт); иначе 0.
+
+### inline-функции
+- **plan_vision_weights(format) → VitMergerLayout** — Bump-планирование: prologue (patch_w = k_h·768·2; patch_b = k_h·4; pos = 48·48·k_h·4; inv_freq = 18·4) → prologue_bytes; layer (ln1_w/b, ln2_w/b = k_h·4 каждый; bqkv = 3·k_h·4; bo = k_h·4; bfc = k_mlp_dim_pad·4; bproj = k_h·4; wqkv (3·k_h, k_h); wo (k_h, k_h); fc (k_mlp_dim_pad, k_h); proj (k_h, k_mlp_dim_pad) через план-лямбду plan_mat_fields: mw = matrix_bytes, ms = group_scale_bytes если has_scales, mrs = rows·4 если has_row_scales, mirs = rows·4 если has_inv_row_scales) → layer_stride_bytes; epilogue (post_ln_w/b = k_h·4; proj_in (4608, 4608); proj_in_bias = 4608·4; proj_out (2048, 4608); proj_out_bias = 2048·4) → epilogue_bytes; w.finalize(k_layers).
+- **has_merger(bundle, hidden)** — hidden == 2048 && find_first(bundle, {"model.visual.patch_embed.proj.weight", "visual.patch_embed.proj.weight", "v.patch_embd.weight"}) && has_projection(bundle, {"model.visual.merger.linear_fc2.weight", "visual.merger.linear_fc2.weight", "mm.2.weight"}, hidden, 4608).
+
