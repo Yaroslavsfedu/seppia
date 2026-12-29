@@ -548,8 +548,8 @@
 - [x] src/models/nemochonk/internal.h
 - [x] src/models/nemochonk/kernels/gdp.cu
 - [x] src/models/nemochonk/kernels/gdp_wy.cu
-- [ ] src/models/nemochonk/kernels.h
-- [ ] src/models/nemochonk/kernels/vision.cu
+- [x] src/models/nemochonk/kernels.h
+- [x] src/models/nemochonk/kernels/vision.cu
 - [ ] src/models/nemochonk/kernels/wide_residual.cu
 - [ ] src/models/nemochonk/load.cpp
 - [ ] src/models/nemochonk/load.h
