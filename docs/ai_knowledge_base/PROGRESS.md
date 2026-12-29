@@ -505,7 +505,7 @@
 - [x] src/models/inkling2/kernels/draft/ops_dyn.cuh
 - [x] src/models/inkling2/kernels/draft/rng.cuh
 - [x] src/models/inkling2/kernels.h
-- [ ] src/models/inkling2/kernels/ops.cuh
+- [x] src/models/inkling2/kernels/ops.cuh
 - [ ] src/models/inkling2/kernels/vision/vision.cu
 - [x] src/models/inkling2/kernels/vision/vision.h
 - [ ] src/models/inkling2/load.cpp
