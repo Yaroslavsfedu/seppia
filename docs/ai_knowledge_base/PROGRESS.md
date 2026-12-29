@@ -492,7 +492,7 @@
 - [x] src/models/inkling2/dspark/forward.cpp
 - [ ] src/models/inkling2/dspark.h
 - [x] src/models/inkling2/dspark/load.cpp
-- [ ] src/models/inkling2/forward.cpp
+- [x] src/models/inkling2/forward.cpp
 - [x] src/models/inkling2/inkling2.cpp
 - [x] src/models/inkling2/inkling2.h
 - [x] src/models/inkling2/internal.h
@@ -509,7 +509,7 @@
 - [ ] src/models/inkling2/kernels/vision/vision.cu
 - [ ] src/models/inkling2/kernels/vision/vision.h
 - [ ] src/models/inkling2/load.cpp
-- [ ] src/models/inkling2/load_host.cpp
+- [x] src/models/inkling2/load_host.cpp
 - [x] src/models/inkling2/load_host.h
 - [x] src/models/inkling2/names.cpp
 - [x] src/models/inkling2/names.h
@@ -519,7 +519,7 @@
 - [x] src/models/inkling2/prompt.h
 - [ ] src/models/inkling2/spec.cpp
 - [ ] src/models/inkling2/state.cpp
-- [ ] src/models/inkling2/vision.cpp
+- [x] src/models/inkling2/vision.cpp
 - [x] src/models/inkling2/vision.h
 - [x] src/models/inkling2/vision_layout.h
 - [ ] src/models/muse_glimmer/arch.h
