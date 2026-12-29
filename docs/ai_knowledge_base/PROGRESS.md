@@ -632,8 +632,8 @@
 - [x] src/nn/mla.h
 - [x] src/nn/mlp.cpp
 - [x] src/nn/mlp.h
-- [ ] src/nn/moe.cpp
-- [ ] src/nn/moe.h
+- [x] src/nn/moe.cpp
+- [x] src/nn/moe.h
 - [ ] src/nn/norm.cpp
 - [ ] src/nn/norm.h
 - [x] src/nn/tensor.h

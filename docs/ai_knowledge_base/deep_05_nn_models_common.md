@@ -305,3 +305,51 @@ MLP-примитив. `seppia::nn`. Зависит от nn/{ctx,dispatch,linear,
   - fc2: write_y → fc2.forward(act_in, slice); add_h → fc2.add_to.
 - **Методы**: forward(c, x, y) → run_mlp(write_y); forward(c, norm, x, y); add_to(c, x, h) → run_mlp(add_h); add_to(c, norm, h) → run_mlp(add_h) с x = h (in-place residual).
 
+## src/nn/moe.h (102 строки)
+
+MoE-примитив. `seppia::nn`. Зависит от kernels/{blas, moe/cache, moe/moe}, nn/{ctx,dispatch,tensor}.h, seppia/{gpu_facts,model_config,weights}.h.
+
+- **`moe_shape(cfg, has_softcap)`** — kernels::moe::Shape{hidden, inter = inter_size, experts, top_k, softcap_act, swiglu_limit}.
+- **`can_split_moe_fill(rows, cache, experts, caps)`** — cache.active() && kernels::moe::can_split_moe_fill(...) && planes[0].dst == experts.w13 && planes[1].dst == experts.w2.
+- **`MoE`** (trivially copyable) — {weights::Expert experts; const Bf16* router_w; const float* router_bias; facts; paths; Shape shape; blas_workspace_bytes; const ExpertLora* lora; RouterScore router_score = sigmoid; float routed_scaling_factor = 1.0f; const float* router_bias_alt}; workspace_bytes(max_m, max_prefill_tokens); decode(c, x, idx, wts, conv_w, conv_state, out_f32, conv_hist_f32, tree_mask, ws, down_ready, lora_idx); decode_chunked(...); can_prefill_routed(tokens, cache, prefill_miss_stage); prefill_routed(c, x, router_logits, down_out, wts_out, ws, cache, score, alt_bias_mask, prefill_miss_stage, top_idx_out); prefill(c, x, router_logits, out, …) + operator()-перегрузка (alloc + prefill).
+
+## src/nn/moe.cpp (896 строк) — часть 1: prefill-инфраструктура
+
+`k_prefill_stage_slots = 32`.
+
+- **`StageBinding`** — {weights::Expert experts; cache::StagePlanes planes}.
+- **`find_plane(t, dst_ptr)`** — поиск Plane по dst.
+- **`run_router_proj(c, x, router_w, experts, hidden, logits, blas_ws_bytes, f, p)`** — Dense{data = router_w, rows = experts, cols = hidden, bf16}; supports_gemv → dense::gemv; иначе bf16_gemm.
+- **`bind_stage(c, cached, t, is_gate_up, stage_slots)`** — stage-копия весов в scratch: stage_ptr для w13/w13_scale/w13_svh (+ w2_scale при exl3) / w2/w2_scale/w2_svh + factor-указатели; planes в StagePlanes.
+- **`MissContext`** — {cache; prefill_stage; miss_work; miss_experts; miss_exp_n; max_tiles; max_misses; active}.
+- **`is_block_scaled_moe_fmt(fmt)`** — has_cap(block_scaled).
+- **`dispatch_stage_with_misses(c, experts, is_gate_up, work, miss, policy, shape, launch_fn)`** — reserve_stage = miss && miss->cache && !prefill_stage; stage_slots = min(32, measuring ? experts : max(1, max_misses)); bind_stage; tile_ws (max_tiles·TileArgs + 2·i32); measuring → return; launch_fn(experts, work); miss: prefill_stage → launch_fn(staged_experts, miss_work); иначе батчи по stage_slots: cache::stage_batch + launch_fn(stage.experts, batch_work).
+- **`run_prefill_stage(c, experts, fmt, layout, is_gate_up, in_bf16, q_rows, q_cols, tokens, work, miss, out_bf16, policy, shape, force_bf16, delta_gu)`** — force_bf16 ||= delta_gu; has_non_nvfp4_factor = fmt != nvfp4 && factor != null; kind = pick_moe_path(...); mma_min_tokens = (nvfp4 || mxfp4) ? k_w4a4_min_tokens : k_max_decode_m + 1; не measuring: block_scaled && tokens ≥ min → perf moe_mma.hit (120a-пути true; иначе false с причиной); kind == bf16 && fmt != bf16 && !force → perf note "moe_prefill_bf16_fallback". Ветви по kind: **nvfp4** (quantize_nvfp4 → wgemm_gate_up/down_nvfp4); **mxfp4_120a** (quantize_mxfp4 → wgemm_*_mxfp4); **mxfp8_120a** (quantize_mxfp8 → wgemm_*_mxfp8_120a); **fp8** (quantize_fp8 → wgemm_*_fp8); **q8** (quantize_q8 → wgemm_*_q8); **int8** (quantize_int8 → wgemm_*_int8); **bf16** (wgemm_gate_up(ex, in, …, delta_gu) / wgemm_down). Все через dispatch_stage_with_misses.
+
+## src/nn/moe.cpp — часть 2: run_prefill_routed_impl и методы MoE
+
+- **`run_prefill_routed_impl(self, c, x, router_logits, down_out, wts_out, combine_out, ws, cache, score, alt_bias_mask, prefill_miss_stage, top_idx_out)`**:
+  - facts/paths; tokens; use_stage = prefill_miss_stage != null; use_cache = !use_stage && cache active; reserve_cache = !use_stage && cache && (measuring ? is_backed : active); has_lora_up/down.
+  - idx_ptr = top_idx_out ?: локальный buf (tokens × top_k).
+  - route_ws: scratch null → route_scratch_bytes(tokens, shape).
+  - logits null && router_w → logits_buf + run_router_proj.
+  - use_exl3_v2 = !use_stage && !has_lora_up && exl3_prefill_v2_supported; use_mxfp4_w4a8 = tokens > k_max_batch_decode_m && !use_exl3_v2 && !lora && w13/w2_factor null && w13/w2_format == mxfp4 && wgemm_mxfp4_w4a8_supported(gate_up) && supported(nongated down).
+  - !measuring: work = bind_route_work(route_ws, tokens, shape); use_mxfp4_w4a8 && tokens > 512 → work.tile_rows = 96; active_score = score.value_or(router_score); kernels::moe::topk(logits, router_bias, tokens, idx, wts_out, counts, stream, shape, score, routed_scaling_factor, router_bias_alt, alt_bias_mask); route(idx, tokens, work).
+  - act (tokens·top_k × inter) если !use_mxfp4_w4a8.
+  - **use_exl3_v2 && !reserve_cache**: shared_suh → exl3_prefill_rot_x; exl3_wgemm_gate_up_v2 + exl3_wgemm_down_v2.
+  - **иначе**: reserve_split = use_stage || (cache && is_backed); hit_work/miss_work/wave_work; MissContext; reserve_split → max_tiles = tiles_capacity; one_bytes = align_up(max_tiles·TileArgs + 4, 256); hit_ws/miss_ws (+ wave_ws при use_stage); use_stage: stage_active = slot_table_dev && miss_slot_map_dev → split_tiles_by_slot_map; иначе cache: exp_ws (experts + 1)·4; miss_experts/miss_exp_n; max_misses = min(unique_max, max(0, experts − min_occupied)); split_tiles.
+  - multi_wave_stage = use_stage && active && wave_count > 1 && wave_slots > 0.
+  - **use_exl3_v2 (с reserve)**: exl3_prefill_rot_x (shared_suh) → dispatch_stage_with_misses gate_up (exl3_wgemm_gate_up_v2) → dispatch down (exl3_wgemm_down_v2).
+  - **use_mxfp4_w4a8**: x_codes/x_scales (mxfp8-квант x); act_codes/act_scales; quantize_mxfp8 + perf moe_mma.hit(true); run_w4a8_pair = wgemm_gate_up_mxfp4_w4a8_quant + wgemm_down_mxfp4_w4a8; multi_wave: hit-пара + по волнам (prepare_wave/filter_miss_tiles_wave/пара/finish_wave); иначе dispatch gate_up/down + finish_wave(0).
+  - **multi_wave_stage (обычный)**: lora_gate_up_prefill (has_lora_up → delta_gu); run_pair = run_prefill_stage(gate_up) + run_prefill_stage(down); hit-пара + волны.
+  - **иначе**: delta_gu (lora); run_prefill_stage(hit_work, gate_up, …, has_lora_up, dgu) + run_prefill_stage(down) + finish_wave(0).
+  - combine_out не пуст → kernels::moe::combine(down_u16, wts_out, tokens, out_u16, stream, shape); has_lora_down → slot_to_pos/z_down/z_sum + lora_down_prefill.
+
+### Методы MoE
+- **`workspace_bytes(max_m, max_prefill_tokens)`** — moe::workspace_bytes(moe_launch_config, …); nvfp4-форматы → max(scratch, nvfp4_bf16tc_scratch_bytes(nv_m, shape)), nv_m = max(max_m, min(max_prefill_tokens, k_nvfp4_max_decode_m)).
+- **`decode(c, x, idx, wts, conv_w, conv_state, out_f32, conv_hist_f32, tree_mask, ws, down_ready, lora_idx)`** — проверка gate_up-layout ↔ act; x.rows ≤ 0 → return; max_decode_rows = max(k_max_decode_m, decode_chunk_limit(experts, shape, {conv, tree_mask, lora_up, lora_down})); shape mismatch → invalid_argument; wide_nvfp4 = !conv && !tree_mask && !lora_down && supports_nvfp4_bf16tc_decode; use_exl3_v2 = … exl3_supports_v2; use_exl3_v2 → exl3_v2_scratch_bytes + exl3_up_down_slots + exl3_reduce_slots_f32 (down_ready wait); fused_s8tc = !lora_down && supports_fused_s8tc_decode; act (если не fused_s8tc); delta_gu/z_up (lora_up); z_down/z_sum (lora_down); wb = workspace_bytes(pol, x.rows, 0, shape) (+ nvfp4_down_slots_scratch при wide_nvfp4); bind_scratch; lora_gate_up_decode; fused_s8tc → up_down_s8tc(...) return; иначе moe::up → (down_ready wait) → lora_down: down_tree/down + lora_down_decode; tree_mask → down_tree; иначе down.
+- **`decode_chunked(...)`** — step = decode_chunk_limit; x.rows ≤ step → decode; иначе по чанкам (idx/wts/lora_idx со смещением pair_off = r0·top_k; out со смещением r0·hidden).
+- **`can_prefill_routed(tokens, cache, prefill_miss_stage)`** — tokens ≤ 0 → false; has_lora_down → false; use_nvfp4_bf16tc = !use_cache && !lora_up && tokens ≤ k_nvfp4_max_decode_m && supports_nvfp4_bf16tc_decode; return !use_nvfp4_bf16tc.
+- **`prefill_routed(...)`** — shape-проверки (invalid_argument); gate_up↔act; x.empty → return; !measuring && logits null && router_w null → invalid_argument; run_prefill_routed_impl(combine_out = {}).
+- **`prefill(...)`** — shape-проверки; use_cache; nvfp4_bf16tc_eligible = !lora_up && !lora_down && top_idx_out null && tokens ≤ k_nvfp4_max_decode_m && supports; use_nvfp4_bf16tc = !use_cache && eligible; eligible → путь: idx/wts/act/out_f32/counts alloc; logits (router_proj); wb.scratch = nvfp4_down_slots_scratch_bytes; bind_scratch success → topk + up_nvfp4_bf16tc + down_nvfp4_bf16tc + f32_to_bf16(out) + perf moe_mma.hit(true) + return; иначе общий путь: wts + down_buf (tokens·top_k × hidden) + run_prefill_routed_impl(combine_out = out).
+
