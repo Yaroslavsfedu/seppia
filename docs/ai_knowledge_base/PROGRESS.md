@@ -692,8 +692,8 @@
 - [x] src/text/tokenizer.h
 - [x] src/text/tool_args.cpp
 - [x] src/text/tool_args.h
-- [ ] src/text/unicode.cpp
-- [ ] src/text/unicode.h
+- [x] src/text/unicode.cpp
+- [x] src/text/unicode.h
 - [x] src/tier/budget.h
 - [x] src/tier/chunked_slab.cpp
 - [x] src/tier/chunked_slab.h

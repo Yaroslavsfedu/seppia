@@ -5469,3 +5469,49 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
   - collapsed.empty() || collapsed == name → string(name). is_ambiguous = any_of(tools): is_namespace && ns.size() ≥ collapsed.size() && name.size() > ns.size() && name.starts_with(ns) && name[ns.size()] == '.'. return is_ambiguous ? string(name) : collapsed.
 - **string coerce_tool_args(tools, function, param, raw, force_non_string)** — pk = force_non_string ? ParamKind{} : classify_tool_param(tools, function, param). pk.is_string → pk.is_nullable → lit = trim_ascii(raw); lit == \"null\" || \"None\" → return \"null\". return py::json_dumps(Json(string(raw))).
   - lit = trim_ascii(raw). \"True\" → \"true\". \"False\" → \"false\". \"None\" → \"null\". try: value = py::json_loads(raw, true); !is_number_float() || isfinite(get<double>) → return py::json_dumps(value, true). catch JsonDecodeError → пусто. return py::json_dumps(Json(string(raw))).
+
+## src/text/unicode.h (40 строк)
+
+`#pragma once`. Неймспейс seppia::text::unicode. UTF-8 утилиты.
+
+### struct CodepointSpan — {int32 value = 0; size_t offset = 0; size_t length = 0}.
+
+### Объявления
+- CodepointSpan utf8_codepoint_at(text, offset, context).
+- vector<CodepointSpan> utf8_codepoints(text, context).
+- string codepoint_to_utf8(int32 codepoint).
+- void append_utf8(string& out, int32 codepoint).
+- string utf8_lossy(bytes).
+- bool is_valid_utf8(bytes) noexcept.
+- size_t utf8_length(text) noexcept; size_t utf8_offset(text, index) noexcept.
+- bool is_decimal(int32) noexcept; bool is_regex_space(int32) noexcept; bool is_py_space(int32) noexcept; bool is_py_printable(int32) noexcept; int decimal_value(int32) noexcept.
+- string_view py_strip(text); string_view py_lstrip(text) noexcept; string_view py_rstrip(text); string py_lower(text); string normalize_nfc(raw_utf8); string normalize_ngram_key(raw_utf8).
+
+## src/text/unicode.cpp (341 строка)
+
+Реализация UTF-8 утилит через utf8proc. Неймспейс seppia::text::unicode.
+
+### Анонимный неймспейс
+- k_replacement = \"\\xEF\\xBF\\xBD\" (U+FFFD).
+- **bool decode_utf8_step(s, n, i, next_out)** — b = s[i]. b < 0x80 → next_out = i + 1; true. width = 0; lo = 0x80; hi = 0xBF. b ∈ [0xC2, 0xDF] → width = 2. b == 0xE0 → width = 3; lo = 0xA0. b ∈ [0xE1, 0xEC] || 0xEE || 0xEF → width = 3. b == 0xED → width = 3; hi = 0x9F. b == 0xF0 → width = 4; lo = 0x90. b ∈ [0xF1, 0xF3] → width = 4. b == 0xF4 → width = 4; hi = 0x8F. width == 0 → next_out = i + 1; false. j = i + 1; по k ∈ [1, width): lower = k == 1 ? lo : 0x80; upper = k == 1 ? hi : 0xBF; j ≥ n || s[j] < lower || s[j] > upper → next_out = j; false. next_out = j; true.
+
+### Функции
+- **utf8_codepoint_at(text, offset, context)** — offset ≥ size → out_of_range(\"UTF-8 codepoint offset exceeds \" + context). length = utf8proc_iterate(text.data() + offset, size − offset, &codepoint). length < 0 → invalid_argument(\"invalid UTF-8 in \" + context + \": \" + utf8proc_errmsg(length)). length == 0 → invalid_argument(\"truncated UTF-8 sequence in \" + context). return CodepointSpan{codepoint, offset, length}.
+- **utf8_codepoints(text, context)** — reserve(text.size()); по offset: cp = utf8_codepoint_at; push_back; offset += length.
+- **append_utf8(out, cp)** — u = uint32(cp). u < 0x80 → 1 байт. u < 0x800 → 0xC0 | (u >> 6), 0x80 | (u & 0x3F). u < 0x10000 → 3 байта (0xE0 | u >> 12 и т.д.). u < 0x110000 → 4 байта. Иначе invalid_argument(\"invalid Unicode codepoint\").
+- **codepoint_to_utf8(codepoint)** — out; append_utf8; return out.
+- **is_valid_utf8(bytes)** — цикл decode_utf8_step; false → false. true.
+- **utf8_lossy(bytes)** — reserve(size). По i: decode_utf8_step → true → append bytes[i..next); false → += k_replacement. i = next. return out.
+- **utf8_length(text)** — count += (uch & 0xC0) != 0x80.
+- **utf8_offset(text, index)** — seen = 0; по i: (text[i] & 0xC0) != 0x80 → seen == index → return i; ++seen. return text.size().
+- **is_decimal(cp)** — utf8proc_category(cp) == ND.
+- **is_regex_space(cp)** — [0x09, 0x0D] || 0x20 || 0x85 → true. cp < 0x80 → false. Category ZS/ZL/ZP → true. Иначе false.
+- **is_py_space(cp)** — [0x1C, 0x1F] || is_regex_space(cp).
+- **is_py_printable(cp)** — cp == ' ' → true. Category CC/CF/CS/CO/CN/ZL/ZP/ZS → false. Иначе true.
+- **decimal_value(cp)** — '0'–'9' → cp − '0'. !is_decimal → −1. start = cp; while start > 0 && is_decimal(start − 1) → --start. return (cp − start) % 10.
+- **py_lstrip(text)** — begin = 0; while begin < size: byte < 0x80 → !is_py_space(byte) → break; ++begin; continue. Иначе utf8proc_iterate; len ≤ 0 || !is_py_space(cp) → break; begin += len. return text.substr(begin).
+- **py_strip(text)** — text = py_rstrip(text). begin = 0; while begin < size: cp = utf8_codepoint_at(text, begin, \"string\"); !is_py_space(cp.value) → break; begin += cp.length. return text.substr(begin).
+- **py_rstrip(text)** — end = size; while end > 0: begin = end − 1; while begin > 0 && (text[begin] & 0xC0) == 0x80 → --begin. cp = utf8_codepoint_at(text, begin, \"string\"); !is_py_space(cp.value) → break; end = begin. return text.substr(0, end).
+- **py_lower(text)** — out.reserve(size). По offset: cp = utf8_codepoint_at(text, offset, \"string\"); offset += cp.length. cp.value == 0x130 → out += \"i\\xCC\\x87\"; continue. Иначе append_utf8(out, utf8proc_tolower(cp.value)). return out.
+- **normalize_nfc(raw_utf8)** — пусто → \"\". ascii = все байты < 0x80. ascii || !is_valid_utf8 → string(raw_utf8). len = utf8proc_map(raw_utf8.data(), size, &raw, STABLE | COMPOSE). guard = unique_ptr(raw, free). len < 0 || raw == null → string(raw_utf8). return string(raw, len).
+- **normalize_ngram_key(raw_utf8)** — пусто → \"\". !is_valid_utf8 || find(k_replacement) != npos → string(raw_utf8). map_utf8 лямбда(src, opts) → utf8proc_map + guard; len < 0 || null → string(src); иначе string. nfkc = map_utf8(raw_utf8, STABLE | COMPAT | COMPOSE). nfd = map_utf8(nfkc, STABLE | DECOMPOSE). stripped_lower: по cp ∈ nfd: cat = utf8proc_category(cp.value); MN/MC/ME → skip; append_utf8(stripped_lower, utf8proc_tolower(cp.value)). collapsed: по ch ∈ stripped_lower: ' '/'\\t'/'\\r'/'\\n' → !in_ws → push ' '; in_ws = true. Иначе push ch; in_ws = false. k_sentinel = \"\\xEE\\x80\\x80\". collapsed == \" \" → collapsed = k_sentinel. trimmed = py_strip(collapsed). trimmed == k_sentinel → return \" \". return string(trimmed).
