@@ -354,7 +354,7 @@
 - [x] src/mem/vmm_layout.h
 - [x] src/models/common/adapter_stage.h
 - [x] src/models/common/batch.h
-- [ ] src/models/common/dflash2/config.cpp
+- [x] src/models/common/dflash2/config.cpp
 - [ ] src/models/common/dflash2_config.h
 - [ ] src/models/common/dflash2/forward.cpp
 - [ ] src/models/common/dflash2/graph.cpp

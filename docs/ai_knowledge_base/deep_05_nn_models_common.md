@@ -399,3 +399,43 @@ SlotInput/SlotError/SlotSampling из kernels; wants_logprobs(SlotSampling) = wa
 - **`BatchResult`** — {span<const int32> sampled_tokens; span<const int32> slot_accepted_tokens; span<const SlotError> slot_errors; span<const SlotTreeCommit> slot_tree_commits; span<const TokenLogprob> logprobs; const uint16* verified_taps_bf16_dev; int tap_row_stride_elems; const float* logits_dev; int64 logits_row_stride_elems; bool was_graph_capture}.
 - `k_penalty_chunk_tokens = 1024`; `k_penalty_align_bytes = 256`.
 
+## src/models/common/dflash2/config.cpp (976 строк)
+
+Парсинг/валидация/планирование DFlash2 draft-конфига. `seppia::dflash2`. Зависит от dflash2_config.h, weights/io/{checkpoint,gguf}, weights/{nvfp4_reorder,layout}, core/{check,convert,math,os,json}.
+
+### Внутренние хелперы
+- **`ring_row_bytes(cfg)`** — CHECK kv width; 2·kv_dim()·sizeof(uint16).
+- **`with_checkpoint(base, ring_bytes)`** — CHECK overflow; base + 2·ring_bytes.
+- **`is_dflash2_arch_name(arch)`** — ends_with "DFlash2DraftModel" || "DFlash2BeamDraftModel".
+- **`extract_dflash2_arch_prefix(arch)`** — суффиксы {DFlash2BeamDraftModel, DFlash2DraftModel} → ascii_lower префикса.
+- **`is_dflash_sidecar_gguf(lower_filename)`** — starts_with "dflash" && ends_with ".gguf".
+- **`json_opt<T>(obj, key, fallback)`**.
+
+### Методы Config
+- **`effective_ring_slots_for(layer, max_ctx_tokens, full_ring_cap)`** — base = max(max_ctx_tokens, block_size); sliding-слой с sliding_window > 0 → sliding_window; full_ring_cap > 0 → max(block_size, min(base, cap)); иначе base.
+- **`effective_ring_slots(max_ctx_tokens, full_ring_cap)`** — max по слоям (≥ block_size).
+- **`full_attention_ring_bytes_per_token()`** — Σ with_checkpoint(0, row) по full-слоям.
+- **`total_kv_ring_bytes(max_ctx_tokens, full_ring_cap, slots, offsets)`** — по слоям: count = effective_ring_slots_for; layer_bytes = count·row; slots[idx] = count; offsets[idx] = {total, total + layer_bytes/2}; total += layer_bytes.
+- **`validate()`** — скрытые проверки: hidden_size > 0 && % 8 == 0; intermediate_size ∈ (0, INT_MAX/2]; num_layers > 0; heads > 0 && attention_heads % kv_heads == 0; head_dim ∈ {64, 128}; переполнения投影 ширины; vocab_size > 0; block_size ∈ [2, k_max_block_size]; mask_token_id ∈ [0, vocab); rms_norm_eps > 0; rope_theta > 1; target_layer_ids непусты; layer_is_sliding/layer_uses_rope длины == num_layers (sliding-слои требуют sliding_window > 0); conv_kernel_size ≤ k_max_conv_taps, conv_group_size делит hidden; selector_rank ∈ (0, k_max_selector_rank]; selector_top_k ∈ [1, k_max_top_k].
+
+### Парсинг
+- **`parse_config_json(json_text)`** — обязательные: hidden_size, intermediate_size, num_hidden_layers, num_attention_heads, vocab_size; опции: num_key_value_heads, head_dim, num_target_layers, sliding_window, use_sliding_window, is_causal, rms_norm_eps (1e-6), rope_theta (rope_parameters.rope_theta || rope_theta); dflash_config: block_size (8), mask_token_id (обязателен), conv_kernel_size (0), conv_group_size (0), selector_rank (0), selector_top_k (16), final_logit_softcapping (0), output_multiplier (1), shift_label (false), valid_vocab_size (0), num_target_layers, selector_softcap_mode ("before_correction"/"after_correction"), target_layer_ids; tap_mode ("hidden"/"block_readout"); layer_types (sliding_attention/full_attention → layer_is_sliding); no_rope_layers (j || dc); target_architecture/target_model_type (dc || j || architectures[] через extract_dflash2_arch_prefix); validate().
+- **`parse_config_gguf(file)`** — general.architecture == "dflash"; req_int/opt_int/opt_float лямбды; ключи dflash.* (embedding_length, feed_forward_length, block_count, attention.head_count, head_count_kv, key_length, num_target_layers, sliding_window, use_sliding_window, causal, layer_norm_rms_epsilon, rope.freq_base, block_size, conv_kernel_size, conv_group_size, selector_rank, selector_top_k, final_logit_softcapping, output_multiplier, shift_label, valid_vocab_size); vocab_size: dflash.vocab_size || tokenizer.ggml.tokens.size || selector_predecessor/successor.weight ne[1]; mask_token_id: dflash.mask_token_id || tokenizer.ggml.mask_token_id; selector_softcap_mode; dflash.target_layers (обязателен; 1-based → 0-based; int32/uint32/int64/uint64); tap_mode; sliding_window_pattern (bool-массив); no_rope_layers; target_architecture/target_model_type; validate().
+- **`load_config(checkpoint_path)`** — read_meta → visit(GgufMeta → parse_config_gguf; иначе parse_config_json).
+- **`is_dflash2_checkpoint(path)`** — try_read_meta; GGUF → general.architecture == "dflash"; JSON → architectures содержит dflash2-имя || dflash_config.selector_rank > 0.
+- **`is_compatible(cfg, model_cfg, arch_matcher)`** — arch_matcher(target_architecture); hidden; vocab: cfg.vocab_size ≥ target_vocab; mask_token_id < target_embed_rows; valid_vocab_size ∈ {target_vocab, target_embed_rows}; vocab_size ≤ target_embed_rows + min(4096, embed/32); layers: num_target_layers ∈ {target_layers, effective_visits}; target_layer_ids ≤ max_tap_id.
+- **`discover_checkpoint(model_path, model_cfg, arch_matcher)`** — sidecar_search_dirs; каталоги-кандидаты {dflash2, stem-dflash2, stem_dflash2, stem-assistant} в dir/parent; точные GGUF "dflash-<stem>.gguf" (сначала точные, потом любые dflash-sidecar); accept_candidate = is_dflash2_checkpoint && (model_cfg ? is_compatible).
+- **`wants_hybrid_dflash2(kind, settings, model_path)`** — dflash2 → settings.has_dflash2_suffix; hybrid → weights_path ? is_dflash2_checkpoint : (discover_checkpoint || is_dflash2_checkpoint(model_path)).
+
+### Планирование памяти
+- **`estimate_dflash2_vram_bytes(cfg, weight_fmt, max_ctx_tokens, host_codebooks, full_ring_cap, format_spec)`** — mat_bytes(rows, cols, fmt, group): bf16 → r·c·2; int8/fp8 → r·c + r·4; int4 → r·c/2 + r·ceil(c/grp)·2; nvfp4 → r·c/2 + r·c/16; иначе spec.block_bytes·r·c/qk; align 256. eff_fmt: int4 без % 128 → int8; use_int4_g32_heavy; fc/qkv/heavy/conv/sel форматы из format_spec ?: eff; total = mat(hidden, tap_cols) + mat(selector_rank, hidden) + 2 norm-вектора + num_layers·per_layer (qkv q_dim + 2·kv_dim; heavy q_dim×hidden; 2·inter×hidden; hidden×inter; norm-векторы; conv (2·mat(conv_proj_out) + conv state); codebook (plan_codebook_layout если !host_codebooks); + with_checkpoint(total_kv_ring_bytes) при max_ctx_tokens > 0.
+- **`ShortlistTierPlan::fill_map(map)`** — по тирам: length = map_length(t); hot = length − hot_slots(); prefix = hot − tail_count(); iota 0..prefix, hot-strips, tail; CHECK полного использования.
+- **`estimate_dflash2_runtime_footprint(cfg, weight_fmt, mode, vocab_override, target_vocab, max_ctx_tokens, full_ring_cap) → RuntimeFootprint`** — neural_slot_bytes = total_kv_ring_bytes(ctx, cap); max_neural_slots = k_max_batch_draft_slots; total = vram(0) + commit_taps_stage + ctx_kv_proj + max(commit_ws_est, draft_ws_est) (k_blas_ws = 4 MiB); shortlist = plan_shortlist_tiers(effective_vocab, …); bytes = with_checkpoint(total + shortlist.map_bytes()); headroom_bytes = shortlist.preferred().bytes.
+- **`plan_codebook_layout(rows, cols, fmt) → CodebookLayout`** — bf16/int8/int4 (cols % 128 == 0); offsets pred_data/pred_scale/succ_data/succ_scale с align 256; total_bytes.
+- **`plan_tree_suffix(suffix, tree_wide_win, wide_max_tokens, out_tokens, placeholder_id, vocab_size) → TreeSuffixPlan`** — probe_cap (wide_cap ≥ 15 → min(wide_cap, k_suffix_wide_max_tokens); иначе hint cap); suffix.lookup_wide(prefix); trigger: count ≥ 8 && (corpus ? match_len ≥ k_suffix_wide_min_match_len : match_len ≥ min || (tree_wide_win ≥ 16 && match_len ≥ hint_min)); eff_win эскалация (count ≥ 64 → min(128, wide_cap+1); ≥ 32 → 64; ≥ 16 → 32); k ∈ {127, 63, 31, 15} по eff_win/count/wide_cap; pad_tok = out_tokens[count−1]; wide_tokens = k. Иначе hint: count > 0 && match_len ≥ hint_min → sanitize_token_id + vocab-проверка.
+- **`gguf_name_for_logical(name)`** — маппинг логических имён в GGUF: fc.weight→fc.weight; hidden_norm.weight→enc.output_norm.weight; norm.weight→output_norm.weight; candidate_selector.*→selector_*; layers.N.field→blk.N.* (input_layernorm→attn_norm; post_attention_layernorm→ffn_norm; q/k_norm; q/k/v/o_proj→attn_*; gate/up/down_proj→ffn_*; conv base/kernel).
+- **`find_tensor(bundle, name)`** — name || "model."+name || fc.weight→encoder.fc.weight || hidden_norm.weight→encoder.output_norm_enc.weight || gguf_name_for_logical.
+- **`require_tensor`** — find_tensor ?: runtime_error.
+- **`check_tensor_shape(info, want)`** — rank + shape match.
+- **`read_tensor_bf16_into(bundle, t, dst, expect_elems)`** — read_tensor_f32 → f32_to_bf16.
+
