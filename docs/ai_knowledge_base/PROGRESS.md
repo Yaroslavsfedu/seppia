@@ -409,11 +409,11 @@
 - [x] src/models/common/registry.h
 - [x] src/models/common/sampler.cpp
 - [x] src/models/common/sampler.h
-- [ ] src/models/common/spec/auto_budget.cpp
-- [ ] src/models/common/spec/auto_budget.h
-- [ ] src/models/common/spec/draft_io.h
-- [ ] src/models/common/spec/make.cpp
-- [ ] src/models/common/spec/mtp.cpp
+- [x] src/models/common/spec/auto_budget.cpp
+- [x] src/models/common/spec/auto_budget.h
+- [x] src/models/common/spec/draft_io.h
+- [x] src/models/common/spec/make.cpp
+- [x] src/models/common/spec/mtp.cpp
 - [ ] src/models/common/spec/mtp.h
 - [ ] src/models/common/spec/mtp_ops.h
 - [ ] src/models/common/spec/mtp_pool.cpp
