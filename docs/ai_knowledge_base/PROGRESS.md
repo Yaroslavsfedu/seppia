@@ -365,9 +365,9 @@
 - [x] src/models/common/dflash2/kernels/gemv.cu
 - [x] src/models/common/dflash2/kernels.h
 - [x] src/models/common/dflash2/kernels/q4_topk.cu
-- [ ] src/models/common/dflash2/kernels/select_common.cuh
-- [ ] src/models/common/dflash2/kernels/select_tree.cu
-- [ ] src/models/common/dflash2/kernels/select_walk.cu
+- [x] src/models/common/dflash2/kernels/select_common.cuh
+- [x] src/models/common/dflash2/kernels/select_tree.cu
+- [x] src/models/common/dflash2/kernels/select_walk.cu
 - [ ] src/models/common/dflash2/load.cpp
 - [ ] src/models/common/dflash2/slots.cpp
 - [ ] src/models/common/elastic.cpp
