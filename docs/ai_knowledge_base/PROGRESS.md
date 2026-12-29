@@ -332,8 +332,8 @@
 - [x] src/kernels/norm/mhc.h
 - [x] src/kernels/norm/norm.cu
 - [x] src/kernels/norm/norm.h
-- [ ] src/kernels/rope/rope.cu
-- [ ] src/kernels/rope/rope.h
+- [x] src/kernels/rope/rope.cu
+- [x] src/kernels/rope/rope.h
 - [x] src/lora/fold.cu
 - [x] src/lora/fold_layout.h
 - [x] src/lora/keys.cpp

@@ -2906,3 +2906,34 @@ API MHC. `seppia::kernels::norm::mhc`. Зависит от seppia/types.h.
 
 Заголовочные объявления: rms_norm (5 перегрузок), layer_norm (9), add_inplace, add_f32_to_bf16, f32_to_bf16, bf16_to_f32, add_bias, gelu_tanh/gelu_exact/silu (bf16+float), squared_relu_tanh (bf16+float, с clamp), squared_relu_tanh_to_q8_1, swiglu/swiglu_split (bf16+float). Пространство `seppia::kernels::norm`; зависит от cuda_bf16/cuda_fp16/cuda_runtime.
 
+## src/kernels/rope/rope.cu (277 строк)
+
+RoPE-ядра (NeoX, interleaved, 2D NeoX) с YaRN-частотами. `seppia::kernels::rope`. Зависит от kernels/common/{convert,numerics}.cuh.
+
+### Константы/структуры
+`k_block_threads = 256`. **`YarnCoeff`** — {double neg_2_log2_theta_over_d; inv_scale; yarn_low; yarn_inv_span}.
+
+### Хелперы
+- **`compute_yarn_coeff(p, rotary_dim)`** — half_dim = rotary_dim/2; log_theta = ln(theta); log2_theta = log2(theta); neg_2_log2_theta_over_d = −2·log2_theta/rotary_dim; inv_scale = 1/scale; при orig_max_pos > 0 && scale > 1: corr_dim(n_rot) = rotary_dim·ln(orig_max_pos/(n_rot·2π))/(2·log_theta); lo = max(0, floor(corr_dim(beta_fast))); hi = min(half_dim − 1, ceil(corr_dim(beta_slow))); span = hi > lo ? hi − lo : 1e-3; yarn_low = lo; yarn_inv_span = 1/span.
+- **`token_pos(token, pos_offset, positions, pos_stride)`** — positions != null → (pos_stride != 0 ? positions[token·pos_stride] : positions[0] + token) + pos_offset; иначе pos_offset + token·(pos_stride != 0 ? pos_stride : 1).
+
+### Ядра
+- **`neox_rope_bf16_kernel`** — `__launch_bounds__(256)`; grid (tokens, ceil(total_heads·half_dim/256)); idx = blockIdx.y·256 + tid; head = idx/half_dim; pair = idx % half_dim; pos = token_pos(...); inv_freq = yarn_inv_freq_f64(pair, …); sincos_cody_waite_f64(pos·inv_freq, s, c); ce = c·attn_scale; se = s·attn_scale·sin_sign; vec = (head < q_heads ? q + token·q_row_stride + head·head_dim : k + token·k_row_stride + (head − q_heads)·head_dim) + rope_offset; rope_rotate_pair(vec[pair], vec[pair + half_dim], ce, se, y0, y1); запись bf16. (NeoX: пары (i, i + half_dim).)
+- **`interleaved_rope_bf16_kernel`** — то же, но off = 2·pair; пары (2i, 2i+1) (interleaved-раскладка).
+- **`neox_2d_rope_bf16_kernel`** — 2D (hpos/wpos): axis_dim = head_dim/2; quarter_dim = axis_dim/2; is_w = pair ≥ quarter_dim; local_pair = is_w ? pair − quarter_dim : pair; pos = is_w ? wpos[token] : hpos[token]; inv_freq = rope_base_inv_freq_f64(local_pair, neg_2_log2_theta_over_axis); vec смещён на is_w ? axis_dim : 0; x0 = vec[local_pair]; x1 = vec[local_pair + quarter_dim]; vec[local_pair] = fmaf(x0, c, −x1·s); vec[local_pair + quarter_dim] = fmaf(x0, s, x1·c).
+
+### Валидация и хост-функции
+- **`validate_1d_args(args, tag, head_dim, rotary_dim, active_kv_heads)`** — rotary_dim = params.rotary_dim > 0 ? : head_dim; проверки: head_dim/rotary_dim > 0, 0 ≤ rope_offset, rope_offset + rotary_dim ≤ head_dim, rotary_dim % 2 == 0; theta > 1, scale > 0, yarn_attn_scale > 0, pos_stride ≥ 0; q != null, q_heads > 0; k == null || kv_heads > 0.
+- **`apply_neox(args, stream)`** — tokens ≤ 0 → return; half_dim = rotary_dim/2; total_heads = q_heads + active_kv_heads; q_stride/k_stride (явные или выведенные); yc = compute_yarn_coeff; sin_sign = inverse ? −1 : 1; eff_attn_scale = inverse ? 1/yarn_attn_scale : yarn_attn_scale; grid (tokens, ceil(total_heads·half_dim/256)); neox_rope_bf16_kernel.
+- **`apply_interleaved(args, stream)`** — аналогично, interleaved_rope_bf16_kernel.
+- **`apply_2d_neox(args2d, stream)`** — проверки (head_dim > 0 и % 4 == 0; theta > 1; q/hpos/wpos); neg_2_log2_theta_over_axis = −2·log2(theta)/half_dim; neox_2d_rope_bf16_kernel.
+
+## src/kernels/rope/rope.h (63 строки)
+
+API RoPE. `seppia::kernels::rope`. Зависит от cuda_bf16/cuda_runtime_api.
+
+- **`Params`** (trivially copyable, не polymorphic) — {float theta = 10000.0f; int head_dim; int rotary_dim; float scale = 1.0f; float yarn_attn_scale = 1.0f; float yarn_beta_fast = 32.0f; float yarn_beta_slow = 1.0f; int orig_max_pos = 0}.
+- **`Args`** — {__nv_bfloat16* q; * k; int tokens; int q_heads; int kv_heads; int q_row_stride; int k_row_stride; int64_t pos_offset; const int64_t* positions; int pos_stride = 1; int rope_offset; bool inverse; Params}.
+- **`Args2d`** — {q; k; const int32_t* hpos; * wpos; int tokens; q_heads; kv_heads; head_dim; q_row_stride; k_row_stride; float theta = 10000.0f}.
+- **`apply_neox(args, stream)`**; **`apply_interleaved(args, stream)`**; **`apply_2d_neox(args2d, stream)`**.
+
