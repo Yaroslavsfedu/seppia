@@ -567,7 +567,7 @@
 - [x] src/models/nemochonk/probe.h
 - [x] src/models/nemochonk/prompt.cpp
 - [x] src/models/nemochonk/prompt.h
-- [ ] src/models/nemochonk/spec.cpp
+- [x] src/models/nemochonk/spec.cpp
 - [ ] src/models/nemochonk/state.cpp
 - [ ] src/models/nemochonk/state.h
 - [ ] src/models/nemochonk/vision.cpp
