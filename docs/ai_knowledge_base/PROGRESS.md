@@ -545,8 +545,8 @@
 - [x] src/models/nemochonk/arch.h
 - [x] src/models/nemochonk/batch.cpp
 - [x] src/models/nemochonk/decode.cpp
-- [ ] src/models/nemochonk/internal.h
-- [ ] src/models/nemochonk/kernels/gdp.cu
+- [x] src/models/nemochonk/internal.h
+- [x] src/models/nemochonk/kernels/gdp.cu
 - [ ] src/models/nemochonk/kernels/gdp_wy.cu
 - [ ] src/models/nemochonk/kernels.h
 - [ ] src/models/nemochonk/kernels/vision.cu
