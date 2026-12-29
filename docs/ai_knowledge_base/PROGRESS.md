@@ -495,7 +495,7 @@
 - [ ] src/models/inkling2/forward.cpp
 - [ ] src/models/inkling2/inkling2.cpp
 - [x] src/models/inkling2/inkling2.h
-- [ ] src/models/inkling2/internal.h
+- [x] src/models/inkling2/internal.h
 - [ ] src/models/inkling2/kernels/draft/attention.cu
 - [ ] src/models/inkling2/kernels/draft/block.cu
 - [ ] src/models/inkling2/kernels/draft/device.cuh
