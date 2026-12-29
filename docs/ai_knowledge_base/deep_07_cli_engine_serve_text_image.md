@@ -4634,3 +4634,98 @@ WriteBuf/TaskPool/siphash24/Zdr/Caches реализация. Неймспейс 
 - **struct GrammarSpec** — {ChatFraming framing = structured_header; optional<int32> trigger_token; vector<int32> trigger_sequence, structured_trigger_sequence; optional<int32> soft_stop_token; vector<int32> hard_stop_ids; optional<int32> think_open_token, think_close_token, tool_open_token, tool_close_token, turn_open_token, tool_json_channel_token; string_view tool_open, tool_close; TagToolSpec tag_tools{}; ToolFraming tool_framing = structured_channel; optional<int32> tool_args_sep_token, tool_call_id_sep_token, message_sep_token; string_view recipient_prefix, thinking_channel, text_channel; bool allow_bare_recipient_switch = false; CallIdStyle call_id_style = call_hex24}.
 - vector<int32> stop_ids() const; no_thinking_prefill() const; GrammarSpec grammar_spec() const; void clear_render_cache() const noexcept; string decode(span<const int32>) const; const Tokenizer& tokenizer() const; const ChatDialect& dialect() const noexcept; int32 image_placeholder_id/image_start_id/image_end_id() const noexcept.
 - Приватно: explicit ChatFormat(shared_ptr<const FormatData>) : data_(move(data)). Поле data_.
+
+## src/text/chat_internal.h (118 строк)
+
+`#pragma once`. Неймспейс seppia::text::detail. Внутренние структуры чат-слоя. Зависит от text/{chat,jinja,unicode}.h. Forward: RenderCache, AddedTokenIndex.
+
+### enum class ContentTokenKind : uint8
+- {thinking = 0, content, tool_json, tool_tag, tool_token}.
+
+### struct FormatData
+- Поля: Tokenizer tokenizer; JinjaTemplate chat_template; ChatDialect dialect; int32 turn_open_id/turn_close_id/text_channel_id/thinking_channel_id/tool_json_channel_id/think_open_id/think_close_id/tool_open_id/tool_close_id/tool_args_id/tool_call_id_id/message_sep_id/image_placeholder_id/image_start_id/image_end_id = −1; unordered_set<int32> stop_ids; vector<int32> grammar_hard_stop_ids; vector<int32> trigger_sequence, structured_trigger_sequence; unordered_map<int32, ContentTokenKind> content_kind; unique_ptr<RenderCache> cache; unique_ptr<AddedTokenIndex> added_index.
+- ctor(Tokenizer, JinjaTemplate, ChatDialect); ~FormatData() noexcept; copy deleted.
+- **ChatFraming framing() const noexcept** → dialect.framing.
+- **ToolFraming effective_tool_framing() const noexcept** — dialect.tool_framing != structured_channel → оно. framing == inline_tags && tag_tools.active() → inline_xml. Иначе structured_channel.
+- **think_open_tag()** — dialect.think_open.empty() ? \"<think>\" : оно. **think_close_tag()** — \"</think>\". **tool_open_tag()** — \"<tool_call>\". **tool_close_tag()** — \"</tool_call>\".
+
+### Inline-хелперы
+- **const ordered_json* get_field(object, key)** — !is_object → null. find(key); end → null; иначе &*it.
+- **bool is_none(v)** — v == null || v->is_null().
+- **size partial_tag_suffix(input, tag)** — tag.size() ≤ 1 || input.empty() → 0. max_len = min(input.size(), tag.size() − 1). По len от max_len вниз: input.compare(input.size() − len, len, tag.data(), len) == 0 → return len. Иначе 0.
+- **string_view lstrip_unicode(input)** → unicode::py_lstrip(input).
+- **string_view lstrip_ascii_spaces(input)** — remove_prefix пока front ∈ {' ', '\\t', '\\r', '\\n'}.
+
+## src/text/chat_stream.cpp (793 строки)
+
+Реализация StreamDriver (стриминг-движок: UTF-8-декодинг, stop-строки, trim, каналы, tool-парсеры), ChannelSink, merge_deltas, StreamParser. Неймспейс seppia::text. Зависит от text/{channels,chat_internal,chat_tool,limits,unicode}.h.
+
+### Анонимный неймспейс
+- **bool ends_with_valid_utf8_codepoint(bytes)** — n == 0 → false. b0 = last byte. b0 ≤ 0x7F → true. b0 > 0xBF → false. n ≥ 2: p1 ∈ [0xC2, 0xDF] → true. n ≥ 3: p2 ∈ [0xE0, 0xEF] → lo = p2 == 0xE0 ? 0xA0 : 0x80; hi = p2 == 0xED ? 0x9F : 0xBF; p1 ∈ [lo, hi] → true. n ≥ 4: p3 ∈ [0xF0, 0xF4] → lo = p3 == 0xF0 ? 0x90 : 0x80; hi = p3 == 0xF4 ? 0x8F : 0xBF; p1 ∈ [lo, hi] && p2 ∈ [0x80, 0xBF] → true. Иначе false.
+- **size incomplete_utf8_tail(bytes)** — max_check = min(n, 3). По len от max_check вниз до 1: lead = bytes[n − len]. lead ∈ [0xC2, 0xDF] → len == 1 → 1; иначе continue. lead ∈ [0xE0, 0xEF] → len > 2 → continue; len == 2 → c1 = bytes[n−1]; lo/hi как выше; c1 ∉ [lo, hi] → continue; return len. lead ∈ [0xF0, 0xF4] → len ≥ 2 → c1 = bytes[n−len+1]; lo/hi; c1 ∉ [lo, hi] → continue; len == 3 → c2 = bytes[n−1]; c2 ∉ [0x80, 0xBF] → continue; return len. Иначе 0.
+- **string random_call_id(CallIdStyle)** — thread_local mt19937_64 rng{random_device ^ (random_device << 32)}. alnum9 → 9 символов из [A-Za-z0-9] (rng() % 62). Иначе \"call_\" + 24 hex-символа (rng() & 15).
+- **class Utf8Decoder** — push(bytes): пусто → \"\". pending_ пуст && is_valid_utf8(bytes) → string(bytes). pending_.append(bytes). incomplete_utf8_tail(pending_) == 0 && ends_with_valid_utf8_codepoint → decoded = utf8_lossy(pending_); clear; return decoded. pending_.size() > k_max_pending_utf8_bytes → hold = incomplete_utf8_tail; cut = size − hold; flushed = utf8_lossy(pending_[0..cut)); erase(0, cut); return flushed. Иначе \"\". flush(): пусто → \"\"; out = utf8_lossy(pending_); clear; return. clear(). pending_bytes().
+- **class TextTrimFilter** — push(chunk): !has_started_ → chunk = lstrip_unicode(chunk); пусто → \"\"; has_started_ = true. body = py_rstrip(chunk).size(). body == 0 → hold_.append(chunk); return \"\". out = move(hold_); out.append(chunk.substr(0, body)); hold_.assign(chunk.substr(body)); return out. reset(): has_started_ = false; hold_.clear().
+- **class StopMatcher** — ctor(stops): longest = 1; has_any = false. По s: пусто → skip. n = utf8_length(s). longest = has_any ? max(longest, n) : n; has_any = true; stops_.push_back. hold_codepoints_ = longest − 1.
+  - push(chunk, emit): stops_ пуст → emit(chunk); false. hold_.append(chunk). first = npos; matched = null. По s ∈ stops_: pos = hold_.find(s); pos < first → first = pos; matched = &s. first != npos → emit(hold_[0..first)); hold_.clear(); is_stopped_ = true; matched_stop_ = *matched; return true. len = utf8_length(hold_); keep = min(hold_codepoints_, len); cut = utf8_offset(hold_, len − keep); emit(hold_[0..cut)); hold_.erase(0, cut); false.
+  - flush(emit): !is_stopped_ && !hold_.empty() → leftover = move(hold_); clear; emit(leftover).
+  - is_stopped(); matched_stop(); held_bytes() → hold_.size().
+
+### detail::StreamDriver
+- **enum OutputChannel : uint8** — {none, reasoning, content, tool}.
+- Поля: shared_ptr<const FormatData> fmt; function<string()> new_id; ordered_json tools; bool should_accumulate = true, allow_parallel_tool_calls = true, parse_tool_calls = true, is_raw_passthrough = false; Utf8Decoder utf8; StopMatcher stop_matcher; optional<TextTrimFilter> trim_reasoning, trim_content; OutputChannel active_channel = none; bool strip_next_leading_newline = false; optional<Channels> channels; ToolParser tool_parser{monostate}; deque<string> pending_text; string reasoning, content; vector<ToolCall> tool_calls; int tool_call_count = 0, num_tokens = 0, reasoning_tokens = 0; bool has_stop_token = false, is_stopped_by_tool_limit = false; optional<string> finish_reason.
+- **ctor(format_data, options)** — fmt; new_id = options.id_factory ? move : лямбда [style] { random_call_id(style) }; tools; should_accumulate = options.accumulate; allow_parallel_tool_calls; parse_tool_calls; is_raw_passthrough; stop_matcher(move(options.stop)). !is_raw_passthrough → channels.emplace(*fmt, options.parse_think_tags); dialect.trim_stream_text → trim_reasoning.emplace(); trim_content.emplace().
+- **is_stopped()** — has_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit || finish_reason.has_value().
+- **tool_in_json_string()** — visit tool_parser: monostate → false; иначе p.in_json_string().
+- **should_bypass_framing_for_json_string(token)** — !tool_in_json_string() → false. (!turn_open.empty() && turn_open_id ≥ 0 && token == turn_open_id) || (!turn_close.empty() && turn_close_id ≥ 0 && token == turn_close_id) → false. Иначе true.
+- **channels_pending_bytes()** — channels ? pending_bytes() : 0.
+- **emit_passthrough_content(chunk, out)** — пусто → return. should_accumulate → content += chunk. out.push_back(Delta{.content = chunk}).
+- **emit_raw_reasoning(chunk, out)** — пусто → return. trim_reasoning → trimmed = push(chunk); chunk = trimmed; пусто → return. should_accumulate → reasoning += chunk. out.push_back(Delta{.reasoning_content = chunk}).
+- **emit_raw_content(chunk, out)** — пусто → return. strip_next_leading_newline → remove_prefix пока front == '\\n'; пусто → return; strip_next_leading_newline = false. trim_content → trimmed = push; chunk = trimmed; пусто → return. should_accumulate → content += chunk. out.push_back(Delta{.content = chunk}).
+- **emit_stop_checked_content(chunk, out)** — stop_matcher.push(chunk, emit_raw_content).
+- **flush_stops(out)** — stop_matcher.flush(emit_raw_content).
+- **set_channel(next, out)** — active_channel == next → return. active_channel == content → flush_stops(out). trim_reasoning/trim_content → reset(). next != content → strip_next_leading_newline = false. active_channel = next.
+- **on_reasoning(chunk, out)** — set_channel(reasoning, out); emit_raw_reasoning.
+- **on_content(chunk, out)** — set_channel(content, out); emit_stop_checked_content.
+- **on_body_end(out)** — channels → sink = {this, &out}; flush_inline_think(sink); reset_inline_think(). flush_stops(out). trim reset. strip_next_leading_newline = false. active_channel = none.
+- **on_tool_begin(framing, fallback_name, out)** — channels → flush_inline_think + reset_inline_think. set_channel(tool, out). is_recipient = framing() == recipient_header. close_tag = dialect.tool_close; open_tag = dialect.tool_open. По framing: structured_channel → close_on_obj = is_recipient && close_tag.empty(); tool_parser.emplace<JsonToolParser>(fallback_name, close_tag, close_on_obj). inline_xml → close_on_non_tag = is_recipient && close_tag.empty(); eff_open = framing == inline_tags ? tool_open_tag() : open_tag; eff_close аналогично tool_close_tag(); emplace<TagToolParser>(tag_tools, eff_open, eff_close, close_on_non_tag). control_token_json → emplace<TokenToolParser>().
+- **notify_channels_tool_closed()** — channels → channels->on_tool_closed().
+- **close_tool_parser(out, is_truncated = false)** — sink = ToolSink{this, &out}. hit_limit = visit: monostate → false; иначе p.flush(sink, is_truncated). tool_parser.emplace<monostate>(). hit_limit && !is_truncated → is_stopped_by_tool_limit = true; pending_text.clear(); return. !pending_text.empty() → on_body_end(out); notify_channels_tool_closed(); drain_pending_text(out).
+- **feed_tool_chunk(chunk, out)** — sink = ToolSink. res = visit: monostate → {}; иначе p.feed(chunk, sink). res.status == need_more → return. tool_parser.emplace<monostate>(). res.status == limit_reached → is_stopped_by_tool_limit = true; return. on_body_end(out); notify_channels_tool_closed(); !res.remainder.empty() → pending_text.push_back(move(remainder)).
+- **drain_pending_text(out)** — !channels → return. sink = ChannelSink. Цикл while !pending_text.empty() && !is_stopped(): chunk = move(front); pop_front; channels->feed(chunk, sink). is_stopped() → pending_text.clear().
+- **feed_token(token, out)** — is_stopped() → return. ++num_tokens. is_raw_passthrough → stop_ids.contains(token) → flush_pipeline(out, false); has_stop_token = true; return. decoded = utf8.push(token_bytes_view(token)); !decoded.empty() → stop_matcher.push(decoded, emit_passthrough_content); return.
+  - chan_sink = {this, &out}. channels->has_active_probe() && probe_token(token, chan_sink) → drain_pending_text(out); return.
+  - stop_ids.contains(token) → flush_pipeline(out, false); has_stop_token = true; return.
+  - should_bypass_framing_for_json_string(token) → decoded = utf8.push(...); !decoded.empty() → feed_tool_chunk(decoded, out); drain_pending_text(out); return.
+  - holds_alternative<TokenToolParser>(tool_parser) → is_call_id = tool_call_id_id ≥ 0 && token == tool_call_id_id; is_args = tool_args_id ≥ 0 && token == tool_args_id. Любой → tail = utf8.flush(); !tail.empty() → feed_tool_chunk(tail, out); drain_pending_text(out). is_stopped() → return. token_parser->feed_control(is_call_id ? call_id_sep : args_sep). return.
+  - channels->feed_token(token, chan_sink); drain_pending_text(out).
+- **flush_pipeline(out, is_eof_truncation)** — is_raw_passthrough → tail = utf8.flush(); !tail.empty() && !is_stopped() → stop_matcher.push(tail, emit_passthrough_content). stop_matcher.flush(emit_passthrough_content). return.
+  - chan_sink. channels->has_active_probe() → flush_probe(chan_sink); drain_pending_text(out). tail = utf8.flush(); !tail.empty() && !is_stopped() → tool_parser не monostate → feed_tool_chunk(tail, out); иначе channels->feed(tail, chan_sink); drain_pending_text(out).
+  - Цикл while !is_stopped(): had_tool = tool_parser не monostate; had_pending = channels_pending_bytes() > 0 || !pending_text.empty(). channels->flush(chan_sink, is_eof_truncation); drain_pending_text(out). tool_parser не monostate → close_tool_parser(out, is_eof_truncation). !had_tool && !had_pending && pending == 0 && pending_text.empty() → break. channels_pending_bytes() == 0 && pending_text.empty() && monostate → break.
+  - on_body_end(out).
+- **finish(out)** — finish_reason.has_value() → return. was_stopped = has_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit. !was_stopped → flush_pipeline(out, true). Иначе utf8.clear(). stop_matcher.is_stopped() → finish_reason = \"stop\". Иначе is_stopped_by_tool_limit → \"tool_calls\". Иначе has_stop_token → tool_call_count == 0 ? \"stop\" : \"tool_calls\". Иначе \"length\".
+
+### ToolSink (detail)
+- **int open_call(name, explicit_id) const** — idx = driver->tool_call_count++. id = explicit_id.empty() ? new_id() : explicit_id. fn_name = name. should_accumulate → tool_calls.push_back(ToolCall{id, fn_name, \"\"}). out->push_back(Delta{.tool_call = ToolCallDelta{idx, id, fn_name, \"\"}}). return idx.
+- **void append_args(call_index, args) const** — пусто → return. should_accumulate → tool_calls[call_index].arguments += args. out->push_back(Delta{.tool_call = ToolCallDelta{call_index, nullopt, nullopt, args}}).
+- **bool finish_call() const** — !allow_parallel_tool_calls && tool_call_count ≥ 1.
+- **void emit_fallback_content(fallback) const** — channels → channels->emit_content(fallback, sink); иначе driver->on_content(fallback, *out).
+- **void emit_remainder(remainder) const** — !empty → pending_text.push_back(move).
+- **const ordered_json& tools() const** → driver->tools.
+
+### ChannelSink (реализация)
+- on_reasoning → driver->on_reasoning(chunk, *out). on_content → driver->on_content. on_enter_inline_think → driver->flush_stops(*out). on_tool_begin(framing, name) → driver->on_tool_begin(framing, name, *out). on_tool_chunk → driver->feed_tool_chunk. on_tool_end(truncated) → driver->close_tool_parser(*out, truncated). on_body_end → driver->on_body_end(*out). on_post_think_close → dialect.strip_leading_newline_after_think → strip_next_leading_newline = true. adjust_reasoning_tokens(delta) → reasoning_tokens += delta. drain_pending_text → driver->drain_pending_text(*out). detok_push(token) → utf8.push(token_bytes_view(token)). detok_flush → utf8.flush(). has_tools → !tools.empty(). parse_tool_calls → driver->parse_tool_calls. is_stopped → driver->is_stopped(). is_in_xml_param_value → get_if<TagToolParser> → is_in_param_value().
+
+### vector<Delta> merge_deltas(const vector<Delta>& deltas)
+- По d: !out.empty() → last = out.back(). d.reasoning_content не пуст && last.reasoning_content не пуст → last.reasoning_content += d; continue. d.content не пуст && last.content не пуст → last.content += d; continue. d.tool_call && last.tool_call && !d.tool_call->id && index равны → last.tool_call->arguments += d.tool_call->arguments; continue. out.push_back(d). return out.
+
+### StreamParser
+- **ctor(fmt, options)** — driver_ = make_unique<StreamDriver>(move(fmt), move(options)). ~StreamParser() = default; move = default.
+- **reset_counters_after_prefill()** — !driver_ → return. num_tokens = 0; reasoning_tokens = 0.
+- **feed(token, out)** — !driver_ → return. driver_->feed_token(token, out). **feed(token)** → vector<Delta> out; feed; return out.
+- **finish(out)** — driver_->finish(out). **finish()** → out; finish(out); return out.
+- **finished()** — !driver_ || driver_->is_stopped().
+- **result()** — !driver_ → {}. Completion{reasoning, content, tool_calls, finish_reason, stop_matcher.matched_stop(), reasoning_tokens}.
+- **num_tokens()/reasoning_tokens()** — driver_ ? поле : 0.
+- **finish_reason()/stop_sequence()** — driver_ ? поле : static k_empty.
+- **pending_utf8_bytes()** — utf8.pending_bytes(). **held_stop_bytes()** — stop_matcher.held_bytes(). **pending_tag_bytes()** — channels_pending_bytes().

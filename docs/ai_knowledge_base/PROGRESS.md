@@ -675,8 +675,8 @@
 - [x] src/text/channels.h
 - [x] src/text/chat.cpp
 - [x] src/text/chat.h
-- [ ] src/text/chat_internal.h
-- [ ] src/text/chat_stream.cpp
+- [x] src/text/chat_internal.h
+- [x] src/text/chat_stream.cpp
 - [ ] src/text/chat_tool.cpp
 - [ ] src/text/chat_tool.h
 - [ ] src/text/grammar.cpp
