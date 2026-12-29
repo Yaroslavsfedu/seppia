@@ -2335,3 +2335,46 @@ k_default_mixed_itl_ms = 100; k_min_explicit_itl_chunk_tokens = 128; k_min_auto_
   - try: Prompt prompt{prompt_ids, images, checkpoint_splits, checkpoint_split_count, tenant_ns, cache_parkable, cache_prompt}. on_prefill лямбда(reused, created) → job.record_prefill + log::progress("prefilled", "id=<id> reused=<r> created=<c>"). on_prefill_progress(done, total) → job.record_prefill_progress.
   - st = engine_.generate(prompt, max_new_tokens, sampling, stop_list_, on_tokens, cancel_token(), on_prefill, on_token_logprobs, on_prefill_progress). st.queue_wait_s = queue_wait_s. job.record_stats(st). safe_prompt = max(0, st.prompt_tokens); safe_reused = clamp(st.reused_tokens, 0, safe_prompt). log::emit("request", "id=<id> reuse=<name> reused=<r> prefilled=<p−r> generated=<g> prefill_s=<..> decode_s=<..>").
   - catch invalid_argument → log::warn "invalid generation request: <what>"; job.fail(what, 400). catch exception → log::error "generation failed: <what>"; job.fail("generation failed: <what>", 500). catch (...) → job.fail("generation failed: unknown exception", 500).
+
+## src/engine/sources.h (29 строк)
+
+`#pragma once`. Неймспейс seppia. Forward-decl: models::FootprintProbeInput, models::VisionSource, ResolvedOptions.
+
+### class Sources (pimpl)
+- **static Sources capture(resolved, probe, vision)** — снимок инвентаря файлов-источников модели.
+- **uint64_t id() const noexcept** — хеш инвентаря (0 если пусто).
+- **void revalidate() const** — повторный обход источников; расхождение → runtime_error.
+- Приватно: struct Inventory (неопределён здесь); shared_ptr<const Inventory> files_.
+
+## src/engine/sources.cpp (123 строки)
+
+Инвентаризация файлов-источников (checkpoint, vision, LoRA, edit-артефакты, drafter) с версионированием и детектом изменений во время старта. Неймспейс seppia. Зависит от weights/io/checkpoint.h, core/{math,os}.h, engine/options.h, algorithm/filesystem/stdexcept/utility/vector.
+
+### Анонимный неймспейс
+- namespace fs = std::filesystem.
+- **enum class Origin** — {weights, overridden, adapter, file}.
+- **struct Input** — {fs::path path; Origin origin}.
+- **struct Artifact** — {fs::path path; os::FileVersion version}; operator== default.
+- **observe(input, files)** — add(path) лямбда: version = os::file_version(path); !version → runtime_error("<path>: cannot identify source"); files.push_back({path, *version}).
+  - Origin::file → add(path); return.
+  - Origin::adapter → path = is_directory(input.path) ? input.path/"adapter_model.safetensors" : input.path; add(path); config = path.parent_path()/"adapter_config.json"; is_regular_file → add(config); return.
+  - Иначе (weights/overridden): resolved = weights::checkpoint::resolve_model_path(input.path); sources = collect_fingerprint_sources(resolved, origin == overridden). sources.files пуст → runtime_error("<resolved>: no checkpoint files"). По sources.files: add. Затем по именам {"config.json", "params.json", "generation_config.json", "tokenizer_config.json", "tokenizer.json", "tiktoken.model", "tekken.json", "chat_template.jinja"}: path = find_meta_file(resolved, name); найден && не в sources.files → add.
+
+### struct Sources::Inventory
+- {vector<Input> inputs; vector<Artifact> files; uint64_t id = 0}.
+
+### Sources Sources::capture(resolved, probe, vision)
+- inventory = make_shared<Inventory>(). add(path, origin) лямбда: !path.empty() → inputs.push_back({path, origin}).
+- add(probe.model_path, probe.ple_path ? overridden : weights). По probe.extra_weights: add(path, weights). probe.ple_path → add(*ple_path, weights). vision.path && *vision.path != probe.model_path → add(*vision.path, weights). По probe.loras: add(adapter.path, adapter).
+- edit = resolved.options.edit: ablation_path → add(file); steer_path → add(file); control_vectors: add(control.path, file).
+- probe.has_drafter: draft.weights_path → add(weights); shortlist_path → add(file); suffix_corpus_path → add(file); expert_profile_path → add(file).
+- По inputs: observe(input, files). По files: id = fnv1a64(path_utf8, id); id = hash_combine(id, file.version.fingerprint()).
+- Sources{files_ = move(inventory)}.
+
+### uint64_t Sources::id() const noexcept
+- files_ ? files_->id : 0.
+
+### void Sources::revalidate() const
+- !files_ → return. current; reserve(files_->files.size()). По inputs: observe(input, current).
+- [planned, observed] = mismatch(files_->files.begin/end, current.begin/end). planned == end && observed == end → return (инвентарь совпал).
+- file = planned == end ? *observed : *planned. throw runtime_error("<path>: source changed during model startup").
