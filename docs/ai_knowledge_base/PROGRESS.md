@@ -21,10 +21,10 @@
 - [x] src/cli/args.h
 - [x] src/cli/banner.cpp
 - [x] src/cli/banner.h
-- [ ] src/cli/bench.cpp
+- [x] src/cli/bench.cpp
 - [ ] src/cli/bench_suite.cpp
 - [ ] src/cli/bench_suite.h
-- [ ] src/cli/commands.h
+- [x] src/cli/commands.h
 - [ ] src/cli/doctor_core.cpp
 - [ ] src/cli/doctor.cpp
 - [ ] src/cli/doctor.h

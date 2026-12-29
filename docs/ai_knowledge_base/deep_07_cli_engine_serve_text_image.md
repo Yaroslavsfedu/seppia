@@ -181,3 +181,35 @@
 - **std::string format_banner(const LiveStats& stats, std::string_view url, bool is_tty)** — rvalue-возврат строки баннера.
 - **void print_banner(const LiveStats& stats, std::string_view url, bool is_tty)** — печать в stdout.
 
+## src/cli/bench.cpp (363 строки)
+
+Команда `seppia bench`: сквозной throughput-бенчмарк (smoke/concurrent/suite). Неймспейс seppia::cli. Зависит от cli/args.h, cli/bench_suite.h, cli/commands.h, core/os.h, core/parse.h, seppia/engine.h, models/common/registry.h, text/chat.h, nlohmann/json.
+
+### Анонимный неймспейс
+- k_bench_prompts = {("chat", "Explain how a hash map handles collisions, with a short Python example."), ("code", "Write a Python module implementing an LRU cache with O(1) get/put, type hints and unit tests.")}.
+- **warmup_engine(engine, fmt, effort, long_item)** — stop = fmt.stop_ids(); chat_opts.reasoning_effort = effort (если не пуст); greedy temperature = 0. hi-prompt → engine.generate(Prompt{ids}, 8, greedy, stop, always-true). long_item && max_ctx ≥ 4096 → p = bench::long_item, 12000; probe-рендер; probe.ids.size() + 8 < max_ctx → generate(8).
+- **run_smoke(engine, fmt, tokens, runs, temperature, effort, json_out) → int** — по k_bench_prompts: render messages; runs раз: sampling{temperature, seed = r}; generate с Collecting-колбэком; tok_s = decode_s > 0 ? max(0, generated − 1)/decode_s : 0; rates.push_back. r == 0 → обрезать out_ids до 120 + printf "--- <name>: <decode_lossy>". med = bench::median(rates). entry: decode_tok_s = med; runs = rates; last.spec_rounds > 0 → spec{rounds, accepted_tokens, tokens_per_verify = (accepted + rounds)/rounds}. report[name] = entry. printf "<name>: decode %.1f tok/s" + (spec ? ", %.2f tok/verify"). json_out не пуст → bench::write_json; иначе dump в stdout. return 0.
+- **run_concurrent_bench(engine, fmt, f) → int** — base_prompts[4] (B-tree indexes; C++20 ring buffer; TCP vs QUIC HTTP/3; memory bandwidth LLM decode). mixed_prefill && rendered.size() == 3 → k-й промпт += 24× " Add concrete engineering details and edge cases." (удлинение для staggered prefill). render все.
+  - f.par_test → ref_outs (greedy, последовательно); затем par_outs (4 потока параллельно); join; mismatches: par != ref → fprintf "par-test mismatch on prompt %zu at tok %zu (ref=%d, par=%d; len %zu vs %zu)" (первый отличающийся токен). printf "par-test: %zu prompts, %d mismatches". mismatches > 0 → return 1. concurrency пуст → return 0.
+  - levels = parse_concurrency_list(f.concurrency). По conc: total_reqs = requests > 0 ? max(requests, conc) : conc; atomic next_req; req_stats[total_reqs]; wall_t0; conc потоков: idx = next_req.fetch_add; idx ≥ total → break; sampling{temperature, seed = idx + 1}; ids = rendered[(idx + w) % size]; generate → req_stats[idx]. Исключение → first_err (mutex). join; rethrow. wall_s; total_gen/total_spec_rounds/total_spec_acc/ttfts (ms). agg_tok_s = total_gen/wall_s. conc == 1 → c1_tok_s. scaling = c1 > 0 ? agg/c1 : 1. ttft_med = median(ttfts). printf "C=%-2d reqs=%-3d wall=%.2fs agg=%.1f tok/s (%.2fx) ttft_med=%.1fms spec_rounds=%lld". report["C=<conc>"] = {concurrency, requests, wall_s, generated_tokens, agg_tok_s, scaling, ttft_med_ms, spec_rounds, spec_accepted_tokens}. json_out → write_json. return 0.
+
+### bench(argc, argv) → int
+- BenchFlags f; ap = ArgParser("seppia bench", "End-to-end llm-serving-bench v3.3 and throughput benchmark."); add_flags(ap, f); ap.parse(argc, argv).
+- check_flags(f) → invalid_argument → cerr "seppia bench: error: ..." + return 2.
+- try: mask = bench::parse_suite(f.suite_spec); windows = bench::parse_lengths(f.lengths_spec); options = build_engine_options(ap, f.engine). model_path пуст → usage + "MODEL path is required" + return 2.
+- f.engine.gpu_plan → return run_gpu_plan_dry_run(options, !json_out.empty(), json_out path).
+- run_conc = !concurrency.empty() || par_test. !mask.smoke && !run_conc → resolved_dir = bench::ensure_suite(bench_dir, mask); suite_data = bench::load_suite(resolved_dir, mask).
+- t0; engine = open_engine(options); load_s; live = engine->live_stats(); printf "load+capture %.1fs, GPU %.2f GB (%s, ctx=%d, max_slots=%d)" (vram_used/1e9).
+- fmt = models::load_chat_format(model_path). run_conc → run_concurrent_bench. mask.smoke → run_smoke(tokens, runs, temperature, effort, json_out).
+- warmup_long = long_items.empty() ? null : &long_items[0]; warmup_engine(effort, mask.run_long ? warmup_long : null).
+- RunConfig cfg{temperature, effort, limit, max_tokens_override = ap.given("--tokens") ? tokens : 0, runs, repeat_long, windows}.
+- SuiteReport report{model_id = engine->model_id(), gpu_name, max_ctx_tokens, bench_dir = resolved_dir}. mask.run_short || run_code → combined = short_prompts + code_prompts → report.short_result = bench::run_short. mask.run_agent → report.agent_result = run_agent(agent_sessions). mask.run_long && !long_items.empty() → report.long_result = run_long(long_items[0]).
+- bench::print_report(report); json_out → write_json(report_json(report)). return 0.
+- catch (exception) → fprintf "seppia bench: %s" + return 1.
+
+## src/cli/commands.h (20 строк)
+
+`#pragma once`; include seppia/engine.h, filesystem. Неймспейс seppia::cli. Точки входа подкоманд:
+- **int serve(int argc, char** argv)**; **int bench(...)**; **int ppl(...)**; **int validate(...)**; **int warmup(...)**; **int suffix_build(...)**; **int doctor(...)**; **int plan(...)**.
+- **int run_gpu_plan_dry_run(const Options& options, bool as_json = false, const std::filesystem::path& json_out_path = {})** — dry-run план памяти GPU/RAM/NVMe без загрузки весов.
+
