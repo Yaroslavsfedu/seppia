@@ -726,3 +726,55 @@ Runtime-состояние DeepSeek. `seppia::models::deepseek`. Зависит 
 - **plan_vision_weights(cfg, llm_hidden) → VisionLayout** — CHECK (num_layers > 0 && hidden > 0 && inter > 0 && heads > 0 && hidden % heads == 0 && head_dim == hidden/heads && merge_size == 3) иначе invalid_argument("unsupported vision geometry"); dims = tower_dims(hidden, inter, patch, merge, llm_hidden); prologue: product(product(d, patch_in), 2) байт (patch_embed bf16); layer: ln1_w/ln2_w = d·4; wqkv = product(product(d, d), 6) (3d×d bf16); wo = product(product(d, d), 2); w_gate_up = product(product(inter, d), 4); w_down = product(product(d, inter), 2); layer_stride = used_bytes; epilogue: post_ln_w = d·4; aligner_fc1 = product(product(llm_d, merge_in), 2); aligner_fc2 = product(product(llm_d, llm_d), 2); img_start/img_newline/img_end = llm_d·2; epilogue_bytes; finalize(num_layers).
 - **plan_vision_image(cfg, llm_hidden, stage_bytes, height, width) → VisionImagePlan** — rgb = area(h, w, 3); patch/merge = dimension(...); grid_h = 1 + (h − 1)/patch; grid_w аналогично; llm_h = 1 + (grid_h − 1)/merge; llm_w аналогично; n_patches = area(grid_h, grid_w); merged_tokens = area(llm_h, llm_w); tokens = dimension(sum(area(llm_h, llm_w + 1), 2)); output_bytes = embedding_bytes(tokens, llm_hidden); Bump work: rgb = alloc(rgb); stage_bytes > 0 → stage = alloc(stage_bytes); blas = alloc(k_blas_ws_bytes); patches = matrix(n_patches, area(patch, patch, 3)); hpos/wpos = n_patches·4; x/xn = matrix(n_patches, d); qkv = matrix(n_patches, area(3, d)); attention = matrix(n_patches, d); gate_up = matrix(n_patches, area(2, inter)); activation = matrix(n_patches, inter); merged = matrix(merged_tokens, area(merge, merge, d)); fc1/fc2 = matrix(merged_tokens, llm_hidden); temporary_bytes = work.used_bytes(256).
 
+# Inkling2 (src/models/inkling2)
+
+## src/models/inkling2/inkling2.h (12 строк)
+
+Точка входа семейства. `seppia::models::inkling2`. Зависит от models/common/model.h.
+
+- **register_family()** — регистрация фабрики в реестре.
+- **open(RuntimeConfig cfg, weights::edit::Plan edit_plan) → unique_ptr<models::Model>**.
+
+## src/models/inkling2/probe.h (11 строк)
+
+- **family() → const Family& noexcept**.
+- **validate_gguf_metadata(const weights::gguf::File& file)** — проверка метаданных GGUF-чекпойнта.
+
+## src/models/inkling2/prompt.h (27 строк)
+
+Чат-токены Inkling2. `seppia::models::inkling2`. Зависит от inkling2/arch.h, text/chat.h.
+
+### Константы (string_view)
+k_message_model = "<|message_model|>"; k_message_user = "<|message_user|>"; k_message_system = "<|message_system|>"; k_message_tool = "<|message_tool|>"; k_content_text = "<|content_text|>"; k_content_thinking = "<|content_thinking|>"; k_content_image = "<|content_image|>"; k_image_placeholder = "<|unused_200054|>"; k_content_invoke_tool_json = "<|content_invoke_tool_json|>"; k_content_invoke_tool_text = "<|content_invoke_tool_text|>"; k_content_tool_error = "<|content_tool_error|>"; k_end_message = "<|end_message|>"; k_end_sampling = "<|content_model_end_sampling|>"; k_endoftext = "<|endoftext|>".
+
+- **chat_dialect() → const text::ChatDialect& noexcept**.
+
+## src/models/inkling2/prompt.cpp (37 строк)
+
+Реализация chat_dialect: static constexpr ChatDialect{name = "inkling2", framing = structured_header, effort_policy = passthrough, strip_generation_tags = false, require_template = false, add_generation_prompt = false, normalize_content_parts = true, trim_stream_text = false, probe_token = k_message_model, probe_token_alt = {}, turn_open = k_message_model, turn_close = k_end_message, text_channel = k_content_text, thinking_channel = k_content_thinking, tool_json_channel = k_content_invoke_tool_json, tool_text_channel = k_content_invoke_tool_text, tool_error_channel = k_content_tool_error, think_open = "<think>", think_close = "</think>", tool_open/close = {}, required_stops = {k_end_sampling, k_endoftext, k_message_user, k_message_system, k_message_tool}, optional_stops = {}, grammar_hard_stops = {k_end_sampling, k_endoftext}, image_placeholder = k_image_placeholder, fallback_image_placeholder_id = k_image_placeholder_token_id}.
+
+## src/models/inkling2/vision.h (52 строки)
+
+Интерфейс vision-энкодера Inkling2. `seppia::models::inkling2`. Зависит от cuda/buffer.h, models/common/vision.h, inkling2/vision_layout.h, seppia/{gpu_facts,types}.h, weights/tile_layout.h. Forward-decl nn::Ctx.
+
+### Структуры и класс
+- **VisionWeights** — {VisionArch arch = VisionArch::production(); vision_host::WeightStorage storage; array<float, kernels::vision::k_rope_freqs> inv_freq; VisionLayout layout}.
+- **VisionEncoder** — ctor(**path, Facts, Paths, optional<QuantFormat> fmt, Stream, allow_resident = false, grant = nullopt, llm_hidden = k_hidden**); **encode(rgb, height_px, width_px, q8_ws = {}) → DeviceBuffer**; **measure_image(height_px, width_px) → ImageMemory**. Приватно: emit_encode_pass(Ctx&, rgb_src, height_px, width_px, out_dev, streamer) → size_t. Поля: stream_, facts_, paths_, weights_ (VisionWeights), streamer_ (LayerStreamer).
+
+## src/models/inkling2/load_host.h (50 строк)
+
+Хост-загрузка Inkling2. `seppia::models::inkling2`. Зависит от weights/io/checkpoint.h, inkling2/{arch,names}.h.
+
+- **EmbeddingShape** — {size_t row_bytes; int rows}.
+- **resolve_arch(bundle, cfg) → ArchParams**.
+- **embedding_shape(src, arch = production()) → EmbeddingShape**.
+- **open_adapters(bundle, embed_rows, files, arch = production()) → lora::Stack**.
+- **find_tensor(bundle, role (TensorRole), layer = −1, arch = production()) → const TensorInfo***.
+- **require_tensor(bundle, role, layer = −1, arch) → const TensorInfo&**.
+- **read_role_f32(bundle, role, layer = −1, arch) → vector<float>**.
+- **read_rel_proj_f32(bundle, layer, arch) → vector<float>**.
+- **read_sconv_static_f32(bundle, role, layer, arch) → vector<float>**.
+- **read_sconv_weight_f32(bundle, role, layer, expected_channels, arch) → vector<float>**.
+- **read_message_queries_f32(bundle, arch) → vector<float>**.
+- **can_fuse_wproj_segments(bundle, segs) → bool**.
+
