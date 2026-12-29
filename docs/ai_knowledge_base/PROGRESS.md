@@ -679,8 +679,8 @@
 - [x] src/text/chat_stream.cpp
 - [x] src/text/chat_tool.cpp
 - [x] src/text/chat_tool.h
-- [ ] src/text/grammar.cpp
-- [ ] src/text/grammar.h
+- [x] src/text/grammar.cpp
+- [x] src/text/grammar.h
 - [ ] src/text/jinja.cpp
 - [ ] src/text/jinja.h
 - [ ] src/text/limits.h
