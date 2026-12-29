@@ -188,3 +188,16 @@ PLE:       k_ple_layer=1, embed_dim=2048, ngram_size=3, heads_per_ngram=8,
 
 - 5070 = CC 12.0: доступны `SEPPIA_HAS_SM120_FAMILY` ветки (block-scaled mxf8f6f4 MMA, e4m3/e2m1 hardware cvt при CUDA ≥13.1/13.2), но **не** `sm_120a`-специфичные цели CMake (`SEPPIA_HAS_SM120A_ENABLED` требует `120a/120f` в arch-списке; пресет `sm120` ставит `120`) — ядра `*_120a.cu` (block_gemm, wgemm_mxfp4/mxfp8/nvfp4_bf16tc_120a, qsa_select_120a, gqa_prefill_sparse_120a, nvfp4_quant_120a) **не компилируются** в пресете `sm120`; диспетчер откатывается на generic-пути (`quant_dispatch` caps, `moe.h` caps, `paths`). Это первый кандидат на проверку при «скорость упала после обновления»: сравни `pick_*_path()` hit_count и `perf_gates` (`decode_graph`, `moe_mma`, `l2_hints`) в `[seppia:perf]`-телеметрии.
 - Hot decode-путь: `attn::decode` → `gqa_decode*`/`decode_seal*` (зависит от KV-формата), MoE → `wgemm*`/`s8tc*`, head → `topk_lm_head`/`pruned_unembed`.
+---
+
+## 12. Аддендум: верификация по факту (2026-12-30, main `32d68a3c`, RTX 5070)
+
+**§11 требует поправки.** Утверждение, что ядра `*_120a.cu` не компилируются в пресете `sm120`, коду не соответствует: regex архитектур в `CMakeLists.txt` (`^(12[01])(a|f)?(-(real|virtual))?$`) матчит и голое `120`, `SEPPIA_HAS_SM120A_ENABLED` включается (CUDA ≥ 12.8), а `seppia_configure_120a_target()` собирает object-lib `*_120a` как `120f-real` (CUDA ≥ 12.9 + CMake ≥ 3.31.8), `-gencode compute_120a/sm_120a` (CMake < 3.31) либо `120a-real` (прочее). Эмпирическое подтверждение с работающего сервера (`build/perf120a`, CUDA 13.5): `/v1/stats` → `precision: "...[sm120a]"`, `perf_gates.moe_mma = ON`.
+
+**Hardware cvt уже внедрён.** При CUDA 13.5 доступны `SEPPIA_HAS_BLACKWELL_E2M1_BF16_CVT` / `SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT`; `kernels/common/nvfp4_quant.cuh` содержит цепочку `cvt.rn.bf16x2.e2m1x2` → `cvt.rn.f16x2.e2m1x2` → fallback. LUT `k_e4m3_to_s8_q4` в `kernels/moe/wgemm_int8.cu` остаётся (холодный путь; замена — только после замеров).
+
+**Переезды структуры (wave5).** Spill: `src/models/common/spill*` → `src/moe/spill.{h,cpp}`; модель кроссовера в `src/moe/isa.{h,cpp}` (`CrossoverInput` isa.h:401, `compute_crossover_tokens` isa.cpp:129, `is_pinned_hybrid_spill_profitable` isa.cpp:154). Хуки `pending_spill_settle_rows` / `next_spill_settle_rows` больше не существуют. Prefill-prefetch есть (`schedule_prefetch_into`, банки/волны); кросс-слоевой prefetch промахов во время decode (задача I1) не реализован.
+
+**Аудит SM-awareness (2026-12-30).** `gemv_native.cu`, `up_fast.cuh` — `pick_persistent_grid(..., facts.sms, ...)`; `s8tc*.cu`, `mx_decode.cu` — `eff_sms`/`sms` в split-k; `qsa_select.cu`, `pruned_unembed.cu`, `dflash2/q4_topk.cu` — per-device кэш SM; `gqa_decode.cu` — `args.sms`; `kv_resident.cu` — с ветки `perf/sm-aware-grid-sizing` (commit `9651a08d`): `kv_resident_default_ctas(sms)` вместо константы 128. GDN `recurrent.cu`: grid `v_heads × head_dim/k_cta_rows` (~256 CTA на Qwen4) — уже распараллелен.
+
+**L2 persist.** Гейт `src/cuda/l2_window.h:214`: отказ при `total_state_bytes * 10 > l2_bytes * 9` («state exceeds L2») — на целевой машине это и есть `l2_persist=OFF` в телеметрии (состояние GDN 30 слоёв, ~60 МБ fp32, выше 90% L2 карты). Windowing persist (`hit_ratio`, `access_policy_max_window`) в коде уже есть, но гейтом не достигается; ослабление гейта — только после A/B-замеров.

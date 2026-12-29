@@ -205,3 +205,12 @@ HTTP-поток (serve/reactor.cpp, shard_loop) ──handle──▶ engine/sch
 | HTTP-задержка/SSE | serve/reactor.cpp (shards, pump_sse), serve/pipeline.cpp (Zdr) |
 | graph replay пропал | cuda/graph.h, SEPPIA_CUDA_GRAPHS, `[seppia:perf]` decode_graph=OFF |
 | spills на sm_120 | kernels/*_120a.cu, check_spills.py, arch.cuh/mma.cuh |
+---
+
+## 8. Статус-аддендум (2026-12-30, main `32d68a3c`)
+
+- Эмпирическая проверка на RTX 5070 (рабочий `build/perf120a`, CUDA 13.5): `moe_mma=ON`, все графы ON, `l2_persist=OFF` («state exceeds L2», `cuda/l2_window.h:214`), spill активен в режиме `gpu` (11.7 ГБ экспертов вне GPU, 40/40 слоёв, MoE-кэш 90/96), scratch ≈1.25 ГБ, KV seal2 до 511760 токенов. Подробности — в `03_COMPUTE_KERNELS_AND_ARCHITECTURES.md` §12.
+- Тезис §5/§11 (03) о некомпиле `*_120a` в пресете `sm120` опровергнут: regex архитектур матчит и голое `120`.
+- Апстрим уже-incorporated: SM-aware grid'ы (`pick_persistent_grid`, `eff_sms`, per-device кэши SM), hardware e2m1/e4m3 cvt с fallback (`nvfp4_quant.cuh`), динамический crossover и profitable-гейт (`moe/isa.cpp`), prefill-prefetch (`schedule_prefetch_into`).
+- Остаток резерва (требует nsys/ncu и A/B): кросс-слоевой prefetch промахов во время decode (I1), m-aware `require_profitable` (I4), windowing L2 persist под состояние GDN, rewrite GQA-decode (KV-трафик ÷8).
+- Grid'ы `kv_resident`: SM-aware (ветка `perf/sm-aware-grid-sizing`, commit `9651a08d`).
