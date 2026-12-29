@@ -54,10 +54,10 @@
 - [x] src/cli/suffix_build.cpp
 - [x] src/cli/validate_core.cpp
 - [x] src/cli/validate_core.h
-- [ ] src/cli/validate.cpp
-- [ ] src/cli/warm.cpp
-- [ ] src/cli/warm.h
-- [ ] src/cli/warmup.cpp
+- [x] src/cli/validate.cpp
+- [x] src/cli/warm.cpp
+- [x] src/cli/warm.h
+- [x] src/cli/warmup.cpp
 - [x] src/core/bump.h
 - [x] src/core/checked.h
 - [x] src/core/check.h
