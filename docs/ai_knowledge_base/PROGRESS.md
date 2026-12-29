@@ -357,7 +357,7 @@
 - [x] src/models/common/dflash2/config.cpp
 - [x] src/models/common/dflash2_config.h
 - [x] src/models/common/dflash2/forward.cpp
-- [ ] src/models/common/dflash2/graph.cpp
+- [x] src/models/common/dflash2/graph.cpp
 - [ ] src/models/common/dflash2.h
 - [ ] src/models/common/dflash2/internal.h
 - [ ] src/models/common/dflash2/kernels/attn.cu
