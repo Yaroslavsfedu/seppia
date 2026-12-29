@@ -603,7 +603,7 @@
 - [x] src/models/qwen4/kernels/ple_tree.h
 - [x] src/models/qwen4/kernels/slots.cu
 - [x] src/models/qwen4/load.cpp
-- [ ] src/models/qwen4/mtp/forward.cpp
+- [x] src/models/qwen4/mtp/forward.cpp
 - [ ] src/models/qwen4/mtp.h
 - [ ] src/models/qwen4/mtp/load.cpp
 - [ ] src/models/qwen4/ple.cpp
