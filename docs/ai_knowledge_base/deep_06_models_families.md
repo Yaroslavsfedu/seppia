@@ -2128,3 +2128,109 @@ SEPPIA_CHECK(first_logits_dev != null, "inkling2::run_spec_decode: null logits")
 - SpecRoundHook auto_grow_hook{}; hook == null → auto_grow_hook.before_round = [this](pos, max_toks): want = min(cfg_.max_ctx_tokens, pos + max_toks); want > mapped_ctx → (void)grow_kv_pages(math::ceil_div(want, k_page_tokens)); return true. hook = &auto_grow_hook.
 - return spec::Verify::run(target, first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids, drafter, on_tokens, cancel, prompt_ids, hook).
 
+## src/models/muse_glimmer/muse_glimmer.h (7 строк)
+
+`namespace seppia::models::muse_glimmer`: единственное объявление `void register_family();` — точка регистрации семейства в models/common/registry.cpp.
+
+## src/models/muse_glimmer/arch.h (480 строк)
+
+Архитектурные константы и параметры Muse-Glimmer (мультимодальный ViT+LLM). `seppia::models::muse_glimmer`. Зависит от core/{bump,math}.h, kernels/attn/gqa_qsa.h, kernels/head/pruned_unembed.h, models/common/batch.h, weights/layout.h, muse_glimmer/kernels.h, seppia/{engine,kv,model_config}.h.
+
+### Константы
+- k_family_name = "muse_glimmer"; k_supported_kv_formats = "bf16, fp8, int8, seal4, seal42, seal3, seal2".
+- Дефолты LLM: k_default_hidden = 6656; k_default_layers = 52; k_default_q_heads = 32; k_default_kv_heads = 2; k_default_head_dim = 128; k_default_inter_size = 19968; k_default_vocab_size = 202048; k_default_sliding_window_tokens = 2048; k_default_full_attn_interval = 4; k_default_max_pos_tokens = 1048576.
+- Дефолты float: k_default_rope_theta = 500000.0f; k_default_rms_norm_eps = 1e-5f; k_default_post_norm_eps = 1e-8f; k_default_qk_scale_factor = 3.87f; k_default_output_multiplier = 0.19611613513818404f; k_default_final_logit_softcapping = 20.0f.
+- Сэмплинг: k_default_temperature = 1.0f; k_default_top_p = 0.95f; k_default_top_k = 64.
+- Токены: k_bos_token_id = 200000; k_eos = 200001; k_eom = 200007; k_eot = 200008; k_pad = 200018; k_start = 200022; k_message = 200023; k_image_start = 200080; k_image_end = 200081; k_video_start = 200082; k_video_end = 200083; k_video_sep = 200086; k_video_token = 200091; k_image_token = 200092; k_mask_token = 201818.
+- Vision: k_vision_layers = 50; k_vision_hidden = 1536; k_vision_heads = 16; k_vision_head_dim = 96; k_vision_inter_size = 8960; k_vision_patch_size = 14; k_vision_patch_temporal = 2; k_vision_merge_size = 2; k_vision_pos_emb_size = 32; k_vision_max_tokens = 4096; k_vision_rope_theta = 10000.0f; k_vision_norm_eps = 1e-5f.
+- Прочее: k_final_norm_is_centered = false; k_default_checkpoint_slots = 16; k_max_decode_m = 16; k_max_step_rows = 128.
+- **pick_step_row_bucket(rows) → uint8** — пороги: ≤1→1, ≤2→2, ≤4→4, ≤8→8, ≤12→12, ≤16→16, ≤24→24, ≤32→32, ≤48→48, ≤64→64, ≤96→96, иначе 128.
+
+### Структуры
+- **StepInDev** — {int32 tokens[128]; int64 pos[2]; int32 active_rows = 1; int32 active_slots = 1; const int32* dev_draft_tokens = null; int32 dev_draft_stride = 0; const kernels::TreeSpec* dev_draft_slot_trees = null; int8 draft_src_idx[128]}. static_assert trivially_copyable && !polymorphic.
+- **PrefillIoLayout** — {size_t tok_off, emb_off, total_bytes}.
+- **layout_prefill_io(target, hidden) → PrefillIoLayout** — rows = max(target, 64); row_bytes = max(1, hidden)·2; Bump pb; tok_off = bump_offset(rows·4); emb_off = bump_offset(rows·row_bytes); total_bytes = pb.offset.
+- **batch_branch_mode(num_swa, kv_fmt) → BranchMode** — (num_swa > 0 || kv::is_sealed(kv_fmt)) ? checkpointed : any_page.
+- **batch_checkpoint_slots(pool_initialized, allocated_checkpoint_slots, num_swa, kv_fmt) → int** — pool_initialized → allocated; иначе batch_branch_mode == checkpointed ? k_default_checkpoint_slots : 0.
+- **is_default_sliding_layer(layer_idx, full_interval = 4) → bool** — layer_idx < 0 → false; full_interval > 0 ? ((layer_idx + 1) % full_interval != 0) : true. (Последние 4 слоя полные.)
+- **is_supported_kv_format(fmt)** → kernels::attn::gqa_supports_kv_format(fmt).
+- **default_kv_format(has_fp8)** → has_fp8 ? fp8 : int8.
+- **swa_ring_slot_bytes(sliding_layers, sliding_window_tokens, kv_heads, head_dim) → size_t** — любой ≤ 0 → 0; иначе layers·2·window·kv_heads·head_dim·2.
+
+### ArchParams
+Поля (все с дефолтами из констант выше): hidden, num_layers, q_heads, kv_heads, head_dim, inter_size, vocab_size, sliding_window_tokens, full_attn_interval, max_pos_tokens, rope_theta, rms_norm_eps, post_norm_eps, qk_scale_factor, output_multiplier, final_logit_softcapping, rope_kind = neox, has_centered_layer_norms = true, has_vision = false, image_token_id = k_image_token_id, vector<uint8> is_sliding, vector<float> layer_rope_theta.
+- q_dim() = q_heads·head_dim; kv_dim() = kv_heads·head_dim; qkvg_dim() = 2·q_dim + 2·kv_dim; gqa() = kv_heads > 0 ? q_heads / kv_heads : 0.
+- **populate_default_schedule()** — count = max(num_layers, 0); resize оба вектора; по i: sliding = is_default_sliding_layer(i, full_attn_interval); is_sliding[i] = sliding; layer_rope_theta[i] = sliding ? rope_theta : 0.0f. (SWA-слои получают RoPE, глобальные — NoPE.)
+- num_sliding_layers() — подсчёт ненулевых флагов; num_full_layers() = size − sliding; layer_is_sliding(idx) — границы → false, иначе флаг != 0; rope_theta_for(idx) — границы → 0; layer_uses_rope(idx) = theta > 0.
+- **validate()** — бросает std::invalid_argument("muse_glimmer: …") при: любое из {hidden, num_layers, q_heads, kv_heads, head_dim, inter_size, vocab_size, max_pos_tokens} ≤ 0; q_heads % kv_heads != 0; head_dim % 2 != 0; rms_norm_eps/post_norm_eps/qk_scale_factor/output_multiplier не finite или ≤ 0; final_logit_softcapping не finite или < 0; rope_theta не finite или < 0; rope_kind не neox/interleaved; is_sliding/layer_rope_theta.size() != num_layers; флаг is_sliding > 1; theta не finite/отрицателен; SWA-слой с sliding_window_tokens ≤ 0 или theta ≤ 0; глобальный слой с theta != 0 ("must use NoPE").
+- **to_model_config() → ModelConfig** — копирование полей; num_visits = num_layers; full_visits = num_full_layers(); sliding_visits = num_sliding_layers(); vocab_padded = vocab_size; rotary_dim = head_dim; max_position_embeddings = orig_max_pos = max_pos_tokens.
+- **default_arch_params()** — ArchParams{} + has_vision = true + populate_default_schedule().
+- **default_model_config()** — ModelConfig из дефолтов; has_vision = true.
+- **default_sampling()** — Sampling{temperature = 1.0, top_p = 0.95, top_k = 64}.
+
+### Оценки арены
+- **swa_ring_slot_bytes(arch)** — overload через num_sliding_layers/sliding_window_tokens/kv_heads/head_dim.
+- **estimate_seal_stash_arena_bytes(arch, fmt)** — !is_sealed(fmt) || num_full ≤ 0 → 0. seal_row_bytes = 2·kv_heads·head_dim·2; seal_layer_bytes = align(k_max_step_rows·seal_row_bytes, 256); return num_full·seal_layer_bytes.
+- **estimate_swa_stash_arena_bytes(arch)** — num_swa ≤ 0 → 0. stash_plane_b = align(k_max_step_rows·kv_dim·2, 256); desc_b = align(num_swa·sizeof(SwaLayerRingArgs), 256); return num_swa·2·stash_plane_b + desc_b.
+- **estimate_slot_meta_fixed_bytes()** — Bump mb: offset(rows·4); offset(k_max_batch_tree_slots·sizeof(TreeSpec)); return mb.offset.
+- **estimate_fixed_io_arena_bytes(arch)** — v = max(0, vocab_size); hidden = max(1, hidden); bitmask_words = ceil_div(v, 32); bitmask_stride_words = align(bitmask_words, 8); head_ws = kernels::head::workspace_bytes(k_max_step_rows); head_scratch = max(scratch_bytes, 4096); head_counter = max(counter_bytes, 256). Bump fb последовательно: sizeof(StepInDev); 2·8; rows·hidden·2; rows·hidden·2; k_max_decode_m·v·4; rows·4; rows·k_max_top_k·4; rows·k_max_top_k·4; sizeof(AcceptResult); head_scratch; head_counter; k_max_decode_m·bitmask_stride_words·4; sizeof(TreeSpec); sizeof(TreeCommit); k_max_commit_tokens·4. return fb.offset.
+- **estimate_taps_arena_bytes(arch, tap_count, max_rows = 128)** — tap_count ≤ 0 → 0; rows = max(128, max_rows); row_bytes = tap_count·max(1, hidden)·2; return align(rows·row_bytes, 256).
+- **estimate_prefill_taps_arena_bytes(arch, chunk_tokens, tap_count)** — tap_count ≤ 0 || chunk_tokens ≤ 0 → 0; return chunk_tokens·tap_count·max(1, hidden)·2.
+- **estimate_bound_arena_bytes(arch, prefill_chunk_tokens, tap_count)** — swa_stash + slot_meta + fixed_io + prefill_io (layout_prefill_io(max(1, chunk), hidden).total_bytes) + taps + prefill_taps.
+
+## src/models/muse_glimmer/internal.h (391 строк)
+
+Внутренний интерфейс Model Muse-Glimmer. Зависит от cuda/{arena,heap,buffer,stream}.h, core/perf.h, kernels/{attn/gqa_qsa, common/slot_input, common/tree_spec, head/head}.h, models/common/{graph,head_policy,kv_lifecycle,model,pruned_head,sampler,spec/pending_commits,spec/policy,spec/verify,step_graph}.h, muse_glimmer/{arch,kernels,probe}.h, nn/{ctx,head,linear,mlp,norm}.h, seppia/{draft,kv,model_config,weights,weights_policy}.h, cuda_bf16.h.
+
+### Константы и enum
+- k_kv_grow_init_tokens = 16384; k_step_graph_cache_cap = 320; k_pinned_h2d_i32_ring_cap = 16384.
+- **enum StepFlags : uint8_t** — k_step_paged_kv = 1; k_step_has_edit = 2; k_step_defer_swa = 4; k_step_tree_verify = 8; k_step_record_taps = 16; k_step_swa_staged = 32; k_step_batch_tree = 64.
+- **StepOutDev** — {int32 argmax_tokens[128]; kernels::TreeCommit tree_commit}. static_assert trivially_copyable && !polymorphic.
+- **BlockWeights** — {const float* attn_norm/post_attn_norm/ffn_norm/post_ffn_norm = null; weights::Dense qkvg/w_q/w_k/w_v/w_gate/o_proj; nn::Mlp mlp; bool is_sliding = true; float rope_theta = 0; int swa_idx = −1; int full_idx = −1}.
+- **KvLayerBytes** — {size_t k/v/aux = 0; sum() = k + v + aux}.
+- **single_full_layer_kv_bytes(fmt, tokens, arch) → KvLayerBytes** — {gqa_k_bytes, gqa_v_bytes, gqa_aux_bytes}(fmt, tokens, arch.kv_heads, arch.head_dim).
+
+### class Model final : public models::Model
+- Публичные: Model(cfg, edit_plan); ~Model override. config() → model_; arch() → arch_; facts() → cfg_.facts; paths() → cfg_.profile.precision.paths; stream(); edit_plan(); resolved_policy(); model_hash(); family_name() → k_family_name; default_model_id() → "muse-glimmer-1.5-30b"; family_caps(); vocab_size() → model_.vocab_size; max_ctx_tokens() → kv_.max_ctx; kv_format(); kv_bytes_for(ctx); has_vision() → vision_ != null; pruned_unembed_active() → pruned_unembed_.ready; vision_grid(); vision_encode_scratch_bytes(images); has_drafter() → drafter_ != null; has_width(m) → 1 ≤ m ≤ k_max_decode_m; verify_widths(); shared_drafter_weights(); bind_drafter(); batch_spec(); working_arenas() → arena_backings(decode_scratch_, prefill_io_arena_, prefill_taps_arena_, fixed_io_arena_); init_batch_pool(cfg); warm_batch_graphs(slot_buckets, verify_row_buckets, vram_floor); grow_kv_pages(target, min_target); shrink_kv_pages(target, release_to_driver); clamp_max_ctx_tokens; reset_state(); reset_slot(id); set_slot_pages; set_slot_modifiers; copy_slot; copy_kv_pages; sample_slot_logits; sample_logits_row; step_batch(req); prepare_transfer; describe_state_bundle; finalize_unpack; apply_slot_metadata; set_inputs(tokens, position); run_step(m); run_step_eager(m); run_greedy_step1(); decode_logits(token, position); prefill(req, drafter); supports_paged_solo_spec() → true; supports_sliced_vision() → true; run_spec_decode(…); copy_logits_to_host; can_sleep_to_ram() → weight_heap_.can_park_to_host(); sleep_to_ram(ram_floor); wake_from_ram(); clear_caches(); invalidate_graphs() → invalidate_step_graphs(); kv_memory_stats(); flush_pending_swa_if_needed(s); make_gqa_commit_target(); invalidate_step_graphs() → step_graphs_.clear(stream); step_graph_captures(); step_graph_cache_size().
+- **make_lm_head() → nn::LmHead** — {w = lm_head_, facts, paths, output_multiplier = arch_.output_multiplier, softcap = arch_.final_logit_softcapping, valid_vocab = arch_.vocab_size}.
+- **make_step_key(bucket_rows, bucket_slots, head_path, step_kind, flags, family_bits = 0) → model::StepKey** — {bucket_rows u16, bucket_slots u16, head_kind u8, step_kind u8, kv_format u8, flags, kv_generation = kv_.generation, device_index, active_lora_hash, edit_plan_hash, family_bits}.
+- **forward_step(c, step_flags, rows, pos0, pos_dev, tok_dev, embed_override, slots_dev, bucket_slots, is_prefill, defer_swa, block_table, max_pages, skip_head, prefill_last, head_args, y_final_out, slot_id = 0, taps_out = null, tree_spec_dev = null, embed_already_normed = false) const** — основной проход декода/префилла.
+- run_or_replay_step(key, allow_graph, emit); stage_step_in(s); upload_i32_pinned(dst_dev, src_host, s).
+- Приватные: load_weights(); allocate_state_core(max_ctx_tokens, max_slots, reserved_kv_pages, initial_kv_pages, checkpoint_slots, max_verify_rows = 0); ensure_mapped_ctx(needed); effective_prefill_chunk_tokens(); measure_prefill_scratch_bytes(target); ensure_prefill_scratch(chunk); measure_and_alloc_decode_scratch(); embed_tokens_to_bf16(c, tok_dev, host_tokens, rows, out); ensure_taps_buffers(); ensure_prefill_taps_cap(rows); slot0_block_table(); make_elastic_kv_args(aux_streams); run_solo_verify_step(req); commit_solo_spec_state(sc).
+- Поля: cfg_ (RuntimeConfig); arch_; model_ (ModelConfig); edit_plan_; stream_ (cuda::OwnedStream); device_index_ = 0; weight_heap_ (cuda::Heap); embed_mapped_ (MappedHost); embed_pinned_ (PinnedHost); embed_ (Dense); embed_on_host_/embed_uva_mapped_ = false; output_norm_ (const float*); lm_head_; blocks_ (vector<BlockWeights>); resolved_policy_; model_hash_/active_lora_hash_ = 0; has_vision_weights_ = false; kv_ (model::PagedKv); slots_ (model::KvSlots); num_swa_ = 0; kv_grow_active_/batch_pool_initialized_ = false; swa_ring_arena_ (Arena); swa_k_ring_/swa_v_ring_ (vector<void*>); swa_ring_slot_stride_bytes_ = 0; swa_stash_arena_; swa_k_stash_/swa_v_stash_; dev_swa_descs_ (kernels_mg::SwaLayerRingArgs*); swa_stash_max_rows_ = 0; pending_swa_ (spec::PendingCommits); kv_fixed_arena_; seal_stash_arena_; seal_kv_stash_ (array<void*, k_max_full_visits>); slot_meta_arena_; q8_workspace_ (DeviceBuffer); decode_scratch_min_bytes_ = 0; dev_batch_tokens_; dev_batch_slot_trees_; dev_batch_logits_; batch_logits_rows_ = 0; batch_sampler_ (models::Sampler); fixed_io_arena_; step_in_dev_; dev_swa_staged_pos_; step_io_ (model::StepIo<StepInDev, StepOutDev>); dev_embed_stage_; dev_y_final_; dev_logits_; dev_argmax_; dev_topk_ids_; dev_topk_vals_; dev_accept_ (head::AcceptResult*); head_scratch_/head_scratch_bytes_; head_counters_/head_counter_bytes_; dev_bitmask_; bitmask_words_/bitmask_stride_words_; dev_tree_spec_/dev_tree_commit_/dev_tree_emitted_; decode_scratch_; prefill_io_arena_; prefill_tok_dev_; prefill_emb_dev_; prefill_chunk_cap_ = 0; io_pinned_ (PinnedHost); host_out_token_pinned_; host_batch_tokens_pinned_; host_accept_pinned_; host_tree_commit_pinned_; host_tree_emitted_pinned_; host_batch_slot_trees_pinned_; host_solo_accepted_pinned_; host_solo_error_pinned_ (SlotError*); host_h2d_i32_ring_pinned_; host_h2d_i32_ring_pos_ = 0; host_bitmask_pinned_; solo_draft_cost_ (draft::DraftCostModel); taps_arena_; dev_taps_; dev_taps_max_rows_/dev_taps_num_taps_ = 0; prefill_taps_arena_; dev_prefill_taps_; dev_prefill_taps_cap_rows_ = 0; pruned_unembed_ (model::PrunedHead); cur_pos_ = 0; last_set_tokens_[128]; vision_ (unique_ptr<VisionEncoder>); drafter_; tap_slot_ (vector<int>); num_taps_ = 0; graphs_enabled_ = true; verify_widths_{1..16}; step_graphs_ (model::StepGraphCache<monostate, 320>); step_graph_captures_ = 0.
+
+## src/models/muse_glimmer/kernels.h (76 строк)
+
+Объявления семейных CUDA-ядер. `namespace seppia::models::muse_glimmer::kernels_mg`. Зависит от kernels/common/{slot_input,tree_spec}.h, seppia/{edit_visit,types}.h.
+- **swa_ring_write_one(k_src_bf16, v_src_bf16, k_ring_bf16, v_ring_bf16, pos0, pos_dev, window, kv_heads, head_dim, stream)** — запись одной пары K/V в SWA-кольцо.
+- **swa_ring_stage_tail_and_new(k_ring, v_ring, k_new, v_new, k_stage, v_stage, pos0, pos_dev, staged_pos_dev, tokens, window, kv_heads, head_dim, stream)** — staging хвоста кольца + новых токенов.
+- **swa_ring_commit_range(k_new, v_new, k_ring, v_ring, pos0, pos_dev, count, commit_dev, window, kv_heads, head_dim, stream)** — commit диапазона по TreeCommit.
+- **struct SwaLayerRingArgs** — {const void* k_stash/v_stash = null; void* k_ring_base/v_ring_base = null}.
+- **swa_ring_commit_layers(descs_dev, num_layers, pos0, pos_dev, count, commit_dev, window, kv_heads, head_dim, stream)** — commit по всем SWA-слоям.
+- **swa_ring_write_slots(k_src, v_src, k_ring_base, v_ring_base, ring_slot_stride_bytes, slots_dev, bucket_slots, max_rows, window, kv_heads, head_dim, stream)** — запись слотов batch-режима.
+- **swa_ring_commit_slots_layers(descs_dev, num_layers, ring_slot_stride_bytes, slots_dev, slot_accepted_dev, slot_commits_dev, bucket_slots, max_rows, window, kv_heads, head_dim, stream)** — commit слотов по слоям.
+- **apply_edit_bf16(x_bf16, rows, hidden, visit, stream)** — применение weights::edit::Visit к bf16-тензору.
+- **post_norm_add_pre_norm_bf16(sub_bf16, residual_io_bf16, next_norm_out_bf16, post_w, post_eps, pre_w, pre_eps, rows, hidden, stream)** — fused post-norm add + pre-norm.
+- **vit_patchify_bf16(rgb_norm_f32, patches_bf16, grid_h, grid_w, patch_size, stream)** — ViT patchify.
+- **vit_add_pos_emb_bilinear_bf16(x_bf16, pos_table_bf16, grid_h, grid_w, table_side, hidden, stream)** — билинейная интерполяция positional embeddings.
+- **vit_rope_2d_axial_bf16(q_bf16, k_bf16, grid_h, grid_w, heads, head_dim, rope_theta, interleaved_rope, stream, qkv_stride = 0)** — 2D axial RoPE для Q/K.
+- **vit_attn_bf16_f32accum(q_bf16, k_bf16, v_bf16, out_bf16, grid_h, grid_w, heads, head_dim, window_patches, stream, qkv_stride = 0)** — ViT attention с f32-аккумуляцией.
+- **vit_pixel_shuffle_2x2_bf16(src_bf16, dst_bf16, grid_h, grid_w, hidden, stream)** — pixel shuffle 2×2 (merge).
+
+## src/models/muse_glimmer/names.h (108 строк)
+
+Отображение HF/GGUF-имён тензоров. `seppia::models::muse_glimmer`. Зависит от weights/io/checkpoint.h, lora/lora.h, muse_glimmer/arch.h.
+- **enum class HfNormLayout : uint8_t** — canonical = 0; legacy = 1.
+- **enum class NormRole : uint8_t** — none = 0; pre_attn; post_attn; pre_ffn; post_ffn; final_norm; q_norm; k_norm.
+- **MappedKey** — {string canonical; int layer_idx = −1; NormRole norm_role = none; bool is_scale/is_input_scale/is_vision/is_ignored = false}.
+- **is_centered_hf_norm(role) → bool** — pre_attn/post_attn/pre_ffn/post_ffn → true; none/final_norm/q_norm/k_norm → false.
+- **norm_eps_for(role, params) → float** — post_attn/post_ffn → params.post_norm_eps; иначе params.rms_norm_eps.
+- **is_ignored_key(key) → bool**; **is_vision_key(key) → bool**.
+- **detect_hf_norm_layout(keys) → HfNormLayout** — автодетект canonical/legacy по именам ключей.
+- **map_key(key, params, layout_override = nullopt) → optional<MappedKey>**.
+- **build_safetensors_key_map(keys, params) → unordered_map<string, string>**.
+- **gguf_block_key(layer_idx, suffix) → string**.
+- **can_fuse_parts(bundle, names, check_input_scale) → bool**.
+- **struct WeightNames** — {bool gguf/has_vision/fuse_qkvg/fuse_gate_up; WeightNames(bundle, arch); resolve(hf, gguf_name) → string; layer(index, hf_suffix, gguf_suffix) → string; private unordered_map keys_}.
+- **open_adapters(arch, names, files) → lora::Stack**.
+

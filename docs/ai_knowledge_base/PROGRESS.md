@@ -522,17 +522,17 @@
 - [x] src/models/inkling2/vision.cpp
 - [x] src/models/inkling2/vision.h
 - [x] src/models/inkling2/vision_layout.h
-- [ ] src/models/muse_glimmer/arch.h
+- [x] src/models/muse_glimmer/arch.h
 - [ ] src/models/muse_glimmer/batch.cpp
 - [ ] src/models/muse_glimmer/forward.cpp
-- [ ] src/models/muse_glimmer/internal.h
-- [ ] src/models/muse_glimmer/kernels.h
+- [x] src/models/muse_glimmer/internal.h
+- [x] src/models/muse_glimmer/kernels.h
 - [ ] src/models/muse_glimmer/kernels/ops.cu
 - [ ] src/models/muse_glimmer/load.cpp
 - [ ] src/models/muse_glimmer/muse_glimmer.cpp
-- [ ] src/models/muse_glimmer/muse_glimmer.h
+- [x] src/models/muse_glimmer/muse_glimmer.h
 - [ ] src/models/muse_glimmer/names.cpp
-- [ ] src/models/muse_glimmer/names.h
+- [x] src/models/muse_glimmer/names.h
 - [ ] src/models/muse_glimmer/probe.cpp
 - [ ] src/models/muse_glimmer/probe.h
 - [ ] src/models/muse_glimmer/prompt.cpp
