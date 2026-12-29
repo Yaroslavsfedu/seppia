@@ -3192,3 +3192,105 @@ Legacy Completions API (не-чат): парсинг запроса и JSON-от
 - **recent_request_count()** — под history_mu_: recent_requests_.size().
 - **close_all_sse()** — под hub_->mu: closed = true; targets.swap(subscribers). По sub: под sub->mu: closed = true; frames.clear(). handle.wake_sse().
 - **history_json(metrics) → Json** — под history_mu_: samples_copy, requests_copy, cold/hot MinMaxBucket, error = last_error_. samples_array/request_array через sample_to_json/request_to_json. percentiles: metrics → {ttft_s: percentiles_for(ttft_histogram), itl_s, tpot_s}; иначе нули {p50: 0, p95: 0, p99: 0}. return {capacity, interval_s, count: samples_array.size(), samples, recent_requests, percentiles, minmax: {cold, hot}, error: error.empty() ? null : error}.
+
+## src/serve/http.h (47 строк)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от serve/{admin,chat,metrics,router,history}.h, cstdint/memory/string.
+
+### class Server (pimpl)
+- ctor(ModelRouter& router, ServerOptions options = {}); ~Server() noexcept; copy deleted.
+- bool bind(const string& host, int port); int port() const noexcept; int admin_port() const noexcept.
+- bool listen(); void start(); void set_ready(bool) noexcept; void start_drain(double timeout_s = 30.0) noexcept; void stop() noexcept.
+- ServerPhase phase() const noexcept; ServerStats stats() const noexcept; Metrics& metrics() noexcept; StatsHistory& stats_history() noexcept; RateLimit& rate_limit() noexcept; const Zdr& zdr() const noexcept; const Caches& caches() const noexcept; const string& model_id() const noexcept; int max_model_len() const noexcept.
+- Приватно: struct Impl; unique_ptr<Impl> impl_.
+
+## src/serve/http.cpp (900 строк)
+
+HTTP-сервер: маршрутизация fast/async, auth (API key/admin key), CORS, health-роуты, HTML UI, SSE events, lifecycle drain/stop. Неймспейс seppia::serve. Зависит от core/{log,os,parse}.h, serve/{admin_ui,auth,i18n,protocol,reactor,routes,telemetry,trace,web_ui}.h.
+
+### Анонимный неймспейс
+- **reject_reason_for_reactor_status(status)** — 411 → length_required; 413 → payload_too_large; 431 → header_too_large; 503 → server_busy; иначе bad_request.
+- **valid_header_token(s)** — пусто || size > 64 → false. Символы [a-zA-Z0-9-_] иначе false.
+- **format_cors_allow_headers(requested_headers)** — базовая строка: "Authorization, Content-Type, X-API-Key, X-Request-Id, X-Seppia-Cache-Namespace, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, openai-beta, openai-organization, openai-project, traceparent, x-stainless-arch, x-stainless-async, x-stainless-helper-method, x-stainless-lang, x-stainless-os, x-stainless-package-version, x-stainless-retry-count, x-stainless-runtime, x-stainless-runtime-version, x-stainless-timeout". requested пуст → вернуть. Иначе: seen = lower(trim) базовых токенов. По запрошенным токенам (split ','), added < 16: trim; !valid_header_token → skip; lower; не starts_with "x-stainless-" → skip; дубликат → skip; out += ", " + low; ++added.
+- **hosts_collide(a, b)** — norm: trim; снять [..]; ascii_lower. return la == lb || la == "0.0.0.0" || lb == "0.0.0.0" || la == "::" || lb == "::".
+- **parse_sse_limit(query)** — raw = parse_query_param(query, "n"); пуст → 0. from_chars; ec/ptr/val ≤ 0 → 0. return min(val, 10000).
+- **canonicalize_lora_dir(p)** — пуст → {}. canonical(p, ec); ec || !is_directory → invalid_argument "--lora-dir does not exist or is not a directory". return canon.
+- **collect_history_sample(router) → HistorySample** — ts_utc = utc_time_iso8601_ms(); ts_ms = system_clock ms. snapshots = router.list(). devices: по snapshot.device_indices (уникальные). По ready-снапшотам: running/waiting += queue. По ready && live.has_value(): kv_used_tokens = live.used_ctx_tokens; kv_max_tokens = live.max_ctx_tokens; batch_size = max(batch_size, batch_size_current); max_ctx > 0 → kv_l1_ratio = clamp(used/max, 0, 1); parking.host.budget > 0 → kv_l2_ratio = clamp(used/budget, 0, 1); parking.disk аналогично l3; last.decode_s > 0 && generated > 1 → decode_tok_s = (generated−1)/decode_s; prefilled = max(0, prompt − reused); prefill_s > 0 && prefilled > 0 → prefill_tok_s; spec_rounds > 0 → spec_accept_rate = accepted/rounds.
+  - sort devices. system_snapshot = telemetry::sample(devices.empty() ? 0 : devices[0]). ram_used/total, cpu_pct.
+  - devices пуст → push 0. По d: gpu_metrics = (d == devices[0]) ? system_snapshot.gpu : telemetry::sample_gpu(d). gpus.push_back(GpuHistorySample{device_index, vram_used/total, util_pct, mem_util_pct, temp_c, power_w, throttle_mask}).
+
+### struct Server::Impl
+- **ListenerRoutes final : HttpRoutes** — {Impl* owner; bool is_admin}. is_fast → owner->is_fast_route(request, is_admin). on_fast → owner->on_fast. on_async → owner->on_async(move(request), move(handle), is_admin). on_reject(status) → owner->metrics.record_rejection(reject_reason_for_reactor_status(status)).
+- Поля: ModelRouter& router; Metrics metrics; shared_ptr<StatsHistory> stats_history; RateLimit rate_limit; const string api_key/admin_api_key/cors_origin/admin_host/default_lang; const int configured_admin_port; const bool has_admin_listener/zdr/lazy_models; const int stats_interval_ms; const AsyncServerOptions http_opts; ServerGate gate; Chat chat; ListenerRoutes public_routes/admin_routes; unique_ptr<AsyncServer> public_server/admin_server; unique_ptr<Admin> admin; string bound_public_host; mutex stop_mu; condition_variable stop_cv; atomic<bool> cancel_grace_wait{false}; bool stop_in_progress/stopped/started; atomic<log::EntrySinkId> log_sink_id{0}; mutex admin_cancel_mu; vector<weak_ptr<atomic<uint8>>> admin_cancels.
+- **Impl(router, options)** — stats_history = StatsHistory(capacity, interval, zdr). rate_limit(rpm, tpm). api_key/admin_api_key/cors_origin из options. admin_host = options.admin_host.empty() ? "127.0.0.1" : оно. default_lang = empty ? "en" : оно. configured_admin_port. has_admin_listener = admin_port > 0 || separate_admin_listener. zdr/lazy_models/stats_interval_ms/http_opts. gate(initially_ready ? ready : loading). chat(router, metrics, options, stats_history.get(), &rate_limit). public_routes{this, false}; admin_routes{this, true}.
+  - cors_origin содержит \r \n \0 → invalid_argument "cors_origin must not contain CR, LF, or NUL".
+  - configured_admin_port < 0 || > 65535 → invalid_argument "admin_port must be in [0, 65535]".
+  - canonical_lora_dir = canonicalize_lora_dir(options.lora_dir).
+  - public_server = AsyncServer(http_opts, public_routes). has_admin_listener → admin_server = AsyncServer(http_opts, admin_routes).
+  - AdminConfig{canonical_lora_dir, initial_limits = RuntimeLimits{max_queue = router.max_queue(), max_batch = max(1, router.active_max_batch()), max_connections = max(1, http_opts.max_connections), rpm_limit = max(0, options.rpm_limit), tpm_limit = max(0, options.tpm_limit)}, zdr}. admin = Admin(gate, router, &chat, &chat.caches(), public_server.get(), &metrics, &rate_limit, move(admin_config)).
+- **~Impl()** — stop_and_drain(0.0).
+- **register_admin_cancel(token)** — под admin_cancel_mu: erase expired weak; push_back(token).
+- **cancel_all_admin_ops(reason)** — под mu: live = lock() по weak; admin_cancels.clear(). По live: CAS 0 → reason.
+- **is_fast_route(request, is_admin_listener)** — OPTIONS → true. matched = match_route(path, has_admin_listener, is_admin_listener). !matched.route → method == GET || (!is_admin && method == HEAD). Иначе route_is_fast(*route, method, is_admin_listener).
+- **append_listener_headers(headers, is_admin)** — admin → X-Frame-Options: DENY + Content-Security-Policy: frame-ancestors 'none'. Иначе !cors_origin.empty() → Access-Control-Allow-Origin: cors_origin.
+- **base_headers(request_id, trace, is_admin)** — {X-Request-Id, traceparent: format_traceparent(trace)} + append_listener_headers.
+- **make_not_found(request, is_admin, headers = {})** — metrics.record_rejection(not_found). headers.empty() && is_admin → append_listener_headers. return make_json_response(404, error_body(404, "no route for <method> <path>"), headers).
+- **prepare_request(request, matched_route, is_admin_listener, request_id, trace, headers, reject_out, presented_key_out) → bool** — protocol = matched_route ? route->protocol : route_protocol_for_path(path). trace = parse_traceparent(header "traceparent"). request_id = resolve_request_id(header "X-Request-Id", invalid_crlf). invalid_crlf → record_rejection(bad_request); headers = listener-заголовки; reject_out = 400 protocol_error_body("invalid X-Request-Id header", "X-Request-Id"); false.
+  - headers = base_headers(request_id, trace, is_admin). reject_with(code, reason, message, send_auth_header = false) лямбда: record_rejection(reason); send_auth_header → headers += WWW-Authenticate: Bearer; error_json = is_admin ? error_body(code, message) : protocol_error_body(protocol, code, message); reject_out = make_json_response(code, error_json, headers); false.
+  - is_admin_listener: OPTIONS → reject_with(403, forbidden, "admin CORS disabled"). is_loopback_host(admin_host) && !is_loopback_host_header(header "Host") → reject_with(403, forbidden, "invalid Host header for loopback admin"). !is_same_origin_or_absent(header "Origin", header "Host") → reject_with(403, forbidden, "cross-origin request blocked"). has_forbidden_query_key(query) → reject_with(401, unauthorized, "API keys in query string are forbidden", true). presented_key_out = presented_admin_key(X-Admin-Key, X-API-Key, Authorization). needs_key = matched_route && route_needs_key(*route). !admin_api_key.empty() && needs_key && !keys_match(presented, admin_api_key) → reject_with(401, unauthorized, "missing or invalid admin API key", true). return true.
+  - Публичный: presented_key_out = presented_key(x-api-key, Authorization). OPTIONS → true. needs_key && has_forbidden_query_key → reject_with(401, ..., true). !api_key.empty() && needs_key && !keys_match → reject_with(401, unauthorized, "missing or invalid API key", true). return true.
+- **on_options(request, matched_route, headers) → HttpResponse (const)** — response.headers = headers. cors_origin.empty() → status 405; matched_route → Allow: allow_header_for(*route, false, false); body = dump(protocol_error_body(protocol, 405, "CORS preflight disabled")); return. Иначе status 204; Access-Control-Allow-Origin: cors_origin; Allow-Methods: "GET, HEAD, POST, OPTIONS"; Allow-Headers: format_cors_allow_headers(header "Access-Control-Request-Headers"); Max-Age: 86400.
+- **serve_html(request, template_html, read_only, headers) → HttpResponse (const)** — query_lang = parse_query_param(query, "lang"). matched_query = match_locale(query_lang). locale = pick_locale(query_lang, header "Cookie", header "Accept-Language", default_lang). status 200; content_type "text/html; charset=utf-8"; headers; Cache-Control: no-cache. !matched_query.empty() → Set-Cookie: "seppia_lang=<matched>; Path=/; SameSite=Lax". body = format_localized_html(template_html, locale, read_only).
+- **on_fast(request, is_admin_listener) → HttpResponse** — is_head = !is_admin && method == HEAD. finalize_fast лямбда: is_head && status != 204 → Content-Length: body.size(); body.clear(); return.
+  - matched = match_route(path, has_admin_listener, is_admin_listener). method != OPTIONS && !matched.route → finalize_fast(make_not_found).
+  - prepare_request(...) → false → finalize_fast(reject). OPTIONS → on_options(request, matched.route, headers).
+  - current_phase = gate.phase(). is_draining = draining || stopped. any_unhealthy = router.has_unhealthy_model(). all_failed = router.all_models_failed(). ready_models = router.ready_count(). is_ready = phase == ready && !any_unhealthy && (ready_models > 0 || (lazy_models && !all_failed)).
+  - switch matched.route->id:
+    - livez → 200 {status: ok, alive: true}.
+    - ready/readyz → !is_ready → Retry-After: 2. status_text = ready ? "ok" : draining ? "draining" : any_unhealthy ? "unhealthy" : all_failed ? "load_failed" : "loading". 200/503 {status, ready, models_ready}.
+    - health → 200 chat.health_json(is_ready, is_draining).
+    - openapi → 200 application/json; charset=utf-8; body = openapi_spec_json().
+    - metrics → 200 text/plain; version=0.0.4; charset=utf-8; body = metrics.format_prometheus(&router).
+    - web_ui_root/web_ui_index → serve_html(request, k_web_ui_html, false, headers).
+    - hud → serve_html(request, k_admin_ui_html, !is_admin_listener, headers).
+    - admin_ui → serve_html(request, k_admin_ui_html, false, headers).
+    - models_list_v1/legacy → 200 chat.models_list_json().
+    - model_card_v1/legacy → card = chat.model_card_by_id(matched.param) → 200 *card; иначе record_rejection(unknown_model); 404 error_body(404, "model not found: <param>", "model").
+    - stats → 200 chat.live_stats_json().
+    - stats_history → 200 stats_history->history_json(&metrics).
+    - logs → logs array; !(chat.is_zdr() && route->zdr_redacts_body) → по log::recent(200): {seq, time, ts_utc, level, msg, request_id, trace_id, span_id, model}. 200 {logs}.
+    - admin_requests/admin_limits/admin_request_cancel → admin->on_request(request, headers).
+    - chat_completions/completions/responses/messages/messages_count_tokens/admin_events/admin_drain/admin_resume/admin_cache_flush/admin_cache_park/admin_models_*/admin_lora_* → break (не fast).
+  - По умолчанию → finalize_fast(make_not_found(request, is_admin, headers)).
+- **on_async(request, handle, is_admin_listener)** — matched = match_route(path, has_admin_listener, is_admin_listener). !matched.route → handle.send(make_not_found); return.
+  - prepare_request(request, &route, ...) → false → handle.send(reject); return.
+  - is_admin_listener:
+    - admin_events && GET → max_events = parse_sse_limit(query). !stats_history->attach_sse(handle, headers, max_events) → record_rejection(server_busy); handle.send(503 error_body "max admin SSE subscribers reached"). return.
+    - cancel_reason = make_shared<atomic<uint8>>(0). register_admin_cancel(cancel_reason). handle.set_disconnect_callback: CAS cancel_reason 0 → client_disconnect; gate.notify_waiters(). handle.send(admin->on_request(request, headers, CancelToken{cancel_reason.get()})). return.
+  - !route_allows_method(route, method, false) → record_rejection(bad_request); headers += Allow: allow_header_for(route, false, !cors_origin.empty()); handle.send(405 protocol_error_body(route.protocol, 405, "method not allowed for <path>")); return.
+  - !route.allow_during_drain → pin = gate.try_admit(&current_phase). !pin → draining = current_phase ∈ {draining, stopped}; record_rejection(draining ? draining : server_busy); Retry-After: 2; handle.send(503 protocol_error_body(route.protocol, 503, draining ? "server is draining" : "server is loading models")); return.
+  - switch route.id: messages_count_tokens → chat.submit_count_tokens(request, handle, headers, presented, pin). chat_completions/completions/responses/messages → chat.submit(request, handle, route.protocol, request_id, trace, headers, presented, pin). Прочие (fast-роуты) → break. По умолчанию handle.send(make_not_found(...)).
+- **start_background_telemetry_locked()** — !chat.is_zdr() && log_sink_id == 0 → weak = stats_history; log_sink_id = log::add_entry_sink([weak](entry){ lock → sh->record_log(e) }). stats_history->capacity() > 0 → start_sampler([this]{ return collect_history_sample(router); }, stats_interval_ms).
+- **start_servers() → bool** — под stop_mu: stop_in_progress || stopped || gate.phase() == stopped → false. started → true. start_background_telemetry_locked(). try: admin_server → start(); public_server->start(). catch → public_server->stop(); admin_server->stop(); stats_history->stop_sampler(); log::remove_entry_sink(log_sink_id.exchange(0)); stats_history->close_all_sse(); throw. started = true. true.
+- **bind(host, port) → bool** — configured_admin_port > 0 && port > 0 && == port && hosts_collide(host, admin_host) → invalid_argument "--admin-port must not collide with --port on the same host". bound_public_host = host. !public_server->bind(host, port) → false. admin_server → !admin_server->bind(admin_host, configured_admin_port) → public_server->stop(); false. true.
+- **stop_and_drain(timeout_s)** — под unique_lock(stop_mu): stopped → return. stop_in_progress → (timeout ≤ 0 || !isfinite) → cancel_grace_wait = true; chat.wake_drain_waiters(); stop_cv.wait(!stop_in_progress); return. stop_in_progress = true.
+  - gate.start_stop(&metrics). router.start_drain(). public_server->stop_accept(); admin_server->stop_accept().
+  - timeout > 0 && isfinite → chat.wait_drained(timeout_s, &cancel_grace_wait).
+  - cancel_all_admin_ops(shutdown). gate.set_cancelling(). chat.cancel_all_pending(shutdown). router.cancel_all_requests(shutdown).
+  - stats_history->stop_sampler(). log::remove_entry_sink(log_sink_id.exchange(0)). stats_history->close_all_sse().
+  - public_server->stop_parse_pool(); admin_server->stop_parse_pool(). chat.stop_pools().
+  - public_server->stop_reactors(); admin_server->stop_reactors().
+  - chat.close(). router.close().
+  - gate.set_stopped(). Под stop_mu: stop_in_progress = false; stopped = true. stop_cv.notify_all().
+
+### Методы Server
+- **Server(router, options)** — impl_ = make_unique<Impl>(router, move(options)).
+- **~Server()** — default.
+- **bind(host, port)** → impl_->bind.
+- **port()** → public_server ? public_server->port() : 0. **admin_port()** → admin_server ? admin_server->port() : 0.
+- **listen()** — !start_servers() → false. impl_->gate.wait_stopped(). true.
+- **start()** — (void)start_servers().
+- **set_ready(ready)** → gate.set_ready. **start_drain(timeout_s)** → stop_and_drain(timeout_s). **stop()** → stop_and_drain(0.0).
+- **phase()** → gate.phase(). **stats()** → public_server ? public_server->stats() : ServerStats{}.
+- **metrics()** → impl_->metrics. **stats_history()** → *impl_->stats_history. **rate_limit()** → impl_->rate_limit.
+- **zdr()** → chat.zdr(). **caches()** → chat.caches(). **model_id()** → chat.model_id(). **max_model_len()** → chat.max_model_len().

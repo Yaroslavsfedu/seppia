@@ -646,8 +646,8 @@
 - [x] src/serve/completions.cpp
 - [x] src/serve/history.cpp
 - [x] src/serve/history.h
-- [ ] src/serve/http.cpp
-- [ ] src/serve/http.h
+- [x] src/serve/http.cpp
+- [x] src/serve/http.h
 - [ ] src/serve/i18n.cpp
 - [ ] src/serve/i18n.h
 - [ ] src/serve/media.cpp
