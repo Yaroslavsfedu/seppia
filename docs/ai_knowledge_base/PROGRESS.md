@@ -595,7 +595,7 @@
 - [x] src/models/qwen4/arch.h
 - [x] src/models/qwen4/batch.cpp
 - [x] src/models/qwen4/forward.cpp
-- [ ] src/models/qwen4/internal.h
+- [x] src/models/qwen4/internal.h
 - [ ] src/models/qwen4/kernels.h
 - [ ] src/models/qwen4/kernels/hc_cluster.cu
 - [ ] src/models/qwen4/kernels/ops.cu
