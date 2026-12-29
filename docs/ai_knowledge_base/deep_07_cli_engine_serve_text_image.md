@@ -3406,3 +3406,104 @@ HTTP-сервер: маршрутизация fast/async, auth (API key/admin ke
 - **is_enabled()** — под mu_: active_locked().
 - **clear()** — под mu_: clear_locked().
 - **stats()** — под mu_: {entries = lru_.size(), bytes = cached_bytes_, hits, misses, evictions, bypasses}.
+
+## src/serve/metrics.h (153 строки)
+
+`#pragma once`. Неймспейс seppia::serve. Зависит от core/string_map.h, seppia/engine.h, serve/{protocol,router}.h, STL.
+
+### enum class RejectReason : uint8
+- {bad_request = 0, unauthorized, forbidden, unknown_model, not_found, conflict, length_required, payload_too_large, header_too_large, rate_limit, server_busy, draining, internal_error, count}.
+
+### struct Histogram
+- k_max_buckets = 16. explicit Histogram(span<const double> bounds_in) noexcept.
+- void observe(double value_s) noexcept; double quantile(double q) const noexcept; uint64_t count() const noexcept; double sum_s() const noexcept; span<const double> bounds() const noexcept; uint64_t bucket_at(size_t idx) const noexcept.
+- Приватно: span<const double> bounds_; array<atomic<uint64>, k_max_buckets + 1> buckets_{}; atomic<uint64> sum_us_{0}.
+
+### struct RuntimeLimits
+- {max_queue = 64; max_batch = 1; max_connections = 1024; rpm_limit = 0; tpm_limit = 0}.
+
+### class Metrics
+- Metrics(); copy deleted.
+- void register_model(string_view model_id).
+- observe_ttft/observe_tpot/observe_itl/observe_queue_wait/observe_e2e(double seconds) noexcept → ttft_/tpot_/itl_/queue_wait_/e2e_.observe.
+- ttft_histogram()/tpot_histogram()/itl_histogram()/queue_wait_histogram()/e2e_histogram() → const Histogram&.
+- set_draining(bool) noexcept (release); is_draining() const noexcept (acquire).
+- set_runtime_limits(const RuntimeLimits&) noexcept; set_running(model_id, int); set_waiting(model_id, int); running_peak(model_id) → int; waiting_peak(model_id) → int.
+- record_rejection(RejectReason) noexcept; record_request(model_id, ApiProtocol, FinishReason); record_cancellation(model_id, CancelReason); record_tokens(model_id, prompt_tokens, reused_tokens, generated_tokens, reuse = extend, reuse_location = host_ram); record_spec(model_id, draft_tokens, accepted_tokens, accept_rate); record_preemptions(model_id, uint64 delta).
+- string format_prometheus(const ModelRouter* router = null, span<const int> gpu_devices = {}) const.
+- static string escape_label(string_view raw).
+- Приватно: k_proto_count = 4; k_finish_count = 4; k_cancel_src_count = 4.
+- **ModelCounters** — атомарные: prefix_hits_l1/l2/l3, prefix_queries_tokens, prompt_tokens, generated_tokens, spec_draft_tokens, spec_accepted_tokens, spec_accept_rate_milli, preemptions (uint64); running_peak, waiting_peak (int); requests[4·4]; cancellations[4].
+- find_or_fallback(model_id) → ModelCounters*; static atomic_fetch_max(atomic<int>&, int) noexcept; static atomic_fetch_max_u64(atomic<uint64>&, uint64) noexcept.
+- Поля: Histogram ttft_/tpot_/itl_/queue_wait_/e2e_; atomic<bool> draining_{false}; atomic<int> lim_max_queue_{64}/lim_max_batch_{1}/lim_max_connections_{1024}/lim_rpm_{0}/lim_tpm_{0}; array<atomic<uint64>, RejectReason::count> rejections_{}; mutable mutex models_mu_; StringMap<unique_ptr<ModelCounters>> model_counters_; mutable ModelCounters fallback_counters_.
+
+## src/serve/metrics.cpp (903 строки)
+
+Prometheus-экспорт метрик + гистограммы латентностей. Неймспейс seppia::serve. Зависит от core/perf.h, serve/telemetry.h.
+
+### Анонимный неймспейс
+- k_ttft_bounds (12) = {0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0}.
+- k_token_bounds (10) = {0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0}.
+- k_queue_bounds (13) = {0.01..60.0, 120.0}. k_e2e_bounds (11) = {0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0}.
+- **RejectMeta** {code, reason}; k_reject_meta (13): {400, bad_request}, {401, unauthorized}, {403, forbidden}, {404, unknown_model}, {404, not_found}, {409, conflict}, {411, length_required}, {413, payload_too_large}, {431, header_too_large}, {429, rate_limit}, {503, server_busy}, {503, draining}, {500, internal_error}.
+- k_proto_labels = {chat_completions, completions, anthropic_messages, openai_responses}. k_finish_labels = {stop, length, ctx_limit, cancelled}. k_cancel_source_labels = {client_disconnect, admin, timeout, shutdown}.
+- **protocol_index(ApiProtocol)** — 0/1/2/3; default 0.
+- **cancel_source_index(CancelReason)** — client_disconnect → 0; admin_cancel → 1; timeout → 2; shutdown → 3; none/stop_sequence → −1.
+- **append_fixed(out, v, precision)** — safe = isfinite ? v : 0; to_chars fixed precision; ec OK → append; иначе "0".
+- **append_general(out, v, precision)** — то же с chars_format::general.
+- **append_header(out, name, help, type)** — "# HELP <name> <help>\n# TYPE <name> <type>\n".
+- **format_histogram(out, name, help, h)** — header histogram. cumulative = 0; по bound i: cumulative += h.bucket_at(i); "<name>_bucket{le=\"<bound:6>\"} <cumulative>\n". cumulative += bucket_at(size). "<name>_bucket{le=\"+Inf\"} <cumulative>\n". "<name>_sum <sum_s:6>\n". "<name>_count <cumulative>\n".
+- **KvTierRow** — {model; tier: const char*; ratio: double; used: size_t; cap: size_t}.
+- **format_kv_metrics(out, snapshots)** — по snapshot: model_label = escape_label(id). l1_ratio = live && max_ctx > 0 ? clamp(used_ctx/max_ctx, 0, 1) : 0. l1_cap = max(kv_bytes, kv_vmm_reserved_bytes); l1_used = kv_vmm_committed_bytes > 0 ? оно : size_t(l1_ratio·l1_cap); l1_cap > 0 && l1_used > l1_cap → l1_cap = l1_used. row {model, "l1_vram", ratio, used, cap}. parking.host → row {"l2_ram", clamp(used/budget, 0, 1), used, budget}. parking.disk → row {"l3_disk", ...}.
+  - seppia_kv_cache_usage_ratio (gauge): "{model, tier} <ratio:6>". seppia_kv_cache_bytes (gauge): used. seppia_kv_cache_capacity_bytes (gauge): cap.
+- **append_header(out, name, help, type, items, emit)** — шаблон: header + по item emit(item, name).
+- **append_model_int/u64/fixed(out, name, model_id, val[, precision])** — "<name>{model=\"<escaped>\"} <val>\n".
+- **format_gpu_section(out, devices)** — devices пуст → return. samples = [(to_string(d), telemetry::sample_gpu(d))]. gpu_u64/gpu_fixed лямбды (optional-гейты).
+  - seppia_gpu_vram_used_bytes / vram_total_bytes (gauge, u64). seppia_gpu_sm_utilization_ratio / mem_utilization_ratio (gauge, util_pct/100 с precision 4). seppia_gpu_temp_celsius (gauge u64). seppia_gpu_power_watts / power_limit_watts (gauge fixed 3).
+  - seppia_gpu_throttle_active (gauge): по 4 reasons {thermal, sw_thermal, power, hw_slowdown} → 1/0.
+  - seppia_gpu_ecc_errors_total (counter): corrected/uncorrected (если has_value).
+- **format_perf_gates(out, snapshots)** — seppia_perf_gate_active (gauge): по snapshot.live: 10 гейтов {decode_graph, spec_graph, mega_graph, wide_suffix, batch_tree, l2_hints, l2_persist, prefill_gemm_pin, sliding_l2_split, moe_mma}; active = val->starts_with("ON") → 1/0.
+  - any_spill = any(live->spill.is_active). !any_spill → return.
+  - seppia_spill_hit_ratio (gauge): {model, mode: name_of(spill.mode)} hit_pct/100 (fixed 4). seppia_spill_cpu_misses_total / seppia_spill_promotions_total / seppia_spill_crossover_tokens (counter/gauge/counter) по активным spill-моделям.
+- **format_perf_notes(out, snapshots)** — format_perf_gates(...). merged map<string, uint64>. add_note(tag, count): count == 0 → skip; найден → +=; merged.size() ≥ perf::k_max_perf_note_tags → merged["other"] += count; иначе emplace. По perf::state().snapshot_notes() и по snapshot.live->perf_gates.fallback_notes. seppia_perf_fallback_notes_total (counter): {tag} count.
+- **ModelCounterSnapshot** — {id; hits_l1/l2/l3; queries; prompt; generated; spec_draft; spec_accepted; spec_accept_rate: double; preemptions; requests[16]; cancels[4]}.
+- **format_model_counter_snaps(out, counter_snapshots)** — seppia_requests_total (counter): по proto × finish (value == 0 → skip): {model, protocol, finish} value. seppia_requests_cancelled_total (counter): по 4 source. seppia_preemptions_total. seppia_prefix_cache_hits_tokens_total: {tier=l1_vram/l2_ram/l3_disk}. seppia_prefix_cache_queries_tokens_total. seppia_tokens_prompt_total. seppia_tokens_generated_total. seppia_spec_draft_tokens_total. seppia_spec_accepted_tokens_total. seppia_spec_accept_rate (gauge, fixed 4).
+
+### Histogram
+- **ctor(bounds_in)** — bounds_ = bounds_in.
+- **observe(value_s)** — !isfinite || < 0 → return. idx = bounds_.size(); по i: value_s ≤ bounds_[i] → idx = i; break. buckets_[idx].fetch_add(1, relaxed). us = min(value_s·1e6, UINT64_MAX/2). CAS-цикл: sum_us_ += add_us; переполнение → store(UINT64_MAX).
+- **bucket_at(idx)** — idx > bounds_.size() → 0; buckets_[idx] (relaxed).
+- **count()** — сумма buckets_[0..size] (relaxed).
+- **sum_s()** — sum_us_·1e−6.
+- **quantile(q)** — !isfinite(q) || bounds пуст → 0. q ≤ 0 → 0. cq = clamp(q, 0, 1). snap[0..n] = buckets; total. total == 0 → 0. rank = cq·total. cum_prev = 0; по i < n: cum = cum_prev + snap[i]; cum ≥ rank → lo = i == 0 ? 0 : bounds[i−1]; hi = bounds[i]; frac = snap[i] > 0 ? (rank − cum_prev)/snap[i] : 0; return lo + (hi − lo)·clamp(frac, 0, 1). cum_prev = cum. Конец → bounds[n−1].
+
+### Metrics
+- **Metrics()** — ttft_(k_ttft_bounds), tpot_(k_token_bounds), itl_(k_token_bounds), queue_wait_(k_queue_bounds), e2e_(k_e2e_bounds).
+- **escape_label(raw)** — '\\' → "\\\\"; '"' → "\\\""; '\n' → "\\n"; '\r'/'\0' → пропуск; иначе символ.
+- **atomic_fetch_max(dst, val)** — CAS-цикл: val > cur → store val. **atomic_fetch_max_u64** — аналогично.
+- **register_model(model_id)** — пусто → return. Под models_mu_: !contains → emplace(id, make_unique<ModelCounters>()).
+- **find_or_fallback(model_id)** — Под models_mu_: find → .get(); иначе &fallback_counters_.
+- **set_runtime_limits(limits)** — store (relaxed) lim_max_queue_/lim_max_batch_/lim_max_connections_/lim_rpm_/lim_tpm_.
+- **set_running(model_id, running)** — atomic_fetch_max(running_peak, running). **set_waiting** — аналогично waiting_peak.
+- **running_peak/waiting_peak(model_id)** — load (relaxed) соответствующего пика.
+- **record_rejection(reason)** — index < rejections_.size() → fetch_add(1, relaxed).
+- **record_request(model_id, protocol, finish)** — proto_index = protocol_index; finish_index = min(finish, k_finish_count−1); requests[proto·4 + finish].fetch_add(1).
+- **record_cancellation(model_id, reason)** — source_index < 0 → return; cancellations[source_index].fetch_add(1).
+- **record_tokens(model_id, prompt_tokens, reused_tokens, generated_tokens, reuse, reuse_location)** — safe_prompt = max(0, prompt); safe_reused = clamp(reused, 0, safe_prompt). safe_prompt > 0 → prompt_tokens += safe_prompt; prefix_queries_tokens += safe_prompt. safe_reused > 0 → reuse == parked ? (location == disk ? prefix_hits_l3 : prefix_hits_l2) : prefix_hits_l1 += safe_reused. generated_tokens > 0 → generated_tokens += generated.
+- **record_spec(model_id, draft_tokens, accepted_tokens, accept_rate)** — draft > 0 → spec_draft_tokens += draft. accepted > 0 → spec_accepted_tokens += accepted. isfinite(accept_rate) && ≥ 0 → spec_accept_rate_milli = uint64(accept_rate·1000) (store, relaxed).
+- **record_preemptions(model_id, delta)** — delta > 0 → preemptions += delta.
+- **format_prometheus(router, gpu_devices) → string** — out.reserve(8192). snaps = router ? router->list() : {}.
+  - По snaps: find_or_fallback; atomic_fetch_max(running_peak, queue.running); (waiting_peak, queue.waiting); live → atomic_fetch_max_u64(preemptions, live->preemptions).
+  - snap_int/snap_fixed лямбды (append_model_int / append_model_fixed precision 3).
+  - gauges: seppia_requests_running (queue.running), seppia_requests_waiting (queue.waiting), seppia_requests_parked (live ? max(0, parked_requests) : 0), seppia_requests_running_peak / seppia_requests_waiting_peak (пики из счётчиков), seppia_batch_size_current (live ? batch_size_current : queue.running), seppia_batch_size_max (live ? max(1, batch_size_max) : 1), seppia_live_prefill_tok_s / seppia_live_decode_tok_s (fixed 3), seppia_moe_cache_slots_live / slots_max, seppia_kv_mapped_pages / seppia_kv_reserved_pages.
+  - format_kv_metrics(out, snaps).
+  - seppia_model_loaded (gauge): по snaps {model, state: name_of(phase)} 1.
+  - seppia_server_draining (gauge): draining_ ? 1 : 0.
+  - seppia_runtime_limit (gauge): {name=max_queue/max_batch/max_connections/rpm_limit/tpm_limit} значения.
+  - seppia_requests_rejected_total (counter): по 13 meta {code, reason} значения.
+  - counter_snapshots: под models_mu_ — по model_counters_: ModelCounterSnapshot (все атомы relaxed; spec_accept_rate = milli/1000). sort по id.
+  - format_model_counter_snaps(out, counter_snapshots).
+  - devices = gpu_devices; пусто → по snaps.device_indices (уникальные). sort + unique.
+  - format_gpu_section(out, devices). format_perf_notes(out, snaps).
+  - format_histogram: seppia_ttft_seconds (ttft_), seppia_tpot_seconds (tpot_), seppia_itl_seconds (itl_), seppia_request_queue_time_seconds (queue_wait_), seppia_e2e_request_latency_seconds (e2e_).
+  - return out.

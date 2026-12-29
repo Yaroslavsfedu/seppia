@@ -652,8 +652,8 @@
 - [x] src/serve/i18n.h
 - [x] src/serve/media.cpp
 - [x] src/serve/media.h
-- [ ] src/serve/metrics.cpp
-- [ ] src/serve/metrics.h
+- [x] src/serve/metrics.cpp
+- [x] src/serve/metrics.h
 - [ ] src/serve/openai.cpp
 - [ ] src/serve/openai.h
 - [ ] src/serve/openapi.cpp
