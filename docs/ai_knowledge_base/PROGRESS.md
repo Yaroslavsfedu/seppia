@@ -619,8 +619,8 @@
 - [x] src/nn/attn.cpp
 - [x] src/nn/attn.h
 - [x] src/nn/ctx.h
-- [ ] src/nn/dispatch.cpp
-- [ ] src/nn/dispatch.h
+- [x] src/nn/dispatch.cpp
+- [x] src/nn/dispatch.h
 - [ ] src/nn/embedding.cpp
 - [ ] src/nn/embedding.h
 - [ ] src/nn/head.cpp

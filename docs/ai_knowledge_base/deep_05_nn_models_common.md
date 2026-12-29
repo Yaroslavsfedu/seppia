@@ -51,3 +51,86 @@ Ctx — bump-аллокатор scratch-памяти на forward + Tap-хуки
 - **`resolve_facts/resolve_paths`** — static default при null-указателе.
 - **`bind_scratch<Wb>(c, ws, wb)`** — ws.scratch != null → !is_measuring(); иначе alloc_ws(wb.scratch_bytes); counters: ws.counters == null && wb.counter_bytes > 0 → alloc + cudaMemsetAsync(0); measuring → false; возврат true.
 
+## src/nn/dispatch.h (202 строки)
+
+Диспетчер путей выполнения linear/head/moe/mlp. `seppia::nn`. Зависит от kernels/moe/moe.h, seppia/{gpu_facts,types,weights}.h, weights/tile_layout.h.
+
+### Константы/enums
+`k_w4a4_min_tokens = 16`. **`enum LinearPath : uint8_t`** — bf16_row1, mxfp8_lt, nvfp4_lt, block_gemm_120a, mx_mma, fp8_a16, gemv, native_fp8, native_wide, q8_tc, fp8_dequant, w8a8, small_gemm_q8, bf16_dequant. **`enum HeadPath : uint8_t`** — exl3_gemv, mxfp8_lt, block_gemm_120a, mx_mma, fp8_a16, gemv, small_gemm_q8_strip, mx_mma_strip, gemv_strip, bf16_dequant. **`enum PrefillGemmKind : uint8_t`** — nvfp4, mxfp4_120a, mxfp8_120a, fp8, q8, int8, bf16. **`enum SplitMlpPath : uint8_t`** — fused_mx_mma_pair, separate_linear_swiglu.
+
+### Структуры
+- **`QuantAct`** (trivially copyable) — {ActMode kind; const void* data; const void* scales; size_t ws_bytes; int rows; int cols; bool has_sum; bool has_bf16_source}; valid() = kind != none; static fused(kind, data, scales, rows, cols, ws_bytes, has_sum).
+- **`k_dispatch_has_sm120a`** — true при SEPPIA_HAS_SM120A или без CUDA.
+- **`detail::probe_dense_for_measure(w)`** — копия Dense с заменой null data/scales на статический 16-байтовый буфер (для measure-проходов).
+- **`moe_launch_config(facts, paths)`** — kernels::moe::LaunchConfig{cc, sms, smem_block_optin_bytes, has_fp8, has_clusters, pdl = paths.pdl && facts.has_pdl, l2_evict_first, block_scaled_mma = paths.moe_mma == block_scaled_120a && facts.has_block_scaled_mma, split_down = paths.moe_down == split_k}.
+- **`supports_row_dequant_8bit_format(w)`** — cap row_dequant_8bit; mxfp4: row_major && cols % qk == 0; int4: row_major && group_elems == 128 && scales && cols % 128 == 0; nvfp4: row_major && (data null || scales) && cols % qk == 0; exl3: strip_map null, rows/cols % 128 == 0, exl3_bits ∈ {2,3,4,6,8}, codebook == mcg; иначе cols % qk == 0.
+- **`LinearDispatchArgs`** — {const Dense& w; int rows; const Facts&; const Paths&; bool x_aligned16 = true; const QuantAct* prefill_act; bool allow_block_scaled_lt = true; allow_native_wide = true; prefer_a16_decode = true}.
+- **`HeadDispatchArgs`** — {w; rows; facts; paths; allow_mxfp8_lt = true; x_aligned16 = true}.
+- **`MoeDispatchArgs`** — {QuantFormat format = bf16; GateUpLayout layout = split; is_gate_up = true; rows; const LaunchConfig&; const MoeShape&; force_bf16; has_non_nvfp4_factor}.
+- **`MlpDispatchArgs`** — {const Dense& fc1_w; const Dense& up_w; Activation act = swiglu; has_bias; act_clamp; hidden; rows; facts; paths; allow_native_wide; prefer_a16_decode}.
+
+### Объявления
+`pick_linear_path`, `pick_head_path`, `pick_moe_path`, `pick_mlp_path`, `preferred_quant_act_kind(w, rows, facts, paths, allow_block_scaled_lt)`, `supports_fused_quant_act(w, rows, kind, facts, paths, allow_block_scaled_lt)`.
+
+## src/nn/dispatch.cpp (593 строки)
+
+Реализация выбора путей. `seppia::nn` (анонимный неймспейс + extern).
+
+### Внутренние константы/предикаты
+`k_head_strip_max_rows = 128`; `k_exl3_dense_max_m_pass = 16`; `k_wgemm_tn = 128`; `k_fmt_nvfp4 = 0`, `k_fmt_mxfp8 = 1`, `k_fmt_fp8_block = 3`.
+- **`is_exl3_dense_bits(bits)`** — 1/2/3/4/5/6/8.
+- **`is_mx_decode_format(fmt)`** — mxfp8/mxfp8_block32/fp8_block/nvfp4/bf16.
+- **`is_block_gemm_120a_format(fmt)`** — mxfp8/mxfp8_block32/fp8_block/nvfp4.
+- **`is_aligned_16(p)`**; **`is_native_format(fmt)`** — bf16/fp8/int8.
+- **`exl3_supports_gemv_cpu(w, rows)`** — exl3, 1 ≤ rows ≤ 16, row_map null, rows/cols % 128 == 0, bits ∈ dense-set, strip_map-валидность, codebook == mcg.
+- **`supports_bf16_row1_dot_cpu(w)`** — bf16, rows == 1, cols > 0 && % 8 == 0, row_map null, data null || 16-выравнена.
+- **`supports_fp8_a16_cpu(w, m)`** — 1 ≤ m ≤ k_fp8_a16_max_m, fp8 row_major, data/scales, cols % 16 == 0.
+- **`supports_gemv_cpu(w, rows)`** — exl3 → exl3_supports_gemv_cpu; mx-форматы → false; rows ∈ 1..k_max_decode_m; не-native → (layout != s8tc_16x32 || row_map null); native → row_major, zeros/group null, cols ≥ 256 && % 256 == 0, bf16 || scales, data 16-выравнена.
+- **`supports_native_wide_gemv_cpu(w, rows)`** — max_m = bf16 ? k_native_wide_bf16_max_m : k_max_batch_decode_m; k_max_decode_m < rows ≤ max_m; bf16/int8; row_major; cols % 256 == 0.
+- **`supports_small_gemm_q8_cpu(w, m)`** — k_max_decode_m < m ≤ k_small_gemm_max_m; s8tc_16x32; row_map null; cols ≥ 256 && % 256 == 0; s8tc_supports_format.
+- **`can_fast_mx_weight(w)`** — не bf16, cols % 256 == 0, data 16-выравнена, scales выравнены (маска 3 для fp8_block/nvfp4, иначе 1).
+- **`can_native_fp8(w, step, facts)`** — has_fp8, fp8 row_major, scales без zeros, step > k_fp8_a16_max_m, rows ≥ 64, cols ≥ 256 && % 16 == 0.
+- **`can_nvfp4_lt(w, step, facts, allow_block_scaled_lt, prefer_a16_decode)`** — prefer_a16_decode && act.decode == a16 && step ≤ k_mx_mma_max_m → false; иначе block_scaled_mma && nvfp4 row_major && act.prefill != a16 && scale > 0 && (!prefer_a16_decode || step > k_max_batch_decode_m) && row_map null && rows % 16 == 0 && cols % 32 == 0 && scales/data-выравнены.
+- **`fast_smem_fits(policy, smem_bytes)`** — limit = smem_block_optin_bytes > 0 ? : 101376.
+- **`wgemm_fp8_smem_bytes(fmt, k, tm, is_up)`** — fp8_block: bk = (is_up && tm == 128) ? 128 : 64; 3·(tm·bk + 128·bk); иначе w_stages = mxfp8 ? 4 : 3; sc_bytes = mxfp8 ? 128·(k/32) : 0; 3·tm·128 + w_stages·128·80 + sc_bytes.
+- **`wgemm_int8_smem_bytes(fmt, k, tm)`** — tm ≤ 32: a_stages = nvfp4 ? 3 : 2; sc = nvfp4 ? 0 : 128·(k/32); a_stages·tm·128 + 3·128·80 + sc; иначе: w_stages = nvfp4 ? 3 : 2; w_stride = nvfp4 ? 48 : 80; a_stages·tm·64 + w_stages·128·w_stride.
+- **`wgemm_q8_smem_bytes(tile_m, fmt)`** — eff_m = q8_0 ? 32 : tile_m; wstride: q8_0 → 144; q5_k/q6_k → 112; q2_k → 48; иначе 80; 2·(eff_m·128) + 2·(eff_m·32) + 2·(128·wstride).
+- **`k_block_nvfp4_128_smem = 4·(128·64 + 128·64 + 128·8 + 128·8)`**; **`k_block_mxfp8_128_smem`** — 2·round256(128·128 + 128·128 + 128·4 + 128·4); **`k_wgemm_mxfp4_128_smem = 128·136·2`**; **`k_wgemm_mxfp8_128_smem`** — round256-выражение.
+- **`can_w8a8_linear(w)`** — row_map null, rows ≥ 512, cols % 32 == 0; int8: cols ≥ 512, row_major, scales, без zeros/group, data-выравнена; иначе cols ≥ 1024 && supports_row_dequant_8bit_format.
+- **`can_prefill_fp8_dequant(w, step, facts, prefer_a16_decode)`** — min_step = (!prefer && nvfp4) ? 16 : 64; has_fp8, step ≥ min_step, row_map null, rows ≥ 64, cols ≥ 256 && % 16 == 0, row_dequant_8bit.
+- **`supports_block_gemm_120a_dispatch(w, m, facts, paths, allow_small_nvfp4 = false)`** — !k_dispatch_has_sm120a → false; block_scaled_mma && paths.dense_mma == block_scaled_120a; формат из block_gemm_120a-набора; row_major; data⇒scales; cols % 128 == 0; data 16-выравнена; need_smem (nvfp4 ? k_block_nvfp4_128_smem : k_block_mxfp8_128_smem) ≤ limit; nvfp4: act.prefill != a16; (!allow_small && act.decode == a16 && m ≤ k_mx_mma_max_m) → false; scales 8-выравнены; allow_small_nvfp4 || m > k_max_batch_decode_m; mxfp8/mxfp8_block32: scales 4-выравнены, m > k_max_batch_decode_m, !supports_mxfp8_cublaslt_shape; fp8_block: m > k_max_batch_decode_m.
+- **`supports_mx_mma_dispatch(w, m, facts, paths, pair_rows = false)`** — cc ≥ 80, 1 ≤ m ≤ k_mx_mma_max_m; mx-decode-формат; row_major; data; (row_map && (pair_rows || bf16)) → false; cols % 16 == 0; data 8-выравнена; bf16: dense_m1 == tensor_core && m ≤ k_max_decode_m; dense_m1 == cuda_core → false; scales обязательны; mxfp8: cols % 32 == 0; !can_fast_mx_weight → (row_map null && m ≤ k_max_decode_m); иначе true.
+- **`supports_mx_mma_pair_dispatch(w_gate, w_up, m, facts, paths)`** — одинаковые format/rows/cols + оба supports_mx_mma_dispatch(pair_rows = true).
+
+### pick_linear_path(a) — порядок приоритетов
+1. prefill_act int8 + int8 row_major + условия → **w8a8**.
+2. x_aligned16 && bf16_row1 → **bf16_row1**.
+3. allow_block_scaled_lt && supports_mxfp8_cublaslt_shape → **mxfp8_lt**.
+4. can_nvfp4_lt → **nvfp4_lt**.
+5. supports_block_gemm_120a_dispatch(!prefer_a16_decode) → **block_gemm_120a**.
+6. !prefer_a16_decode && nvfp4 && can_prefill_fp8_dequant → **fp8_dequant**.
+7. (rows ≤ k_max_decode_m && row_map null || x_aligned16) && supports_mx_mma_dispatch → **mx_mma**.
+8. supports_fp8_a16_cpu → **fp8_a16**.
+9. supports_gemv_cpu → **gemv**.
+10. can_native_fp8 → **native_fp8**.
+11. allow_native_wide && cc ≥ 80 && supports_native_wide_gemv_cpu → **native_wide**.
+12. cc ≥ 80 && supports_small_gemm_q8_cpu → **small_gemm_q8**.
+13. can_prefill_fp8_dequant → **fp8_dequant**.
+14. rows ≥ k_q8_tc_min_m && supports_q8_tc_gemm_shape → **q8_tc**.
+15. exl3 && rows < 64 && gemv(1) → **gemv**.
+16. cc ≥ 80 && rows ≥ (int8 ? 33 : 64) && can_w8a8_linear → **w8a8**.
+17. иначе **bf16_dequant**.
+
+### pick_head_path(a)
+exl3_gemv → mxfp8_lt (allow_mxfp8_lt && cublaslt shape) → block_gemm_120a → mx_mma (rows ≤ k_mx_mma_max_m && dispatch) → fp8_a16 → gemv → small_gemm_q8_strip (cc ≥ 80, rows ≤ 128) → mx_mma_strip (x_aligned16, rows ≤ 128) → gemv_strip (не bf16, rows ≤ 128) → bf16_dequant.
+
+### pick_moe_path(a)
+force_bf16 → bf16. SM120A-блок: nvfp4 (tokens ≥ 16, block_scaled_mma, gate_up interleaved+swiglu, k/n % 128/128, smem fits) → **nvfp4**; mxfp4 (!has_non_nvfp4_factor, tokens ≥ 16, is_supported_moe_act_layout) → **mxfp4_120a**; mxfp8-блок (tokens > k_max_decode_m, …) → **mxfp8_120a**. Затем: has_fp8 && act layout → fp8_block/nvfp4/mxfp8 → **fp8**; cc ≥ 80 && wgemm_q8_supported_shape → **q8**; cc ≥ 80 && nvfp4/mxfp8 && int8 smem ≤ 49152 → **int8**; иначе **bf16**.
+
+### pick_mlp_path(a)
+act != swiglu || has_bias → separate. is_split = up_w.rows > 0: split → gate/up из w; иначе act_clamp != 0 || hidden ≤ 0 || fc1_w.rows != 2·hidden → separate; slice_rows gate/up. !supports_mx_mma_pair_dispatch → separate. split: pick_linear_path(gate) != mx_mma || pick_linear_path(up) != mx_mma → separate; иначе fused. non-split: rows ∈ [2, 16] → separate; pick_linear_path(fc1) != mx_mma → separate; иначе **fused_mx_mma_pair**.
+
+### preferred_quant_act_kind / supports_fused_quant_act
+- **preferred_quant_act_kind** — rows ≤ k_max_decode_m || data null → none; по pick_linear_path: mxfp8_lt → mxfp8; native_fp8/fp8_dequant → fp8; q8_tc → q8_tc; w8a8 → int8; small_gemm_q8 → q8_small; остальные → none.
+- **supports_fused_quant_act** — валидные размеры, data, kind != none; probe QuantAct::fused; pick_linear_path с prefill_act; mxfp8 → path == mxfp8_lt && rows ≥ k_mxfp8_lt_min_m; nvfp4 → nvfp4_lt; fp8 → (native_fp8 || fp8_dequant) && rows ≥ 16; int8 → w8a8; q8_tc → q8_tc; q8_small → small_gemm_q8;:auto_pick/a16/f32/q8_0/q8_k/exl3_had128/none → false.
+
