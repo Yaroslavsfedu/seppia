@@ -686,8 +686,8 @@
 - [x] src/text/limits.h
 - [x] src/text/pretokenize.cpp
 - [x] src/text/pretokenize.h
-- [ ] src/text/pyjson.cpp
-- [ ] src/text/pyjson.h
+- [x] src/text/pyjson.cpp
+- [x] src/text/pyjson.h
 - [ ] src/text/tokenizer.cpp
 - [ ] src/text/tokenizer.h
 - [ ] src/text/tool_args.cpp
