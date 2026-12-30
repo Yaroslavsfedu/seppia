@@ -115,3 +115,29 @@
   последнего раунда (переход к ответу) либо ворклоад со tools/JSON. НЕ узкое место; слепая правка
   опасна (ломает forced-close). Детали — PERF_PLAN.md «Constraint-гейт».
 - Код не менялся (аналитическая итерация). Верификация: документы, компиляция не требуется.
+
+## Предбенч-верификация итераций 1 и 3 — 2026-12-30 (перед сессией владельца)
+
+Цель: убедиться, что кодовые изменения корректны, прежде чем владелец тратит время на пересборку
+и A/B-прогон (компиляция агенту запрещена, поэтому статическая верификация).
+
+Итерация 1 (счётчики MoE-кеша, e588a062):
+- Device-счётчики реальные: `src/kernels/moe/cache.cu:309-310,379-380` инкрементируют
+  `t.stats->hits/misses` (guarded `tid==0`); `stats` всегда аллоцируется (`cache.h:77
+  t.stats = b.alloc<Stats>(1)`), поэтому `cache_measured` будет true, а не false.
+- `read_moe_cache_stats`: guard `cudaStreamIsCapturing` (не читаем внутри graph capture),
+  drain через разрешённый `cuda::drain_teardown` (не hot-path — вызов из /v1/stats).
+- Default-аргумент `Stream stream = nullptr` сохраняет поведение всех прежних вызовов
+  (nemochonk и пр. не передают stream → счётчики просто не читаются, `cache_measured=false`).
+- Семантика `hit_pct`: при `spill==nullptr` заполняется из реальных hits/misses (раньше поле
+  оставалось незаполненным в этой ветке); при `spill!=nullptr` сохраняется официальный hit_pct
+  SpillMoe, сырые счётчики добавляются сверху. Конфликта нет.
+
+Итерация 3 (SEPPIA_L2_PERSIST_FORCE, a5785000):
+- `allow_oversize` обходит только runtime-guard `total_state*10 > l2*9` в `l2_window.h`;
+  device-лимиты (`persisting_l2_max_bytes`, `access_policy_max_window_bytes`) не обходятся.
+- `enabled` остаётся `= supports_l2_persist` (force НЕ включает persist на GPU без поддержки).
+- Shape GDN-ядер уже строился с `l2_persist_on=true` — согласовано с force.
+
+Вердикт: оба изменения безопасны и корректны; бенч-сессию владельца можно запускать по
+PERF_AB_PROTOCOL.md. Компиляцию не выполнял (протокол).
