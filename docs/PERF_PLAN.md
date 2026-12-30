@@ -85,6 +85,29 @@ sm_120f (CUDA ≥12.9). Прежний эксперимент «native preset» 
 | 9 | KV-resident политика (resident_active=false при 248k токенов) | tier/, engine/kv_pool*.cpp | memory |
 | 10 | Пересмотр default-значений под 12 GB карт | engine/options.cpp, cli/serve_args.cpp | tuning |
 
+## Блочный расчёт узкого места (итерация 4, 2026-12-30)
+
+Геометрия Qwen4-35B-A3B (include/seppia/model_config.h:157): hidden 2048, 40 слоёв,
+**256 экспертов/слой, top_k=8**, inter 512, GDN+full-attn (indexer_budget 2048 — разреженное
+внимание уже в конфиге модели), vocab 248320.
+
+Следствия для decode-пути (15.1 мс/раунд, 66 раундов/с):
+- MoE-кеш VRAM: max 96 слотов/слой (plan.cpp:594: `max_slots = experts − 1 − scratch`) при
+  256 экспертов → покрытие ~37%; hot-эксперты в VRAM, остальные стримятся из pinned host
+  (ram_slots, plan.cpp:610-628) или NVMe.
+- Раунд спека (~16 строк verify) поднимает union до десятков distinct-экспертов на слой;
+  каждый miss = slab-копия по PCIe. Оценка: ~0.5-1 GB/раунд при effective PCIe5 ~50 GB/s
+  ≈ 10-20 мс — **порядок совпадает с измеряемыми 15.1 мс/раунд** → decode упирается в
+  PCIe-стриминг экспертов, не в compute (GPU util ~70%, power 117/250 W — память-баунд).
+- Ёмкость VRAM исчерпана (98.9%): перераспределение KV-reserve (0.88 GB uncommitted) даёт
+  ~+0.3 слота/слой — косметика. Реальные рычаги: (a) hit-rate (итерация 1 — измеримость),
+  (b) overlap miss-загрузки с compute (`fill_split` с aux-потоком и событиями уже существует,
+  kernels/moe/cache.h:117-119 — проверить эффективность на benche), (c) качество драфтера
+  (меньше строк verify → меньше distinct-экспертов на раунд, но ниже accept), (d) L2-персист
+  (итерация 3 — ручка).
+- Вывод: слепые структурные правки MoE-пути не рекомендованы до первых A/B-данных владельца
+  (hit-rate из итерации 1 + tok/s при SEPPIA_L2_PERSIST_FORCE).
+
 ## Анатомия раунда спекулятивного декода (итерация 2, 2026-12-30)
 
 `spec::Verify::run` (src/models/common/spec/verify.cpp:147-830) — ядро раунда; qwen4 даёт
