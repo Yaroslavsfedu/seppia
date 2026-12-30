@@ -65,7 +65,28 @@ SEPPIA_L2_PERSIST_FORCE=1 ./build/perf120a/seppia serve nvidia/Qwen4-35B-A3B-NVF
 внешняя; если не уверена, что она что-то делает, не трожь остальные параметры, меняй только её.
 
 Порядок приоритета экспериментов: (1) R0 baseline + счётчики кеша → (2) R1 L2_PERSIST_FORCE →
-(3) R-boost (без CUDA_DISABLE_PERF_BOOST) → (4) host-RAM рычаги, только если swap реально давит.
+(3) R-boost (без CUDA_DISABLE_PERF_BOOST) → (4) host-RAM рычаги, только если swap реально давит →
+(5) drafter-ручки (ниже), только после того как (1)–(4) закрыты.
+
+## Drafter-тюнинг (accept-rate, бэклог #5) — шаг 5
+
+Твой drafter: `--drafter hybrid --drafter-path ./DFlash2`. Accept сейчас **1.83 токена/раунд** —
+это главный рычаг скорости спека после MoE-кеша. Ручки уже в бинарнике (env или CLI-флаг),
+менять **по одной за прогон**, смотреть `accept=X/rnd` в `[seppia:perf]` + tok/s:
+
+| Рычаг | Env / CLI | Дефолт | Диапазон / смысл |
+|---|---|---|---|
+| Draft-токенов/раунд | `SEPPIA_DRAFT_TOKENS` / `--draft-tokens` | `7` | `[1,16]`; **clamp под drafter**: dspark/mtp/suffix ≤7, dflash2 ≤ block_size−1. Выше → больше верифицируемых токенов (растёт throughput, если accept держится), но тяжелее раунд. |
+| Мин. уверенность drafter | `SEPPIA_MIN_CONFIDENCE` / `--min-confidence` | `0.8` | `[0,1]`, `0` = откл. адаптивный cutoff. Выше → строже (меньше, но точнее draft); ниже → смелее (больше draft, выше риск reject). |
+| Эксперты drafter | `SEPPIA_DRAFT_EXPERTS` / `--draft-experts` | `0` (все) | Подмножество активных экспертов для native drafter; `0` = все. |
+| Multi-slot spec | `SEPPIA_MULTI_SLOT_SPEC` / `--multi-slot-spec` | `on` | Мульти-слотовый спек; `off` для изоляции эффектов. |
+
+Осторожно: `--draft-tokens` у dflash2 упирается в `block_size−1` модели-drafter — если ставишь
+выше clamp, значение просто срежется (смотри `accept`/`rounds`, не верь «большее число = больше
+токенов»). Гипотеза для A/B: при accept 1.83 из возможных ~7 снижение `--min-confidence`
+(например 0.6–0.7) может поднять число принимаемых токенов/раунд; либо, наоборот, уменьшение
+`--draft-tokens` (4–5) сократит wasted work, если drafter часто промахивается по хвосту. Проверит
+только бенч — я не рекомендую слепое значение.
 
 ## Присылать
 
