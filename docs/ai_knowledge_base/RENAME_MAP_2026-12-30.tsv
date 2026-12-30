@@ -129,3 +129,4 @@ src/models/qwen35/adapters.cpp	GONE
 src/models/qwen35/adapters.h	GONE
 src/models/qwen4/adapters.cpp	GONE
 src/models/qwen4/adapters.h	GONE
+# примечание: include/seppia/{admission,memory_plan,vram}.h удалены как публичные; содержимое переехал в src/mem/admission.h, include/seppia/memory_cost.h, include/seppia/gpu_facts.h (проверить при использовании)
