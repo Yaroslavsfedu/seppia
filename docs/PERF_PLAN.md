@@ -209,6 +209,24 @@ prefetch-компонента нет. Значит рычаг hit-rate — **ё�
 (риск регресса на других ворклоадах, unverifiable без GPU). Ёмкость — бэклог #2 (VMM-заём),
 только по данным `hit_pct` из итерации 1.
 
+## Оркестрация decode: step_solo_spec лёгкая (итерация 12, 2026-12-30)
+
+Аудит `Loop::step_solo_spec` (src/engine/loop_decode.cpp:292-464) — оркестратор solo-spec раундов:
+- `hook.before_round` (:324-361): лёгкие проверки (stopping/range); резерв KV-страниц
+  (`ensure_pages_for_step`) и `ensure_sealkv_private_page` — только на границе страницы
+  (`needed_pages > current_pages`), не каждый раунд. `std::vector<KvStepAllocation> allocs` — stack,
+  пустой (heap только при push_back внутри reserve).
+- `hook.after_round` (:362-390): `now()`+`publish_live_decode` (лёгкая телеметрия);
+  `seal_and_sync` — только на чанк-границе (`full_pages >= last_sealed + k_solo_page_chunk`).
+- `on_tokens_chunk` (:392-411): amortized O(1) vector-insert + on_tokens callback.
+- Тело (:413-463): один раз на вызов (не на раунд); все раунды крутит `run_spec_decode`
+  → verify.cpp (итерация 2).
+
+**Вывод:** per-round overhead оркестрации пренебрежим; decode hot-path
+(verify.cpp + step_solo_spec + MoE-кеш) аудирован целиком, «дешёвых» рычагов не осталось.
+perf_lint 0 violations это подтверждает. Рычаги — только ёмкость MoE-кеша / drafter / L2
+(бэклог #2/#5/#3-ручка), все требуют данных владельца.
+
 ## Находки итерации 0.1 (2026-12-30, точные ссылки)
 
 1. **L2-persist — это GDN-состояние, не KV.** `src/models/qwen4/qwen4.cpp:503` конфигурирует

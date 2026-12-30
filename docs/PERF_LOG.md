@@ -169,3 +169,14 @@ PERF_AB_PROTOCOL.md. Компиляцию не выполнял (протоко�
   env→overrides→Profile→PersistBudget→guard замкнут без разрывов имён.
 Вывод: правки итераций 1 и 3 не должны уронить сборку владельца (ни compile, ни link).
 Компиляцию не выполнял (протокол) — финальное подтверждение за владельцем при rebuild.
+
+## Итерация 12 — 2026-12-30 — оркестрация decode (step_solo_spec) чистая
+
+- Аудит `Loop::step_solo_spec` (loop_decode.cpp:292-464): per-round хуки
+  (before_round/after_round/on_tokens_chunk) лёгкие; тяжёлая работа (резерв KV-страниц,
+  seal_and_sync) — только на границах страниц/чанков, не каждый раунд. Все раунды крутит
+  `run_spec_decode`→verify.cpp (итерация 2).
+- Вывод: decode hot-path (verify.cpp + step_solo_spec + MoE-кеш + constraint-гейт) аудирован
+  целиком; «дешёвых» рычагов в оркестрации не осталось (perf_lint 0 violations подтверждает).
+  Рычаги — только ёмкость MoE-кеша / drafter / L2 (бэклог #2/#5/#3-ручка), все по данным владельца.
+- Код не менялся (аналитическая итерация). Детали — PERF_PLAN.md «Оркестрация decode».
