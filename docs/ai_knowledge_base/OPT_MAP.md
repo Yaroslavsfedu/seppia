@@ -229,3 +229,25 @@ HTTP-поток (serve/reactor.cpp, shard_loop) ──handle──▶ engine/sch
 - **Raw `cudaMemcpyAsync` вне `DmaBatch`**: `uploader.cpp:549-557` — путь загрузки/перекишки весов (`reuse_copies`, per-device streams), не decode; `cache.cu:510` — seed LRU-таблицы (инициализация); `live.cpp:855-986` — park bounce. Hot decode-путь экпортов уже через `DmaBatch`/ring.
 - **Гибридный spill уже имеет I1-соседние механики** (`src/moe/spill.cpp:1552-1595`, `kernels/moe/spill_ring.h`): асинхронный ring на отдельном `moe_stream` с doorbell-парой `MoeBell` (ring_ticket/done_ticket), `start_spec_window()` по слоям, L2-prefetch следующих dense-весов в merge (`prefetch_bytes ≤ L2/2`, гейт `use_l2_prefetch`). Кросс-слоевой router-prepass (точный I1) не реализован, но асинхронность есть.
 - **Режим spill рабочего сервера**: `gpu` (auto). При Gen5 x16 DMA-промах дешёв; hybrid-режим упирается в RAM (pinned 19.8/21.3 ГБ бюджета, swap 1.67 ГБ) — рекомендация задачи «RAM 64 ГБ» подтверждается телеметрией. Переключение `--spill-mode hybrid` — только с A/B и запасом RAM.
+
+### Аддендум-4 (четвёртый цикл): аудит здоровья репозитория — чисто
+
+- **Мёртвые пути в доках верхнего уровня:** найдено ровно 2, исправлены в `docs/audit-fixes` (`1d3f9785`): `MODULES.md` (draft.h → `include/seppia/spec.h`, `seppia::spec`; `make()` из поверхности убран, `TreeMode` добавлен) и `sealkv.md` (снесённый `src/engine/session.cpp` → `loop_impl.h`/`scheduler.cpp`).
+- **Дрейф CLI-флагов (трёхсторонний: бинарник ↔ исходники ↔ `docs/CLI.md`):** реально отсутствовал только `--kv-resident` + `SEPPIA_KV_RESIDENT` — исправлен в `docs/cli-kv-resident` (`b8f180c6`). `--drafter-*`/`--control-vector-scaled` — алиасы канонических имён (`src/cli/args.cpp:753-794`), в `--help-all` не печатаются, но в доке задокументированы верно. `--file`/`--flag` — плейсхолдеры прозы доки.
+- **Env-ручки:** все 90+ ключей таблицы §4 присутствуют в коде (6 «missing» при проверке — compile-time макросы `SEPPIA_HAS_*` и обрезанный токен, не ручку).
+- **CMake:** все 192 пути тестов из `seppia_add_test` существуют; все пресеты, упоминаемые в доках/AGENTS.md, есть в `CMakePresets.json`.
+- **Собственные тесты тулинга green:** `test_check_dead_kernels` 4/4, `test_check_refactor_parity` 5/5, `test_profile_mem` 40/40 багов + 0 FP, `test_check_cuda_sanitizers` (skip — нет sanitizer-бинарника на хосте).
+- **Полированные функции покрыты CPU-тестами:** `compute_crossover_tokens`, `is_pinned_hybrid_spill_profitable` (`tests/cpu/models/spill_moe.cpp`), `pick_cpu_moe_isa` (`spill_all_quants.cpp`), `compute_spilled_prefill_split_tokens` (`spill_moe.cpp:1021+`).
+- **Seal-decode SM-aware:** `decode_seal.cuh:505-511` — `cs = clamp(sms*2/k_hkv, 1, k_max_splits=32)`; на 5070 grid=(32,2)=64 CTA при occupancy 2/SM — весь grid резидентен, хвостов нет.
+- **Upstream** `origin/main` не двигался с `32d68a3c` (база всех рабочих веток) на момент аудита.
+
+### Плейбук замеров (для A/B после любой правки hot-path)
+
+Машина в дефиците RAM (pinned 19.8/21.3 ГБ, swap 1.67 ГБ) — гонять только в controlled-окно или после controlled-рестарта сервера:
+
+1. **Базалина/после:** `./build/perf120a/seppia bench <MODEL> --quant dense=mxfp8,kv=seal2 --ctx 512000 --drafter hybrid ...` (те же флаги, что у сервера) — apples-to-apples, фиксированный промпт, temp 0.
+2. **Индвариантность:** `./build/perf120a/seppia validate <MODEL> ...` (logits + greedy + spec-invariance) — обязательно для любых правок spec/verify/ядер.
+3. **Профили:** `scripts/profile_nsys.sh` / `scripts/profile_ncu.sh` (см. AGENTS.md §3), гейт регресса — `scripts/check_nsys_budget.py --strict`.
+4. **Serve-детерминизм:** `scripts/check_serve_identity.py --url http://127.0.0.1:8003 --concurrency 4 --long-prompt`.
+5. **Эксперименты задачи E1-E3** (drafter none vs hybrid, глубина дерева, crossover) — через env/CLI-ручки из таблицы §4, без пересборки; фиксировать `last_request.decode_tok_s`, `accept/rnd`, spill-счётчики из `/v1/stats`.
+6. **Spill-режимы:** `--spill-mode {auto,hybrid,gpu}` — A/B только при достаточном запасе RAM (hybrid требует pinned-бюджета под CPU-пути).
