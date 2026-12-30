@@ -28,3 +28,24 @@
 - `CUDA_DISABLE_PERF_BOOST=1` — сессионная переменная (не в репо-скриптах); кандидат на снятие.
 - Лint-базлайн: perf_lint 0 violations.
 - Проверить при сборке: ничего (документы).
+
+## Итерация 1 — 2026-12-30 — видимость MoE-кеша в /v1/stats
+
+- Мишень: spill-блок `/v1/stats` показывал нули (hit_pct=0.0 при неактивном SpillMoe), реальный
+  hit-rate MoE-кеша был только в stderr-логе — любая настройка кеша (бэклог #2/#3) делалась вслепую.
+- Сделано: device-счётчики `kernels::moe::cache::Stats{hits,misses}` подключены к `SpillStats`
+  (`cache_hits`, `cache_misses`, `cache_measured`) и к JSON `/v1/stats`; при активном пути MoeCache
+  (SpillMoe отсутствует) `hit_pct` теперь считается из реальных счётчиков.
+  Файлы: `include/seppia/engine.h` (+3 поля), `src/models/common/elastic.{h,cpp}`
+  (`read_moe_cache_stats`, stream-параметр `summarize_spill_stats` с default nullptr),
+  `src/models/qwen4/qwen4.cpp`, `src/models/qwen35/qwen35.cpp` (передают `stream_.get()`),
+  `src/serve/history.cpp` (JSON). nemochonk не тронут (default-поведение прежнее).
+- Безопасность: чтение под `cudaStreamIsCapturing`-guard (не interfering с graph capture);
+  вызов из `refresh_vram_cache` (post-request / clear-caches) под stats_mu_; худший случай —
+  задержка stats-вызова на один раунд декода.
+- Верификация (без компиляции по протоколу): perf_lint 0 violations; style_scan — новых
+  замечаний относительно базлайна нет; баланс скобок; ручной review диффа (+56/−6, 6 файлов).
+- Проверить владельцу при сборке: полная сборка; рестарт сервера; в `/v1/stats` ожидается
+  `spill.cache_measured=true` и ненулевые `cache_hits`/`cache_misses` после генерации.
+  Если `cache_measured=false` при живом MoE — сигнал ко мне (значит path не тот).
+- Commit кода: e588a062.
