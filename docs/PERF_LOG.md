@@ -93,10 +93,25 @@
 ## Итерация 5 — 2026-12-30 — проверка overlap-механизма + A/B-протокол
 
 - Decode MoE-путь qwen4 (forward.cpp:2863-2881): `cache::remap` → `fill_split` (aux stream +
-  fork/join events) илисинхронный `fill` — выбор по `nn::can_split_moe_fill` (условия геометрии).
+  fork/join events) или синхронный `fill` — выбор по `nn::can_split_moe_fill` (условия геометрии).
   Вывод: перекрытие miss-загрузки с compute уже реализовано; слепая правка не нужна.
   Бэклог #3 понижен до «проверить по данным бенча».
 - Создан `docs/PERF_AB_PROTOCOL.md` — runbook для владельца: R0 (baseline) / R1
   (SEPPIA_L2_PERSIST_FORCE=1) / R2 (опц.), что собирать (workload tok/s, /v1/stats JSON,
   [seppia:perf] строки), как читать hit_pct, что присылать обратно.
 - Проверить при сборке: ничего (документы).
+
+## Итерация 6 — 2026-12-30 — constraint-гейт: быстрые пути спека НЕ заблокированы на reasoning
+
+- Вопрос: режет ли `--thinking-loop-guard` / grammar-constraint быстрые спекулятивные пути
+  (wide/cascade/mega), объясняя `wide_suffix=OFF(constraint)` в телеметрии?
+- Разбор цепочки: chat.cpp:1122 (создание constraint) → ThinkingGuardConstraint (grammar.cpp:2063)
+  → `is_active()` (grammar.cpp:2073: true лишь при forcing_close/post_close_ban или активном
+  inner grammar/tool) → `eval_solo_constraint_gate` (round.h:127) → `may_activate_within`
+  (channels.cpp:183: true лишь у предела бюджета).
+- **Вывод:** на чистом reasoning (без tools/JSON) в основной фазе thinking `is_active()==false`,
+  `may_activate_*==false` → wide/cascade/mega РАЗРЕШЕНЫ. Constraint гасит их только у границы
+  forced-close или при активном grammar/tool constraint. `wide_suffix=OFF(constraint)` — снимок
+  последнего раунда (переход к ответу) либо ворклоад со tools/JSON. НЕ узкое место; слепая правка
+  опасна (ломает forced-close). Детали — PERF_PLAN.md «Constraint-гейт».
+- Код не менялся (аналитическая итерация). Верификация: документы, компиляция не требуется.

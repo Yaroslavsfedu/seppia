@@ -139,6 +139,39 @@ download_draft, observe_spill_miss_rate и т.д.).
 - `observe_spill_miss_rate` (verify.cpp:747) уже связывает miss-rate MoE с политикой драфта —
   после итерации 1 (счётчики) эту петлю можно анализировать по данным бенча.
 
+## Constraint-гейт: thinking-loop-guard и быстрые пути спека (итерация 6, 2026-12-30)
+
+Вопрос: почему в телеметрии `wide_suffix=OFF(constraint)` и `mega_graph=ON(partial=constraint)`
+— не режет ли constraint быстрые спекулятивные пути (wide/cascade/mega) наmajorити decode?
+
+Цепочка (точными ссылками):
+1. `sampling.constraint` создаётся в `src/serve/chat.cpp:1122` — `grammar.wrap_thinking_guard(...)`
+   при `enable_thinking && (budget>0 || loop_ngram>0)`; иначе — голый inner (grammar/tool) или nullptr.
+2. `ThinkingGuardConstraint` (`src/text/grammar.cpp:2063`) — обёртка `ThinkState` + опц. `inner_`.
+3. **`is_active()` (grammar.cpp:2073-2076)**: `true` лишь при `think_.is_forcing_close() ||
+   is_post_close_ban()` ИЛИ `inner_ && inner_->is_active()`. В обычной фазе `thinking` (не у предела
+   бюджета, без tools/JSON) — **`false`**.
+4. `eval_solo_constraint_gate` (`src/models/common/spec/round.h:127-147`):
+   `constrain_round = constraint->is_active()`. Если ложь — раннего возврата НЕТ, и далее
+   `allow_wide/cascade/mega = !may_activate_* && rem_spec > порог`.
+5. `may_activate_within` (`src/text/channels.cpp:183-187`): `true` только когда
+   `(budget_tokens - think_tokens_) <= margin` (у предела forced-close) либо `budget<=margin` в waiting.
+
+**Вывод:** на чистом reasoning-ворклоаде (без tools/JSON) в основной фазе размышления
+`is_active()==false` и `may_activate_*==false` → **быстрые пути wide/cascade/mega разрешены**.
+Constraint гасит их только (a) у самой границы forced-close и (b) при активном grammar/tool
+constraint. Значит `wide_suffix=OFF(constraint)` в финальном `[seppia:perf]` — это либо снимок
+последнего раунда (переход к ответу у границы бюджета), либо ворклоад реально шлёт tools/JSON.
+
+Следствия:
+- Это НЕ узкое место для plain-reasoning; слепая «починка» гейта не нужна и опасна (constraint
+  обеспечивает корректный forced-close и запрет answer-токенов до конца thinking).
+- Единственный легитимный рычаг — на стороне владельца: если бенч-ворклоад не требует
+  tools/JSON/thinking-guard, их отсутствие снимает constraint целиком (но ломает защиту от
+  зацикливания thinking — не рекомендую отключать guard вслепую).
+- Проверить по данным бенча (итерация 1 счётчики + PERF_AB_PROTOCOL): если `hit_pct` высокий,
+  а accept низкий — дело не в constraint-гейте, а в драфтере/кеше.
+
 ## Находки итерации 0.1 (2026-12-30, точные ссылки)
 
 1. **L2-persist — это GDN-состояние, не KV.** `src/models/qwen4/qwen4.cpp:503` конфигурирует
