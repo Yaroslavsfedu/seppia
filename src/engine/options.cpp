@@ -709,6 +709,9 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
         base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
     }
+    if (!env::str("SEPPIA_L2_PERSIST_FORCE").empty()) {
+        base.overrides.l2_persist_force = parse_env_bool("SEPPIA_L2_PERSIST_FORCE");
+    }
     if (const std::string v = env::str("SEPPIA_MAX_BATCH"); !v.empty()) {
         if (parse::ascii_lower(parse::trim_ascii(v)) == "auto") {
             base.max_batch_slots = 0;

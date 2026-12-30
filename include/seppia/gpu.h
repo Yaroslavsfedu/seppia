@@ -121,6 +121,7 @@ struct Overrides {
     std::optional<int> prefill_chunk_tokens;
     std::optional<draft::Kind> drafter;
     std::optional<bool> is_embed_host;
+    std::optional<bool> l2_persist_force;
     VisionPreference vision_preference = VisionPreference::auto_pick;
     PathOverrides paths{};
 };
@@ -132,6 +133,7 @@ struct Profile {
     int prefill_chunk_tokens = 2048;
     draft::Kind drafter = draft::Kind::none;
     bool is_embed_host = false;
+    bool l2_persist_force = false;
     VisionMode vision_mode = VisionMode::resident;
 };
 

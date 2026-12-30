@@ -318,6 +318,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
                 .l2_bytes = cfg_.facts.l2_bytes,
                 .persisting_l2_max_bytes = cfg_.facts.persisting_l2_max_bytes,
                 .access_policy_max_window_bytes = cfg_.facts.access_policy_max_window_bytes,
+                .allow_oversize = cfg_.profile.l2_persist_force,
             },
             st.gdp_rec_slot0_base, st.gdp_rec_slot0_bytes, per_slot_gdp_bytes, stream_.get());
 

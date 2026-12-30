@@ -231,6 +231,7 @@ struct PersistBudget {
     std::size_t l2_bytes = 0;
     std::size_t persisting_l2_max_bytes = 0;
     std::size_t access_policy_max_window_bytes = 0;
+    bool allow_oversize = false;
 };
 
 class Persist {
@@ -247,7 +248,8 @@ class Persist {
                    std::size_t total_state_bytes, Stream primary, Stream aux = nullptr) {
         reset();
         if (budget.enabled && base_ptr != nullptr && rec_bytes > 0 &&
-            budget.persisting_l2_max_bytes > 0 && total_state_bytes * 10u <= budget.l2_bytes * 9u) {
+            budget.persisting_l2_max_bytes > 0 &&
+            (budget.allow_oversize || total_state_bytes * 10u <= budget.l2_bytes * 9u)) {
             const std::size_t max_win = budget.access_policy_max_window_bytes > 0
                                             ? budget.access_policy_max_window_bytes
                                             : rec_bytes;

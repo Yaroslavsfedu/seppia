@@ -287,6 +287,7 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides,
     }
     if (overrides.drafter) p.drafter = *overrides.drafter;
     if (overrides.is_embed_host) p.is_embed_host = *overrides.is_embed_host;
+    if (overrides.l2_persist_force) p.l2_persist_force = *overrides.l2_persist_force;
     switch (overrides.vision_preference) {
         case VisionPreference::auto_pick: break;
         case VisionPreference::enabled:

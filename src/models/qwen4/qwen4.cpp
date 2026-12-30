@@ -507,6 +507,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                 .l2_bytes = cfg_.facts.l2_bytes,
                 .persisting_l2_max_bytes = cfg_.facts.persisting_l2_max_bytes,
                 .access_policy_max_window_bytes = cfg_.facts.access_policy_max_window_bytes,
+                .allow_oversize = cfg_.profile.l2_persist_force,
             },
             state_->gdn_rec_base, per_slot_rec_bytes, per_slot_gdn_bytes, stream_.get(),
             state_->aux_stream ? state_->aux_stream.get() : nullptr);
