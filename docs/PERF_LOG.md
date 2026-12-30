@@ -152,3 +152,20 @@ PERF_AB_PROTOCOL.md. Компиляцию не выполнял (протоко�
   не рекомендована (unverifiable без GPU, риск регресса). Ёмкость = бэклог #2 (VMM-заём),
   только по данным `hit_pct`. Детали — PERF_PLAN.md «Политика замещения MoE-кеша».
 - Код не менялся (аналитическая итерация). Верификация: документы, компиляция не требуется.
+
+### Дополнение к предбенч-верификации: compile/link-корректность (итерация 11)
+
+Дополнительная статическая проверка (компиляция агенту запрещена, поэтому manual):
+- Итерация 1 (elastic): объявление `read_moe_cache_stats` (elastic.h:227, внутри
+  `namespace seppia::model` 36–233) и определение (elastic.cpp:974, внутри `seppia::model`,
+  после закрытия anon-namespace 902) совпадают по namespace → линковка OK.
+  `cuda::drain_teardown(Stream)` существует (cuda/check.h:84); `<cuda_runtime.h>`,
+  `kernels/moe/cache.h` (Stats), `cuda/check.h`均已include в elastic.cpp. `Stream`-тип
+  ужеused в elastic.h.
+- Итерация 3 (L2 force): сквозная согласованность имён полей подтверждена grep-ом:
+  `l2_persist_force` (gpu.h:124 Overrides optional<bool> / gpu.h:136 Profile bool /
+  options.cpp:713 / profile.cpp:290 / state.cpp ×3) и `allow_oversize` (l2_window.h:234
+  PersistBudget / :252 guard / state.cpp ×3). `<optional>` в gpu.h:14. Поток данных
+  env→overrides→Profile→PersistBudget→guard замкнут без разрывов имён.
+Вывод: правки итераций 1 и 3 не должны уронить сборку владельца (ни compile, ни link).
+Компиляцию не выполнял (протокол) — финальное подтверждение за владельцем при rebuild.
