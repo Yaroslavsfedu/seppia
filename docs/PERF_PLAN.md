@@ -1,0 +1,90 @@
+# PERF_PLAN — план бесконечной оптимизации движка под RTX 50xx
+
+Документ-план цикла оптимизации. Журнал итераций: `PERF_LOG.md`.
+Ветка работы: `master` (форк `Yaroslavsfedu/seppia`). База знаний по коду: ветка
+`kb/seppia-knowledge-base` (`docs/ai_knowledge_base/`, 736 файлов задокументировано).
+
+## Протокол работы (обязателен для каждой итерации)
+
+1. **Анализ** — чтение кода/телеметрии, выбор конкретной мишени (не «улучшить всё»,
+   одна итерация = одна связная проблема).
+2. **Правка** — минимальный атомарный дифф; поведение на других GPU не ломается
+   (runtime-dispatch или compile-time guard); тихие fast-path fallback запрещены без
+   `perf::state().note(...)` (AGENTS.md §1).
+3. **Верификация БЕЗ компиляции** (запрет владельца: full/partial build грузит машину):
+   - `python3 scripts/perf_lint.py --strict` и `python3 scripts/style_scan.py . --strict`
+     только по затронутым файлам (лёгкие, RAM не едят);
+   - ручной review диффа: баланс скобок/кавычек, сигнатуры, include-гигиена;
+   - компилятор (g++/nvcc/cmake/ninja) НЕ запускать вообще.
+4. **Коммит** в стиле проекта: `type(scope): описание` (типы: feat/fix/perf/refactor/docs/
+   chore/test; scope — модули через запятую; описание плотное, через тире/&).
+5. **Push** в `fork/master`. Бенчмарки и сборку выполняет владелец (`~/Desktop/run_bench_full.sh`,
+   A/B-тулкит `~/Desktop/p3/ab-bench/`). Каждая запись в PERF_LOG содержит «что проверить при сборке».
+
+## Базовая линия (2026-12-30, замерено на живой сессии)
+
+**Железо**: RTX 5070 12 GB (sm_120, 48 SM, GDDR7), Ryzen 5 9600X (6C/12T), 32 GB DDR5 + 32 GB swap,
+NVMe L3. Драйвер 620.85.02, CUDA 13.5.
+
+**Модель и запуск** (production-сервер, порт 8003):
+`build/perf120a/seppia serve nvidia/Qwen4-35B-A3B-NVFP4 --vram-budget auto --drafter hybrid
+--drafter-path ./DFlash2 --quant dense=mxfp8,kv=seal2 --ctx 512000 --kv-host-budget auto
+--kv-disk auto --thinking-loop-guard on --thinking-answer-reserve 512 --port 8003`
+Окружение: `CUDA_DISABLE_PERF_BOOST=1` (кандидат на removal — проверить при следующем рестарте).
+
+**Сборка**: `build/perf120a` — Release, `CMAKE_CUDA_ARCHITECTURES=120`, ядра `*_120a.cu` →
+sm_120f (CUDA ≥12.9). Прежний эксперимент «native preset» (auto-arch + `-march=native` + LTO):
++2.0% tok/s (126.7→129.2) — хост-компиляция не является узким местом; A/B-отчёт
+`~/Desktop/p3/ab-bench/logs/STATISTICAL_SUMMARY.md`.
+
+**Измерено** (`/v1/stats`, последнее решение):
+- decode **121 tok/s**; prefill 1575 tok/s (reuse=extend, 244k/245k токенов из кеша);
+- speculative: **1.83 токена/раунд**, ~66 раундов/с (15.1 мс/раунд); Tree-DFlash2 (int8, T≤16)
+  + Suffix, min_confidence 0.8;
+- VRAM 11.55/12.4 GB (98.9%); host RSS 24.5 GB, из них **1.8 GB в swap**; RAM системы 27.3/32.7 GB;
+- MoE: 40 elastic-слоёв, **11.8 GB expert-весов вне GPU**; MoE-кеш 88/96 слотов live;
+- KV: seal2, 248k/511k токенов, 856 MB; VMM reserved 1.78 GB / committed 0.9 GB (32000/15739 страниц);
+- disk tier (NVMe L3): 17 GB занято парковкой;
+- графы: decode_graph ON, spec_graph ON, mega_graph ON(partial=constraint), wide_suffix=OFF(constraint),
+  l2_hints ON(cache_hint), **l2_persist OFF(state exceeds L2)**, moe_mma ON;
+- телеметрия spill в `/v1/stats` полностью нулевая (hit_pct/promotions/pcie_gbps) — активный путь
+  MoeCache (elastic.cpp), а SpillMoe (spill/forward.cpp) в этой конфигурации не используется;
+  реальный hit-rate кеша только в stderr-логе (`report_moe_cache_stats`).
+
+## Гипотезы узких мест (по убыванию ожидаемого эффекта)
+
+- **H1. PCIe-стриминг expert-весов.** 11.8 GB вне GPU; при 66 раундах/с бюджет полосы на раунд
+  ~0.7–0.9 GB — упирается в PCIe5 x16 (~50–55 GB/s effective) + пропускную способность host RAM.
+  Рычаги: ёмкость MoE-кеша (VMM-заём у KV-резерва), политика eviction/LRU, prefetch-перекрытие
+  (двойная буферизация слоёв), точность кванта experts.
+- **H2. Acceptance speculative-декодера.** 1.83 ток/раунд умеренно; каждый лишний draft-токен
+  — стоимость verify. Рычаги: ширина дерева, min_confidence, выбор drafter-бэкенда, tail-политика.
+- **H3. Overhead раунда.** doorbell/VMM-рециклинг, graph-реплеи, sync-точки; «constraint»-фолбэки
+  mega_graph/wide_suffix. Рычаги: покрытие графами, устранение partial-replay.
+- **H4. L2-персистентность выключена** («state exceeds L2») — горячее состояние (эксперты/KV-страницы)
+  не закрепляется в L2 (48 MB на 5070). Рычаги: cudaAccessPolicyWindow на hot-subset.
+- **H5. Давление host-RAM/swap.** 1.8 GB сервера в swap → page-fault на горячих структурах.
+  Рычаги: сокращение host-футпринта, корректный pin-бюджет, размер KV-host/disk-буферов.
+
+## Бэклог направлений (рабочая очередь)
+
+| # | Направление | Файлы-кандидаты | Тип итерации |
+|---|---|---|---|
+| 1 | Видимость MoE-кеша в `/v1/stats` (hits/misses/hit_pct) | serve/history.cpp, engine/live.cpp, models/common/elastic.{h,cpp} | observability |
+| 2 | ёмкость MoE-кеша: заём VMM у KV-резерва при простое | models/common/elastic.cpp (lend_vram/restore_vram), elastic_plan.cpp | perf |
+| 3 | Prefetch-перекрытие expert-загрузки с compute | models/common/spill/forward.cpp, kernels/moe/cache.cu | perf |
+| 4 | L2 access-policy window для горячих expert-слотов/KV | kernels/moe/cache.cu, engine/loop_decode.cpp | perf |
+| 5 | Тюнинг drafter (tree width, min_confidence) под 5070 | models/common (drafter), engine/options.cpp | perf/tuning |
+| 6 | Сокращение host-RAM футпринта (swap-устойчивость) | mem/, tier/, weights/ | memory |
+| 7 | «constraint»-фолбэки mega_graph/wide_suffix — что именно ломает граф | engine/live.cpp, models/qwen4/ | perf |
+| 8 | Убрать `CUDA_DISABLE_PERF_BOOST=1` из launch-окружения | (внешний launcher владельца) | tuning |
+| 9 | KV-resident политика (resident_active=false при 248k токенов) | tier/, engine/kv_pool*.cpp | memory |
+| 10 | Пересмотр default-значений под 12 GB карт | engine/options.cpp, cli/serve_args.cpp | tuning |
+
+## Инварианты (не нарушать)
+
+- Один GPU-поток (`engine/loop.cpp`); sync только через `src/cuda/check.h` (`cuda::sync_*`).
+- `perf_lint.py --strict` и `style_scan.py --strict` должны проходить на изменённых файлах.
+- Слои DAG ацикличны; model-идентификаторы не протекают в shared-слои.
+- Дефолтное поведение на других GPU (sm_86/89/121) не меняется; sm_120-пути gated макросами
+  `SEPPIA_HAS_SM120*` / runtime-детектом.
