@@ -354,6 +354,9 @@ struct SpillStats {
     int min_layer_live_slots = 0;
     int max_layer_slots = 0;
     int direct_experts = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    bool cache_measured = false;
 };
 
 static_assert(std::is_trivially_copyable_v<SpillStats>);

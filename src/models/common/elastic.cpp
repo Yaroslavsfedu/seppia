@@ -971,8 +971,42 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
     return out;
 }
 
+bool read_moe_cache_stats(const MoeCache& bank, Stream stream, uint64_t& hits_out,
+                          uint64_t& misses_out) noexcept {
+    hits_out = 0;
+    misses_out = 0;
+    if (stream == nullptr || bank.tables.empty()) return false;
+    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
+    stat_ptrs.reserve(bank.tables.size());
+    for (const kernels::moe::cache::Table* table : bank.tables) {
+        if (table != nullptr && table->is_backed() && table->stats != nullptr) {
+            stat_ptrs.push_back(table->stats);
+        }
+    }
+    if (stat_ptrs.empty()) return false;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    std::vector<kernels::moe::cache::Stats> local(stat_ptrs.size());
+    for (std::size_t i = 0; i < stat_ptrs.size(); ++i) {
+        if (cudaMemcpyAsync(&local[i], stat_ptrs[i], sizeof(kernels::moe::cache::Stats),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+    cuda::drain_teardown(stream);
+    for (const kernels::moe::cache::Stats& stats : local) {
+        hits_out += stats.hits;
+        misses_out += stats.misses;
+    }
+    return true;
+}
+
 SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* spill,
-                                 const gpu::MemoryPlan& plan) noexcept {
+                                 const gpu::MemoryPlan& plan, Stream stream) noexcept {
     std::size_t off_gpu_bytes = 0;
     for (const MoeCachePlane& plane : bank.planes) {
         const std::size_t idx = plane.layer_index;
@@ -996,7 +1030,20 @@ SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* s
         .off_gpu_expert_bytes = off_gpu_bytes,
     };
     const SpillStats spill_stats = spill != nullptr ? spill->stats() : SpillStats{};
-    return summarize_spill_stats_plan(snap, spill != nullptr ? &spill_stats : nullptr, plan);
+    SpillStats out = summarize_spill_stats_plan(snap, spill != nullptr ? &spill_stats : nullptr,
+                                                plan);
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    if (read_moe_cache_stats(bank, stream, cache_hits, cache_misses)) {
+        out.cache_hits = cache_hits;
+        out.cache_misses = cache_misses;
+        out.cache_measured = true;
+        if (spill == nullptr && cache_hits + cache_misses > 0) {
+            out.hit_pct = 100.0 * static_cast<double>(cache_hits) /
+                          static_cast<double>(cache_hits + cache_misses);
+        }
+    }
+    return out;
 }
 
 void report_moe_cache_stats(std::string_view tag,

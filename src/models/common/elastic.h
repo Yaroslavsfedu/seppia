@@ -223,7 +223,9 @@ ElasticApplyResult elastic_restore_moe_view(const MoeCacheView& view, int device
 models::ElasticCacheState summarize_elastic_cache_state(const MoeCache& bank,
                                                         const models::SpillMoe* spill) noexcept;
 SpillStats summarize_spill_stats(const MoeCache& bank, const models::SpillMoe* spill,
-                                 const gpu::MemoryPlan& plan) noexcept;
+                                 const gpu::MemoryPlan& plan, Stream stream = nullptr) noexcept;
+bool read_moe_cache_stats(const MoeCache& bank, Stream stream, uint64_t& hits_out,
+                          uint64_t& misses_out) noexcept;
 void report_moe_cache_stats(std::string_view tag,
                             std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
                             Stream stream) noexcept;

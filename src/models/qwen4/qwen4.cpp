@@ -230,7 +230,7 @@ bool Model::has_native_mtp() const noexcept {
 SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
     return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                        cfg_.memory_plan);
+                                        cfg_.memory_plan, stream_.get());
 }
 
 std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
