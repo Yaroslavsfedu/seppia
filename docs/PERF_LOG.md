@@ -58,3 +58,24 @@
 - Вывод: система самонастраивающаяся; слепая правка порог (k_min_wide_draft_tokens=15,
   k_cascade_bucket_rows=16, tree_temp) не рекомендована — только A/B владельца.
 - Проверить при сборке: ничего (документы).
+
+## Итерация 3 — 2026-12-30 — ручка SEPPIA_L2_PERSIST_FORCE (A/B-рычаг L2)
+
+- Мишень: `l2_persist=OFF(state exceeds L2)` — runtime-guard в `l2_window.h` отключает окно
+  персистентности GDN-состояния, когда state > 90% L2 (на 5070: GDN state vs 48 MB L2).
+  Флаги профиля уже ON; мешал именно guard. Гипотеза «окно помогает даже при oversize»
+  непроверяема без A/B — добавлена ручка вместо слепого изменения политики.
+- Сделано: `SEPPIA_L2_PERSIST_FORCE` (bool, default off) → `Overrides.l2_persist_force` →
+  `Profile.l2_persist_force` → `PersistBudget.allow_oversize` (qwen4/qwen35/nemochonk).
+  Guard `total_state*10 > l2*9` обходится только явным включением; device-лимиты
+  (persisting_l2_max_bytes) не обходятся. Файлы: gpu.h, profile.cpp, l2_window.h, options.cpp,
+  3× state/qwen4.cpp, docs/CLI.md (+13/−1).
+- Semantics: force НЕ включает persist на невидящих GPU (enabled остаётся = supports_l2_persist);
+  shape GDN-ядер уже строился с l2_persist_on=true — согласовано.
+- Верификация: perf_lint 0 violations; style_scan — новых замечаний нет (baseline-identical);
+  баланс скобок; ручной review. НЕ скомпилировано (протокол).
+- Проверить владельцу: сборка; `SEPPIA_L2_PERSIST_FORCE=1` + рестарт → в `[seppia:perf]`/stats
+  ожидаемо `l2_persist=ON`; A/B: с ручкой и без — сравнить tok/s (риск thrashing — цель замера).
+- Commits: a5785000 (код), этот (лог).
+
+## Итерация 1 (код) — см. выше: e588a062; итерация 2 — 8ee9b87c; итерация 0.1 — 8ab8de8d.
