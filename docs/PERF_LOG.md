@@ -89,3 +89,14 @@
 - Вердикт: структурные правки MoE-пути — только после A/B-данных владельца (hit-rate из
   итерации 1 + SEPPIA_L2_PERSIST_FORCE). Детали — PERF_PLAN.md «Блочный расчёт».
 - Проверить при сборке: ничего (документы).
+
+## Итерация 5 — 2026-12-30 — проверка overlap-механизма + A/B-протокол
+
+- Decode MoE-путь qwen4 (forward.cpp:2863-2881): `cache::remap` → `fill_split` (aux stream +
+  fork/join events) илисинхронный `fill` — выбор по `nn::can_split_moe_fill` (условия геометрии).
+  Вывод: перекрытие miss-загрузки с compute уже реализовано; слепая правка не нужна.
+  Бэклог #3 понижен до «проверить по данным бенча».
+- Создан `docs/PERF_AB_PROTOCOL.md` — runbook для владельца: R0 (baseline) / R1
+  (SEPPIA_L2_PERSIST_FORCE=1) / R2 (опц.), что собирать (workload tok/s, /v1/stats JSON,
+  [seppia:perf] строки), как читать hit_pct, что присылать обратно.
+- Проверить при сборке: ничего (документы).
