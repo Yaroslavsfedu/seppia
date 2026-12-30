@@ -1,75 +1,76 @@
-# dead_path	current_path (wave5e-b / origin/main 32d68a3c)
-include/seppia/admission.h	src/mem/admission.h
-include/seppia/draft.h	src/models/inkling2/kernels/draft/draft.h
-src/engine/plan.cpp	src/cli/plan.cpp
-src/engine/plan.h	src/mem/plan.h
-src/image/image.cpp	src/vision/image.cpp
-src/image/image.h	src/vision/image.h
-src/image/resize.cpp	src/vision/resize.cpp
-src/image/stb_image_impl.cpp	src/vision/stb_image_impl.cpp
-src/mem/layout.h	src/core/layout.h
-src/mem/vmm_layout.h	src/cuda/vmm_layout.h
-src/models/common/batch.h	src/nn/batch.h
-src/models/common/dflash2.h	src/spec/dflash2/dflash2.h
-src/models/common/dflash2/config.cpp	src/spec/dflash2/config.cpp
-src/models/common/dflash2/forward.cpp	src/models/deepseek/dspark/forward.cpp
-src/models/common/dflash2/graph.cpp	src/cuda/graph.cpp
-src/models/common/dflash2/internal.h	src/models/deepseek/internal.h
-src/models/common/dflash2/kernels.h	src/models/inkling2/kernels.h
-src/models/common/dflash2/kernels/attn.cu	src/spec/dflash2/kernels/attn.cu
-src/models/common/dflash2/kernels/device.cuh	src/models/inkling2/kernels/draft/device.cuh
-src/models/common/dflash2/kernels/gemv.cu	src/kernels/dense/gemv.cu
-src/models/common/dflash2/kernels/q4_topk.cu	src/spec/dflash2/kernels/q4_topk.cu
-src/models/common/dflash2/kernels/select_tree.cu	src/spec/dflash2/kernels/select_tree.cu
-src/models/common/dflash2/kernels/select_walk.cu	src/spec/dflash2/kernels/select_walk.cu
-src/models/common/dflash2/load.cpp	src/models/deepseek/dspark/load.cpp
-src/models/common/dflash2/slots.cpp	src/spec/dflash2/slots.cpp
-src/models/common/graph.h	src/cuda/graph.h
-src/models/common/hybrid/kernels/device.cuh	src/models/inkling2/kernels/draft/device.cuh
-src/models/common/hybrid/kernels/ops.cu	src/models/muse_glimmer/kernels/ops.cu
-src/models/common/logprob_capture.cpp	tests/cpu/models/logprob_capture.cpp
-src/models/common/pruned_head.h	src/nn/pruned_head.h
-src/models/common/sampler.cpp	src/nn/sampler.cpp
-src/models/common/sampler.h	src/nn/sampler.h
-src/models/common/spec/auto_budget.cpp	tests/cpu/spec/auto_budget.cpp
-src/models/common/spec/make.cpp	src/tier/make.cpp
-src/models/common/spec/mtp.cpp	src/spec/mtp.cpp
-src/models/common/spec/mtp.h	src/models/nemochonk/mtp.h
-src/models/common/spec/mtp_pool.cpp	src/spec/mtp_pool.cpp
-src/models/common/spec/mtp_pool.h	src/spec/mtp_pool.h
-src/models/common/spec/pending_commits.cpp	src/spec/pending_commits.cpp
-src/models/common/spec/pending_commits.h	src/spec/pending_commits.h
-src/models/common/spec/policy.cpp	src/weights/policy.cpp
-src/models/common/spec/round.h	src/spec/round.h
-src/models/common/spec/suffix.cpp	src/spec/suffix.cpp
-src/models/common/spec/suffix.h	src/spec/suffix.h
-src/models/common/spec/suffix_hybrid.h	src/spec/suffix_hybrid.h
-src/models/common/spec/verify.cpp	src/spec/verify.cpp
-src/models/common/spec/verify.h	src/spec/verify.h
-src/models/common/spec/window.h	src/spec/window.h
-src/models/common/spill/avx2.cpp	src/kernels/cpu/moe/avx2.cpp
-src/models/common/spill/avx2_vnni.cpp	src/kernels/cpu/moe/avx2_vnni.cpp
-src/models/common/spill/avx512.cpp	src/kernels/cpu/moe/avx512.cpp
-src/models/common/spill/forward.cpp	src/models/deepseek/dspark/forward.cpp
-src/models/common/spill/host.cpp	tests/cpu/tier/host.cpp
-src/models/common/spill/quant.h	src/kernels/cpu/moe/quant.h
-src/models/common/spill/quant_avx2.cpp	src/kernels/cpu/moe/quant_avx2.cpp
-src/models/common/spill/quant_avx2_int.h	src/kernels/cpu/moe/quant_avx2_int.h
-src/models/common/spill/quant_avx512.cpp	src/kernels/cpu/moe/quant_avx512.cpp
-src/models/common/spill/quant_scalar.cpp	src/kernels/cpu/moe/quant_scalar.cpp
-src/models/common/vision.h	src/models/deepseek/vision.h
-src/models/common/vision/host.cpp	tests/cpu/tier/host.cpp
-src/models/common/vision/kernels.h	src/models/inkling2/kernels.h
-src/models/common/vision/kernels/device.cuh	src/models/inkling2/kernels/draft/device.cuh
-src/models/common/vision/kernels/vit_merger.cu	src/vision/kernels/vit_merger.cu
-src/models/common/vision/layout.h	src/core/layout.h
-src/models/common/vision/probe.cpp	src/models/deepseek/probe.cpp
-src/models/common/vision/probe.h	src/models/common/probe.h
-src/models/common/vision/vit_merger.cpp	src/vision/vit_merger.cpp
-src/models/common/vision/vit_merger.h	src/vision/vit_merger.h
-src/models/deepseek/state.h	src/tier/state.h
-src/models/nemochonk/decode.cpp	tests/cpu/vision/decode.cpp
-src/models/nemochonk/state.h	src/tier/state.h
+# dead_path -> актуальный путь в origin/main (32d68a3c), сгенерировано с скорингом;
+# AMBIGUOUS = несколько кандидатов (перечислены через ' | '), GONE = удалён/слит.
+include/seppia/admission.h	src/mem/admission.h	[score=4.2]
+include/seppia/draft.h	include/seppia/spec.h	[override]
+src/engine/plan.h	src/mem/plan.h	[score=6.4]
+src/image/image.cpp	src/vision/image.cpp	[score=6.4]
+src/image/image.h	src/vision/image.h	[score=6.4]
+src/image/resize.cpp	src/vision/resize.cpp	[score=6.4]
+src/image/stb_image_impl.cpp	src/vision/stb_image_impl.cpp	[score=6.4]
+src/mem/vmm_layout.h	src/cuda/vmm_layout.h	[score=6.4]
+src/models/common/batch.h	src/nn/batch.h	[score=6.4]
+src/models/common/dflash2.h	src/spec/dflash2/dflash2.h	[score=6.4]
+src/models/common/dflash2/config.cpp	src/spec/dflash2/config.cpp	[score=9.1]
+src/models/common/dflash2/graph.cpp	src/spec/dflash2/graph.cpp	[score=9.1]
+src/models/common/dflash2/kernels/attn.cu	src/spec/dflash2/kernels/attn.cu	[score=12.1]
+src/models/common/dflash2/kernels/gemv.cu	src/spec/dflash2/kernels/gemv.cu	[score=12.1]
+src/models/common/dflash2/kernels/q4_topk.cu	src/spec/dflash2/kernels/q4_topk.cu	[score=12.1]
+src/models/common/dflash2/kernels/select_tree.cu	src/spec/dflash2/kernels/select_tree.cu	[score=12.1]
+src/models/common/dflash2/kernels/select_walk.cu	src/spec/dflash2/kernels/select_walk.cu	[score=12.1]
+src/models/common/dflash2/slots.cpp	src/spec/dflash2/slots.cpp	[score=9.1]
+src/models/common/graph.h	src/cuda/graph.h	[score=6.4]
+src/models/common/hybrid/kernels/device.cuh	src/models/inkling2/kernels/draft/device.cuh	[score=11.8]
+src/models/common/logprob_capture.cpp	tests/cpu/models/logprob_capture.cpp	[score=6.7]
+src/models/common/pruned_head.h	src/nn/pruned_head.h	[score=6.4]
+src/models/common/sampler.cpp	src/nn/sampler.cpp	[score=6.4]
+src/models/common/sampler.h	src/nn/sampler.h	[score=6.4]
+src/models/common/spec/auto_budget.cpp	tests/cpu/spec/auto_budget.cpp	[score=6.9]
+src/models/common/spec/make.cpp	src/tier/make.cpp	[score=6.4]
+src/models/common/spec/mtp.cpp	src/spec/mtp.cpp	[score=8.8]
+src/models/common/spec/mtp_pool.cpp	src/spec/mtp_pool.cpp	[score=8.8]
+src/models/common/spec/mtp_pool.h	src/spec/mtp_pool.h	[score=8.8]
+src/models/common/spec/pending_commits.cpp	src/spec/pending_commits.cpp	[score=8.8]
+src/models/common/spec/pending_commits.h	src/spec/pending_commits.h	[score=8.8]
+src/models/common/spec/round.h	src/spec/round.h	[score=8.8]
+src/models/common/spec/suffix.cpp	src/spec/suffix.cpp	[score=8.8]
+src/models/common/spec/suffix.h	src/spec/suffix.h	[score=8.8]
+src/models/common/spec/suffix_hybrid.h	src/spec/suffix_hybrid.h	[score=8.8]
+src/models/common/spec/verify.cpp	src/spec/verify.cpp	[score=8.8]
+src/models/common/spec/verify.h	src/spec/verify.h	[score=8.8]
+src/models/common/spec/window.h	src/spec/window.h	[score=8.8]
+src/models/common/spill/avx2.cpp	src/kernels/cpu/moe/avx2.cpp	[score=6.4]
+src/models/common/spill/avx2_vnni.cpp	src/kernels/cpu/moe/avx2_vnni.cpp	[score=6.4]
+src/models/common/spill/avx512.cpp	src/kernels/cpu/moe/avx512.cpp	[score=6.4]
+src/models/common/spill/host.cpp	tests/cpu/tier/host.cpp	[score=4.2]
+src/models/common/spill/quant_avx2.cpp	src/kernels/cpu/moe/quant_avx2.cpp	[score=6.4]
+src/models/common/spill/quant_avx2_int.h	src/kernels/cpu/moe/quant_avx2_int.h	[score=6.4]
+src/models/common/spill/quant_avx512.cpp	src/kernels/cpu/moe/quant_avx512.cpp	[score=6.4]
+src/models/common/spill/quant_scalar.cpp	src/kernels/cpu/moe/quant_scalar.cpp	[score=6.4]
+src/models/common/vision/host.cpp	tests/cpu/tier/host.cpp	[score=4.2]
+src/models/common/vision/kernels/vit_merger.cu	src/vision/kernels/vit_merger.cu	[score=11.6]
+src/models/common/vision/layout.h	src/vision/layout.h	[score=8.8]
+src/models/common/vision/probe.h	src/models/common/probe.h	[score=11.6]
+src/models/common/vision/vit_merger.cpp	src/vision/vit_merger.cpp	[score=8.8]
+src/models/common/vision/vit_merger.h	src/vision/vit_merger.h	[score=8.8]
+src/models/deepseek/state.h	src/tier/state.h	[score=6.4]
+src/models/nemochonk/decode.cpp	tests/cpu/vision/decode.cpp	[score=4.2]
+src/models/nemochonk/state.h	src/tier/state.h	[score=6.4]
+src/engine/plan.cpp	AMBIGUOUS: src/mem/plan.cpp | src/cli/plan.cpp
+src/mem/layout.h	AMBIGUOUS: src/weights/layout.h | src/vision/layout.h | src/core/layout.h
+src/models/common/dflash2/forward.cpp	AMBIGUOUS: src/spec/dflash2/forward.cpp | src/models/qwen4/mtp/forward.cpp | src/models/qwen4/forward.cpp | src/models/qwen35/mtp/forward.cpp
+src/models/common/dflash2/internal.h	AMBIGUOUS: src/spec/dflash2/internal.h | src/models/qwen4/internal.h | src/models/qwen35/internal.h | src/models/nemochonk/internal.h
+src/models/common/dflash2/kernels.h	AMBIGUOUS: src/spec/dflash2/kernels.h | src/models/qwen4/kernels.h | src/models/nemochonk/kernels.h | src/models/muse_glimmer/kernels.h
+src/models/common/dflash2/kernels/device.cuh	AMBIGUOUS: src/spec/dflash2/kernels/device.cuh | src/models/inkling2/kernels/draft/device.cuh | src/vision/kernels/device.cuh
+src/models/common/dflash2/load.cpp	AMBIGUOUS: src/spec/dflash2/load.cpp | src/models/qwen4/mtp/load.cpp | src/models/qwen4/load.cpp | src/models/qwen35/mtp/load.cpp
+src/models/common/hybrid/kernels/ops.cu	AMBIGUOUS: src/models/qwen4/kernels/ops.cu | src/models/muse_glimmer/kernels/ops.cu | src/kernels/control/ops.cu
+src/models/common/spec/mtp.h	AMBIGUOUS: src/spec/mtp.h | src/models/qwen4/mtp.h | src/models/qwen35/mtp.h | src/models/nemochonk/mtp.h
+src/models/common/spec/policy.cpp	AMBIGUOUS: tests/cpu/spec/policy.cpp | src/weights/policy.cpp | tests/cpu/weights/policy.cpp
+src/models/common/spill/forward.cpp	AMBIGUOUS: src/models/qwen4/mtp/forward.cpp | src/models/qwen4/forward.cpp | src/models/qwen35/mtp/forward.cpp | src/models/qwen35/forward.cpp
+src/models/common/spill/quant.h	AMBIGUOUS: third_party/libwebp/src/dsp/quant.h | src/kernels/cpu/moe/quant.h
+src/models/common/vision.h	AMBIGUOUS: src/models/nemochonk/vision.h | src/models/muse_glimmer/vision.h | src/models/inkling2/vision.h | src/models/inkling2/kernels/vision/vision.h
+src/models/common/vision/kernels.h	AMBIGUOUS: src/vision/kernels.h | src/models/qwen4/kernels.h | src/models/nemochonk/kernels.h | src/models/muse_glimmer/kernels.h
+src/models/common/vision/kernels/device.cuh	AMBIGUOUS: src/models/inkling2/kernels/draft/device.cuh | src/vision/kernels/device.cuh | src/spec/dflash2/kernels/device.cuh
+src/models/common/vision/probe.cpp	AMBIGUOUS: src/vision/probe.cpp | src/models/qwen4/probe.cpp | src/models/qwen35/probe.cpp | src/models/nemochonk/probe.cpp
 include/seppia/memory_plan.h	GONE
 include/seppia/vram.h	GONE
 src/cli/doctor_core.cpp	GONE
@@ -129,4 +130,4 @@ src/models/qwen35/adapters.cpp	GONE
 src/models/qwen35/adapters.h	GONE
 src/models/qwen4/adapters.cpp	GONE
 src/models/qwen4/adapters.h	GONE
-# примечание: include/seppia/{admission,memory_plan,vram}.h удалены как публичные; содержимое переехал в src/mem/admission.h, include/seppia/memory_cost.h, include/seppia/gpu_facts.h (проверить при использовании)
+# примечание: include/seppia/{admission,memory_plan,vram}.h удалены как публичные; смотреть src/mem/admission.h, include/seppia/memory_cost.h, include/seppia/gpu_facts.h
