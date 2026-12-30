@@ -49,3 +49,12 @@
   `spill.cache_measured=true` и ненулевые `cache_hits`/`cache_misses` после генерации.
   Если `cache_measured=false` при живом MoE — сигнал ко мне (значит path не тот).
 - Commit кода: e588a062.
+
+## Итерация 2 — 2026-12-30 — анатомия раунда спекулятивного декода (аналитика)
+
+- Прочитан полностью `spec::Verify::run` (verify.cpp:147-830) + привязка qwen4 (spec.cpp:1039):
+  пути wide/cascade/tree/device_overlap/plain, constraint-гейты, EMA-модель стоимости раунда,
+  spill-miss feedback в политику драфта. Итог — в PERF_PLAN.md («Анатомия раунда»).
+- Вывод: система самонастраивающаяся; слепая правка порог (k_min_wide_draft_tokens=15,
+  k_cascade_bucket_rows=16, tree_temp) не рекомендована — только A/B владельца.
+- Проверить при сборке: ничего (документы).

@@ -6,6 +6,10 @@
 
 ## Протокол работы (обязателен для каждой итерации)
 
+**Правило непрерывности**: цикл оптимизации не прерывается между ответами агента. Каждая
+сессия/продолжение начинает с чтения этого файла + `PERF_LOG.md` и продолжает с последней
+итерации; ответ агента не считается завершённым, пока есть незакрытые находки из бэклога.
+
 1. **Анализ** — чтение кода/телеметрии, выбор конкретной мишени (не «улучшить всё»,
    одна итерация = одна связная проблема).
 2. **Правка** — минимальный атомарный дифф; поведение на других GPU не ломается
@@ -80,6 +84,37 @@ sm_120f (CUDA ≥12.9). Прежний эксперимент «native preset» 
 | 8 | Убрать `CUDA_DISABLE_PERF_BOOST=1` из launch-окружения | (внешний launcher владельца) | tuning |
 | 9 | KV-resident политика (resident_active=false при 248k токенов) | tier/, engine/kv_pool*.cpp | memory |
 | 10 | Пересмотр default-значений под 12 GB карт | engine/options.cpp, cli/serve_args.cpp | tuning |
+
+## Анатомия раунда спекулятивного декода (итерация 2, 2026-12-30)
+
+`spec::Verify::run` (src/models/common/spec/verify.cpp:147-830) — ядро раунда; qwen4 даёт
+колбэки через `SpecSession` (src/models/qwen4/spec.cpp:1039-1108: verify_step, commit_or_rollback,
+download_draft, observe_spill_miss_rate и т.д.).
+
+Пайплайн одного раунда:
+1. **Выбор пути** (verify.cpp:383-539): wide (линейный драфт ≥ `k_min_wide_draft_tokens`=15,
+   verify.h:38) / cascade (двухпроходный, `k_cascade_bucket_rows`=16, policy.h:141) / tree
+   (мега-граф если `VerifyCaps::solo_mega_graph` + `mega_gate.allow_mega`) / device_overlap /
+   plain. Пути взаимно исключаются; constraint активен → tree/wide/mega запрещены
+   (`SoloConstraintGate`, round.h:127-147).
+2. **verify_step** (verify.cpp:652) — модельный forward (graph replay) + семплирование +
+   accept/reject по дереву; `out.was_graph_capture` исключает пробы из таймирования.
+3. **Commit** (verify.cpp:693-745): `commit_spec_round_tokens` (constraint-aware accept/rollback,
+   round.h:176+), затем `commit_or_rollback` (KV/state).
+4. **Обратная связь** (verify.cpp:747-773): `observe_spill_miss_rate` → cost_model + spec_gate;
+   `observe_cost(exec_rows, verify_ms)` — **движок уже измеряет стоимость раунда** и адаптирует
+   размеры дерева (`choose_solo_tree_rows`, `should_try_solo_cascade` — policy.cpp).
+5. **Следующий драфт** (verify.cpp:809-819): `drafter.advance(committed...)` или overlapped proposal.
+
+Выводы для оптимизации:
+- Система самонастраивающаяся (EMA-модель стоимости, spill-miss feedback) — слепые правки
+  порог `k_min_wide_draft_tokens`/`k_cascade_bucket_rows`/tree_temp дадут неизвестный эффект;
+  только через A/B владельца.
+- Реальные рычаги без изменения политики: (a) ёмкость MoE-кеша (иная цена промаха),
+  (b) hit-rate кеша (итерация 1 дала измеримость), (c) качество драфтера (accept 1.83/раунд),
+  (d) L2-persist для GDN-состояния (выключено guard'ом).
+- `observe_spill_miss_rate` (verify.cpp:747) уже связывает miss-rate MoE с политикой драфта —
+  после итерации 1 (счётчики) эту петлю можно анализировать по данным бенча.
 
 ## Находки итерации 0.1 (2026-12-30, точные ссылки)
 
