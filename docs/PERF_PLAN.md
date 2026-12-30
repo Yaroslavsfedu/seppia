@@ -162,7 +162,7 @@ download_draft, observe_spill_miss_rate и т.д.).
 ## Constraint-гейт: thinking-loop-guard и быстрые пути спека (итерация 6, 2026-12-30)
 
 Вопрос: почему в телеметрии `wide_suffix=OFF(constraint)` и `mega_graph=ON(partial=constraint)`
-— не режет ли constraint быстрые спекулятивные пути (wide/cascade/mega) наmajorити decode?
+— не режет ли constraint быстрые спекулятивные пути (wide/cascade/mega) на большей части decode?
 
 Цепочка (точными ссылками):
 1. `sampling.constraint` создаётся в `src/serve/chat.cpp:1122` — `grammar.wrap_thinking_guard(...)`
