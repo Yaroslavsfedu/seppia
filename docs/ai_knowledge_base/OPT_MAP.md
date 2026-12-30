@@ -251,3 +251,22 @@ HTTP-поток (serve/reactor.cpp, shard_loop) ──handle──▶ engine/sch
 4. **Serve-детерминизм:** `scripts/check_serve_identity.py --url http://127.0.0.1:8003 --concurrency 4 --long-prompt`.
 5. **Эксперименты задачи E1-E3** (drafter none vs hybrid, глубина дерева, crossover) — через env/CLI-ручки из таблицы §4, без пересборки; фиксировать `last_request.decode_tok_s`, `accept/rnd`, spill-счётчики из `/v1/stats`.
 6. **Spill-режимы:** `--spill-mode {auto,hybrid,gpu}` — A/B только при достаточном запасе RAM (hybrid требует pinned-бюджета под CPU-пути).
+
+### Аддендум-5 (пятый цикл): перепись local-memory spill'ей (ptxas, сборка 29.12, `build/perf120a`)
+
+Из `~/Desktop/seppia-audit/build_perf120a.log`: **13 предупреждений** ptxas «Local memory used», фреймы 8B ×11, 16B ×1, 24B ×1. Шесть семейств ядер:
+
+| Ядро | ×Warning | Фрейм | Горяче для конфига Qwen4 (mxfp8+nvfp4+seal2, drafter=hybrid int8)? |
+|---|---|---|---|
+| `q4_topk_mma_ksplit_kernel` (dflash2) | 2 | **16B/24B** | **ДА** — каждый drafter-раунд |
+| `s8tc_silu_q8_fused_kernel` | 5 | 8B | вероятно (drafter int8) — проверить ncu |
+| `moe_up_q8_multi_cpasync_kernel` | 2 | 8B | вероятно (drafter int8) — проверить ncu |
+| `wgemm_q8_kernel` | 2 | 8B | вероятно (drafter int8) — проверить ncu |
+| `kv_resident_stage_prefill_kernel` | 1 | 8B | нет (`--kv-resident` не включён) |
+| `swa_ring_commit_slots_layers_kernel` (muse_glimmer) | 1 | 8B | нет (другая модель) |
+
+**Подозреваемый по `q4_topk` (статика, `src/spec/dflash2/kernels/q4_topk.cu`):** inlined `q4_mma_block_step` (стр. 602-606) держит `const uint32_t a[4] = {...}` (стр. 607) — 16B, ровно размер фрейма; `acc[MB][4]` передаётся по ссылке `float(&)[MB][4]`. План фикса в окно сборки: переписать `a[4]` в именованные скаляры (`a0..a3`) / разложить фрагменты так, чтобы ptxas не выводил массив в local memory; гейт — `check_spills.py --strict-hot` (0 hot spills) + `cuobjdump -sass` до/после. **Не делать вслепую**: правка без ptxas-подтверждения может как не помочь, так и worsen.
+
+**Приоритет честно:** 8-24B local memory на тред обычно поглощается L1/L2; ожидаемый эффект для tok/s мал, но это нарушение гейта репо (ROOFLINE_WARLORD: STACK:0 LOCAL:0 для hot) и единственная из позиций списка, которая точно на горячем пути конфига пользователя (`q4_topk`). Остальные — после ncu-триажа (горячи ли s8tc/q8-пути для int8-drafter).
+
+**Запрет на эксперименты с компиляцией на этой машине (до решения владельца):** свободно ~3 ГБ RAM, сервер держит 24 ГБ; OOM-killer может убить рабочий сервер. Любая сборка/ptxas-прогон — только в controlled-окно.
