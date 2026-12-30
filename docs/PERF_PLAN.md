@@ -81,6 +81,38 @@ sm_120f (CUDA ≥12.9). Прежний эксперимент «native preset» 
 | 9 | KV-resident политика (resident_active=false при 248k токенов) | tier/, engine/kv_pool*.cpp | memory |
 | 10 | Пересмотр default-значений под 12 GB карт | engine/options.cpp, cli/serve_args.cpp | tuning |
 
+## Находки итерации 0.1 (2026-12-30, точные ссылки)
+
+1. **L2-persist — это GDN-состояние, не KV.** `src/models/qwen4/qwen4.cpp:503` конфигурирует
+   `l2::Persist` окном на `gdn_rec`-слот; guard в `src/cuda/l2_window.h:250` требует
+   `total_state*10 ≤ l2_bytes*9`, иначе «state exceeds L2» (`l2_window.h:280-281`) → на этой
+   машине всегда OFF. Идея: скользящее/частичное окно по горячим слотам. Риск: L2-thrashing —
+   только через A/B-бенч владельца.
+2. **Constraint-гейтинг спека.** `wide_suffix=OFF(constraint)` и `mega_graph partial=constraint`:
+   при активном sampling-constraint (грамматика/forced tokens — типично для агентных сессий)
+   solo-verify деградирует дерево/мега-граф: `src/models/common/spec/verify.cpp:387-406`
+   (`SoloConstraintGate`, `eval_solo_constraint_gate`, `k_min_wide_draft_tokens`,
+   `k_cascade_bucket`), выбор мега-графа `verify.cpp:497` (`VerifyCaps::solo_mega_graph`).
+   Потенциал: constraint-стойкий wide-tree путь.
+3. **Карта статистики MoE.** Device-счётчики `kernels::moe::cache::Stats{hits,misses}`
+   (`src/kernels/moe/cache.h:32`) → `report_moe_cache_stats` (`models/common/elastic.cpp`, только
+   stderr) → snapshot-поля `moe_cache_*` (`include/seppia/engine.h:433`, `src/engine/loop.h:83`) →
+   заполнение `src/engine/live.cpp:1182,1459` → JSON `src/serve/history.cpp:285-288`. Блок `spill`
+   в `/v1/stats` идёт через `summarize_spill_stats_plan` (`models/common/elastic_plan.cpp:862`);
+   когда активен путь MoeCache (не SpillMoe), счётчики — дефолтный `SpillStats{}` (все нули);
+   `hit_pct=0.0` вводить в заблуждение («не измерено», а не «0%»).
+4. **`step_solo_spec`** (`src/engine/loop_decode.cpp:292-464`) — тонкая оркестрация; основной
+   вес в `runtime_.run_spec_decode` → `models/common/spec/*` (следующая мишень анализа).
+   Per-round мелочи: `kv_pool_.slot_pages()` возвращает `std::vector` по значению
+   (аллокация/раунд), `ensure_sealkv_private_page` (`src/engine/loop.cpp:627`) вызывается
+   каждый раунд — пренебрежимо на фоне ~15 мс/раунд, не трогать без бенча.
+5. **`CUDA_DISABLE_PERF_BOOST=1`** — выставлен на уровне desktop-сессии (виден в env-дампах
+   Firefox-крешей), не в launch-скриптах `~/Desktop` и не в `~/.bashrc`/`~/.profile`.
+   Под нагрузкой наблюдено 2940/3120 МГц. Кандидат на снятие (решение владельца: нужен
+   перелогин + рестарт сервера).
+6. **Lint-базлайн**: `scripts/perf_lint.py --strict` — 0 violations; `style_scan.py` — только
+   информационные LOC>1000-предупреждения.
+
 ## Инварианты (не нарушать)
 
 - Один GPU-поток (`engine/loop.cpp`); sync только через `src/cuda/check.h` (`cuda::sync_*`).

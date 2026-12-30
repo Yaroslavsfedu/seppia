@@ -18,3 +18,13 @@
   ручной review; атомарные коммиты в стиле проекта; бенчи выполняет владелец.
 - Проверить при сборке: ничего (только документы).
 - Коммит: см. `git log` (docs/PERF_PLAN.md, docs/PERF_LOG.md).
+## Итерация 0.1 — 2026-12-30 — анализ горячего пути, находки в PERF_PLAN
+
+- Прочитан `step_solo_spec` (loop_decode.cpp:292-464): оркестрация тонкая, основной вес —
+  в `run_spec_decode` (models/common/spec/*) — следующая мишень.
+- Локаторы: L2-persist = GDN-состояние (qwen4.cpp:503, l2_window.h:250/280); constraint-гейтинг
+  спека (verify.cpp:387-406, 497); карта MoE-статистики (cache.h:32 → elastic.cpp → engine.h:433
+  → live.cpp:1182/1459 → history.cpp:285).
+- `CUDA_DISABLE_PERF_BOOST=1` — сессионная переменная (не в репо-скриптах); кандидат на снятие.
+- Лint-базлайн: perf_lint 0 violations.
+- Проверить при сборке: ничего (документы).
